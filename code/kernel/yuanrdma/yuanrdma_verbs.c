@@ -17,31 +17,105 @@
 #include <rdma/iter.h>
 #endif
 /*
- * dma-buf MR（GPUDirect）只在内核 6.2+ 编译。
- *   6.2 引入 ib_umem_dmabuf_get_pinned()（内部做 dma_buf_pin + map_pages + dma_resv 加锁），
- *   在那之前的 API 是 ib_umem_dmabuf_get(..., const struct dma_buf_attach_ops *ops)，
- *   语义完全不同（异步 move_notify、不 pin），不能在同一个函数体里兼容。
- *   5.15（MOFED 那份 ib_core）没有 pinned 版本，这里直接不注册该 op：
- *   用户态 ibv_reg_dmabuf_mr 会得到 -EOPNOTSUPP，与「驱动没实现」同一可见结果，
- *   而且 insmod 不会因为缺符号失败。
+ * dma-buf MR（GPUDirect）的两套实现，按内核版本选：
+ *   6.2+    ：ib_umem_dmabuf_get_pinned()（会做 dma_buf_pin + map_pages + dma_resv 加锁），
+ *             释放走 ib_umem_dmabuf_release()（会 unpin）。
+ *   5.12～6.1：没有 pinned 版本，只有 ib_umem_dmabuf_get(..., ops) / map_pages / unmap_pages
+ *             （5.15 实测这三个由 ib_uverbs 导出，ib_umem_dmabuf_release 不单独导出）。
+ *             这里按 6.2 的 get_pinned 同样的步骤自己拼：allow_peer2peer 的动态 attach →
+ *             持 resv 锁 dma_buf_pin → map_pages；释放时先 unmap + unpin，再 ib_umem_release()
+ *             （它对 is_dmabuf 的 umem 做 detach / put，但这个版本的 ib_umem_dmabuf 没有 pinned
+ *             字段，不会替我们 unpin）。pin 住以后 exporter 不会再移动这块内存，move_notify 只告警。
+ *   exporter 要支持 pin：NVIDIA 显存要用开源内核模块（专有模块 DMA_BUF_SUPPORTED=0）。
  * 检测方式用版本号而不是 __has_include：函数声明在 5.15/6.8 的同一个头文件里都有，
  * __has_include 无法区分「只是声明存在」和「有这个函数」。
  */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
 #define YUANRDMA_HAVE_UMEM_DMABUF_PINNED 1
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0) && IS_ENABLED(CONFIG_INFINIBAND_USER_MEM) && \
+	IS_ENABLED(CONFIG_DMA_SHARED_BUFFER)
+#define YUANRDMA_HAVE_UMEM_DMABUF_COMPAT 1
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
+
+static void yuanrdma_dmabuf_move_notify(struct dma_buf_attachment *attach)
+{
+	struct ib_umem_dmabuf *umem_dmabuf = attach->importer_priv;
+
+	/* 已 pin 的 attachment exporter 不该再要求移动；收到了只能告警（MTT 仍指向原地址） */
+	ibdev_warn_ratelimited(umem_dmabuf->umem.ibdev,
+			       "dma-buf move_notify on a pinned MR, ignored\n");
+}
+
+static struct dma_buf_attach_ops yuanrdma_dmabuf_attach_pinned_ops = {
+	.allow_peer2peer = true,
+	.move_notify = yuanrdma_dmabuf_move_notify,
+};
+
+/* 与 6.2 的 ib_umem_dmabuf_get_pinned() 同一顺序 */
+static struct ib_umem_dmabuf *yuanrdma_umem_dmabuf_get_pinned(struct ib_device *device,
+								unsigned long offset, size_t size,
+								int fd, int access)
+{
+	struct ib_umem_dmabuf *umem_dmabuf;
+	struct dma_buf *dmabuf;
+	int err;
+
+	umem_dmabuf = ib_umem_dmabuf_get(device, offset, size, fd, access,
+					 &yuanrdma_dmabuf_attach_pinned_ops);
+	if (IS_ERR(umem_dmabuf))
+		return umem_dmabuf;
+
+	dmabuf = umem_dmabuf->attach->dmabuf;
+	dma_resv_lock(dmabuf->resv, NULL);
+	err = dma_buf_pin(umem_dmabuf->attach);
+	if (err)
+		goto err_release;
+	err = ib_umem_dmabuf_map_pages(umem_dmabuf);
+	if (err)
+		goto err_unpin;
+	dma_resv_unlock(dmabuf->resv);
+	return umem_dmabuf;
+
+err_unpin:
+	dma_buf_unpin(umem_dmabuf->attach);
+err_release:
+	dma_resv_unlock(dmabuf->resv);
+	ib_umem_release(&umem_dmabuf->umem);
+	return ERR_PTR(err);
+}
+
+static void yuanrdma_umem_dmabuf_release_pinned(struct ib_umem_dmabuf *umem_dmabuf)
+{
+	struct dma_buf *dmabuf = umem_dmabuf->attach->dmabuf;
+
+	dma_resv_lock(dmabuf->resv, NULL);
+	ib_umem_dmabuf_unmap_pages(umem_dmabuf);
+	dma_buf_unpin(umem_dmabuf->attach);
+	dma_resv_unlock(dmabuf->resv);
+	ib_umem_release(&umem_dmabuf->umem);	/* is_dmabuf：detach + dma_buf_put + kfree */
+}
 #endif
 
 /*
- * 释放一条 umem：dma-buf MR 必须走 ib_umem_dmabuf_release()（6.2+ 有真实导出符号，
- * 内部做 dma_buf unpin + unmap），普通锁页 MR 走 ib_umem_release()。
- * 不能无条件调用 ib_umem_dmabuf_release()：5.15 里它只是空 inline，modpost 会报
- * 「undefined!」（没有导出符号），而 5.15 本来也不注册 dmabuf op。
+ * 释放一条 umem：dma-buf MR 在 6.2+ 走 ib_umem_dmabuf_release()（会 unpin + unmap），
+ * 5.12～6.1 走上面的 yuanrdma_umem_dmabuf_release_pinned()（先 unmap + unpin 再 ib_umem_release）；
+ * 普通锁页 MR 走 ib_umem_release()。
+ * 不能在旧内核上直接调 ib_umem_dmabuf_release()：它没有单独导出，modpost 会报「undefined!」。
  */
 static inline void yuanrdma_umem_put(struct ib_umem *umem, struct ib_umem_dmabuf *umem_dmabuf)
 {
-#ifdef YUANRDMA_HAVE_UMEM_DMABUF_PINNED
+#if defined(YUANRDMA_HAVE_UMEM_DMABUF_PINNED)
 	if (umem_dmabuf) {
 		ib_umem_dmabuf_release(umem_dmabuf);
+		return;
+	}
+#elif defined(YUANRDMA_HAVE_UMEM_DMABUF_COMPAT)
+	if (umem_dmabuf) {
+		yuanrdma_umem_dmabuf_release_pinned(umem_dmabuf);
 		return;
 	}
 #endif
@@ -583,10 +657,13 @@ static struct ib_mr *yuanrdma_reg_user_mr(struct ib_pd *ibpd, u64 start, u64 len
 /*
  * dma-buf（GPUDirect RDMA）导入。
  *
- * 【未上板验证】本机没有 nvidia_peermem，也没有 GPU，这条路径只用编译器验证过。
- * 上板前的判据与已知边界：
- *   1) peermem 缺失时 dma_buf_pin() 由 exporter（nvidia 驱动）拒绝，ib_umem_dmabuf_get_pinned()
- *      返回 -EOPNOTSUPP/-EPERM —— 这里原样把它传上去，不伪造成功，不写 MPT/MTT。
+ * 上板验证（2026-11-28，内核 5.15.0-204 + 本文件开头的兼容实现，Tesla T4 + NVIDIA 开源内核模块
+ * 580.178.04，B0127 镜像）：perftest --use_cuda_dmabuf 的 write / send / read 两个方向都通，
+ * NCCL（本端 GDRDMA、对端主机内存）all_reduce / sendrecv 数据校验 0 错。
+ * NVIDIA 专有内核模块不支持导出 dma-buf（CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED = 0），必须用开源模块。
+ * 已知边界：
+ *   1) exporter 拒绝 pin（如专有驱动）时 dma_buf_pin() / ib_umem_dmabuf_get() 返回错误，
+ *      这里原样把它传上去，不伪造成功，不写 MPT/MTT。
  *   2) DMA 地址校验（非 0、4 KB 对齐）在 yuanrdma_register_umem() 入口做，
  *      与普通 reg_user_mr 共用同一份实现（yuanrdma_check_dma_blocks()），这里不再重复 ——
  *      两条注册路径都绕不过去。地址为 0 返回 -EFAULT（peermem/BAR 没通），
@@ -596,7 +673,7 @@ static struct ib_mr *yuanrdma_reg_user_mr(struct ib_pd *ibpd, u64 start, u64 len
  *
  * 与 reg_user_mr 的唯一区别是 umem 的来源；后半段（MTT/MPT）共用 yuanrdma_register_umem()。
  */
-#ifdef YUANRDMA_HAVE_UMEM_DMABUF_PINNED
+#if defined(YUANRDMA_HAVE_UMEM_DMABUF_PINNED) || defined(YUANRDMA_HAVE_UMEM_DMABUF_COMPAT)
 static struct ib_mr *yuanrdma_reg_user_mr_dmabuf(struct ib_pd *ibpd, u64 offset, u64 length,
 						 u64 virtual_address, int fd, int access_flags,
 						 struct ib_udata *udata)
@@ -609,7 +686,11 @@ static struct ib_mr *yuanrdma_reg_user_mr_dmabuf(struct ib_pd *ibpd, u64 offset,
 	if (offset_in_page(offset) != offset_in_page(virtual_address))
 		return ERR_PTR(-EINVAL);
 
+#ifdef YUANRDMA_HAVE_UMEM_DMABUF_PINNED
 	umem_dmabuf = ib_umem_dmabuf_get_pinned(ibpd->device, offset, length, fd, access_flags);
+#else
+	umem_dmabuf = yuanrdma_umem_dmabuf_get_pinned(ibpd->device, offset, length, fd, access_flags);
+#endif
 	if (IS_ERR(umem_dmabuf))
 		return ERR_CAST(umem_dmabuf);
 
@@ -617,7 +698,7 @@ static struct ib_mr *yuanrdma_reg_user_mr_dmabuf(struct ib_pd *ibpd, u64 offset,
 	return yuanrdma_register_umem(ibpd, &umem_dmabuf->umem, umem_dmabuf, offset, length,
 				      virtual_address, access_flags);
 }
-#endif /* YUANRDMA_HAVE_UMEM_DMABUF_PINNED */
+#endif /* YUANRDMA_HAVE_UMEM_DMABUF_PINNED || YUANRDMA_HAVE_UMEM_DMABUF_COMPAT */
 
 static int yuanrdma_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 {
@@ -1124,14 +1205,11 @@ const struct ib_device_ops yuanrdma_device_ops = {
 	.query_qp = yuanrdma_query_qp,
 	.reg_user_mr = yuanrdma_reg_user_mr,
 	/*
-	 * dma-buf MR（GPUDirect）。ib_umem_dmabuf_get_pinned() 是 6.2+ 才有的 API；
-	 * 5.15（MOFED 5.15 那份 ib_core 没有这个符号）上不注册该 op，
-	 * 用户态 ibv_reg_dmabuf_mr 会拿到内核返回的 -EOPNOTSUPP —— 与「驱动没实现」同一个可见结果，
-	 * 但不会在 insmod 阶段因为缺符号而加载失败。
-	 * 不用 #ifdef 判内核版本宏是刻意的：__has_include 判符号更贴近实际，
-	 * 且 rdma/ib_umem.h 在 6.2 之后才有 get_pinned 的声明。
+	 * dma-buf MR（GPUDirect）：6.2+ 用 ib_umem_dmabuf_get_pinned()，5.12～6.1 用本文件开头的
+	 * 兼容实现（同样先 pin 再 map）。更老的内核不注册该 op，用户态 ibv_reg_dmabuf_mr 得到
+	 * -EOPNOTSUPP，与「驱动没实现」同一个可见结果，insmod 也不会因缺符号失败。
 	 */
-#ifdef YUANRDMA_HAVE_UMEM_DMABUF_PINNED
+#if defined(YUANRDMA_HAVE_UMEM_DMABUF_PINNED) || defined(YUANRDMA_HAVE_UMEM_DMABUF_COMPAT)
 	.reg_user_mr_dmabuf = yuanrdma_reg_user_mr_dmabuf,
 #endif
 	.req_notify_cq = yuanrdma_req_notify_cq,
