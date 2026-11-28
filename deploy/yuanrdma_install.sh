@@ -333,9 +333,21 @@ if want cuda; then
         SKIPPED+=("CUDA 需人工安装")
     fi
 
-    # 显卡与驱动只做报告
+    # 显卡与驱动只做报告（换内核模块要停显示管理器 / 重启，不自动做）
     if command -v nvidia-smi >/dev/null 2>&1; then
         info "GPU  ：$(nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader 2>/dev/null | head -1)"
+        # GPUDirect RDMA 走 dma-buf，只有 NVIDIA 开源内核模块能导出显存（专有模块 DMA_BUF_SUPPORTED=0）
+        nv_lic=$(modinfo -F license nvidia 2>/dev/null)
+        if [ "$nv_lic" = "Dual MIT/GPL" ]; then
+            ok "NVIDIA 内核模块：开源版（GPUDirect RDMA 的 dma-buf 可用）"
+        elif [ -n "$nv_lic" ]; then
+            nv_major=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | cut -d. -f1)
+            nv_pkg=$(dpkg-query -W -f='${Package}\n' "nvidia-driver-${nv_major}*" 2>/dev/null | grep -v -- '-open$' | head -1)
+            warn "NVIDIA 内核模块：专有版（license=$nv_lic），不支持 dma-buf，GPUDirect RDMA 不可用"
+            info "换同版本开源模块：sudo apt-get install --no-install-recommends ${nv_pkg:-nvidia-driver-<版本>}-open"
+            info "然后重载 nvidia 模块或重启，步骤见 INSTALL.md 第 6 节「GPUDirect RDMA」"
+            SKIPPED+=("GPUDirect 需换 NVIDIA 开源内核模块")
+        fi
     fi
 fi
 

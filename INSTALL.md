@@ -154,7 +154,7 @@ $QUARTUS_ROOT/quartus/bin/quartus_sh --version
 |---|---|
 | 版本 | **CUDA 12.4** |
 | GPU 对应 | Tesla T4 = compute capability **7.5**，编译用 `NVCC_GENCODE=compute_75,sm_75` |
-| 驱动要求 | ≥ 550.54.14（本机 580.178.04 满足） |
+| 驱动要求 | ≥ 550.54.14（本机 580.178.04 满足）；**GPUDirect RDMA 必须用 NVIDIA 开源内核模块**（见下文） |
 
 ### 安装步骤
 
@@ -199,6 +199,51 @@ nvcc -arch=sm_75 -o t t.cu && ./t
 
 期望输出包含 `cc=7.5`。
 
+### GPUDirect RDMA：换用 NVIDIA 开源内核模块
+
+本卡的 GPUDirect 走上游的 **dma-buf** 路径（`ibv_reg_dmabuf_mr`，NCCL / perftest `--use_cuda_dmabuf` 都用它），
+要求 GPU 驱动能把显存导出成 dma-buf。**NVIDIA 专有内核模块不支持**（`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED = 0`），
+必须换成同版本的开源内核模块（Turing 及以后的 GPU 支持，T4 可用）。用户态库不变，只换内核模块包：
+
+```bash
+# 1. 看当前是哪种模块：Dual MIT/GPL = 开源模块；NVIDIA = 专有模块
+modinfo -F license nvidia
+
+# 2. 换成同版本的 -open 包（apt 会自动卸掉专有的 nvidia-dkms-580-server 等 3 个包）
+sudo apt-get install --no-install-recommends nvidia-driver-580-server-open
+
+# 3. 重新加载模块（或直接重启）。有桌面的机器先停显示管理器
+sudo systemctl stop gdm nvidia-persistenced
+sudo rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia
+sudo modprobe nvidia && sudo modprobe nvidia_uvm && sudo modprobe nvidia_drm
+sudo systemctl start nvidia-persistenced gdm
+```
+
+验证：
+
+```bash
+modinfo -F license nvidia                     # Dual MIT/GPL
+head -1 /proc/driver/nvidia/version           # NVIDIA UNIX Open Kernel Module ...
+```
+
+再用 CUDA 确认能导出 dma-buf（期望 `DMA_BUF_SUPPORTED=1 export_rc=0`）：
+
+```bash
+cat > /tmp/dmabuf_q.c <<'SRC'
+#include <cuda.h>
+#include <stdio.h>
+int main(void){CUdevice d;CUcontext c;CUdeviceptr p;int v=-1,fd=-1;cuInit(0);cuDeviceGet(&d,0);
+cuDeviceGetAttribute(&v,CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED,d);cuCtxCreate(&c,0,d);cuMemAlloc(&p,2<<20);
+CUresult r=cuMemGetHandleForAddressRange(&fd,p,2<<20,CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,0);
+printf("DMA_BUF_SUPPORTED=%d export_rc=%d\n",v,(int)r);return 0;}
+SRC
+gcc -I/usr/local/cuda/include /tmp/dmabuf_q.c -o /tmp/dmabuf_q -L/usr/local/cuda/lib64/stubs -lcuda && /tmp/dmabuf_q
+```
+
+内核侧不需要额外模块：`yuanrdma.ko` 在 5.12 及以上内核直接支持 dma-buf MR（不依赖 `nvidia_peermem`）。
+板上验证：`ib_write_bw -d yuanrdma0 -x 3 --use_cuda=0 --use_cuda_dmabuf <对端IP>`。
+GPU 与网卡之间的 P2P 带宽取决于主板拓扑（经 CPU 根复合体时明显低于主机内存），部分桌面平台不支持 P2P。
+
 ---
 
 ## 7. NCCL 与 nccl-tests（可选）
@@ -226,12 +271,14 @@ make -j MPI=0 CUDA_HOME=/usr/local/cuda-12.4 \
 export NCCL_IB_HCA=yuanrdma0
 export NCCL_IB_GID_INDEX=2        # 本卡实测值（不同平台的默认 index 不一样，必须显式指定）
 export NCCL_SOCKET_IFNAME=eth0
-export NCCL_NET_GDR_LEVEL=0       # 未装 nvidia_peermem，走 host 内存
+export NCCL_NET_GDR_LEVEL=0       # 走 host 内存；要 GPUDirect 改成 SYS（需第 6 节的开源内核模块）
 export NCCL_P2P_DISABLE=1         # 单卡无 NVLink
 export NCCL_IB_TIMEOUT=22
 ```
 
-> **GPUDirect RDMA** 需要 `nvidia_peermem` 内核模块，默认不装。没有它 NCCL 会回退到 host 内存中转，功能可用但带宽低。
+> **GPUDirect RDMA**：按第 6 节换用 NVIDIA 开源内核模块后，设 `NCCL_NET_GDR_LEVEL=SYS`、`NCCL_DMABUF_ENABLE=1`，
+> NCCL 日志里出现 `via NET/IB/0/GDRDMA` 即生效。**目前还要加 `NCCL_GDR_FLUSH_DISABLE=1`**：NCCL 的 GDR flush
+> 用一条连回自己的 QP 发 1 字节 RDMA READ，本卡尚不支持本机环回，这个 READ 会超时、QP 进错误态。
 
 ---
 
@@ -367,6 +414,8 @@ sudo ./deploy/yuanrdma_install.sh --skip-cuda     # 不做 NCCL 的机器
 | `ibv_devinfo` 看不到设备 | 驱动未加载 / 固件不匹配 | `./flash_and_init.sh`，再查 `dmesg \| grep yuanrdma` |
 | 装了 CUDA 后 `nvidia-smi` 异常 | 误装了 `cuda` 元包改动了驱动 | 重装 `nvidia-driver-580-server`，以后只装 `cuda-toolkit-12-4` |
 | `nvcc: command not found` | 环境变量未持久化 | 按第 6 节写 `/etc/profile.d/cuda.sh` 并重新登录 |
+| `--use_cuda_dmabuf` / NCCL GDR 注册显存失败，`DMA_BUF_SUPPORTED=0` 或 CUDA 返回 801 | 加载的是 NVIDIA 专有内核模块 | 按第 6 节换 `nvidia-driver-580-server-open` |
+| NCCL 开 GDR 后报 `status=12 ... (Flush)` | GDR flush 需要本机环回，本卡尚不支持 | 加 `NCCL_GDR_FLUSH_DISABLE=1` |
 
 ---
 
