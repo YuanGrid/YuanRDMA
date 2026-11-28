@@ -30,3 +30,10 @@ set_false_path -from [get_clocks {pl_clk_100m}] -to [get_clocks {U_clk200m|iopll
 set_false_path -from [get_clocks {U_clk200m|iopll_0_refclk}] -to [get_clocks {U_clk200m|iopll_0_outclk0}]
 set_false_path -from [get_clocks {U_pci5_top|U_pcie5x16|intel_pcie_ss_axi_0|u_rtile|intel_pcie_rtile_ast_qhip_pld_clkout}] -to [get_clocks {U_clk200m|iopll_0_outclk0}]
 
+
+# 布局布线阶段对 pld_clkout 额外收紧 0.10 ns setup（只在 quartus_fit 读 SDC 时生效）：
+# 让 Fitter 给这个 2 ns 时钟域多留余量；quartus_sta 签核仍按上面的真实约束，报告里的 slack 不受影响。
+if {[info exists ::quartus(nameofexecutable)] && $::quartus(nameofexecutable) eq "quartus_fit"} {
+    set_clock_uncertainty -setup -add -to [get_clocks {U_pci5_top|U_pcie5x16|intel_pcie_ss_axi_0|u_rtile|intel_pcie_rtile_ast_qhip_pld_clkout}] 0.10
+    post_message -type info "YuanRDMA.sdc: fitter-only setup over-constraint +0.10 ns on pld_clkout"
+}
