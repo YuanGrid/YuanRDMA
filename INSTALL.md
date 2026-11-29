@@ -295,7 +295,7 @@ cd deploy
 ./yuannic_user_build.sh --clean      # 清理后重编
 ```
 
-产物在 `build/user_tools/YuanNIC_User_Package/`，**不向系统路径安装任何文件**，与系统 DOCA 栈完全隔离：
+产物在 `deploy/YuanNIC_User_Package/`（打好的 `.tgz` 也在 `deploy/`），**不向系统路径安装任何文件**，与系统 DOCA 栈完全隔离：
 
 ```
 YuanNIC_User_Package/
@@ -314,29 +314,25 @@ YuanNIC_User_Package/
 每次使用前：
 
 ```bash
-source build/user_tools/YuanNIC_User_Package/env.sh
+source deploy/YuanNIC_User_Package/env.sh
 ```
 
 ### 8.2 FPGA 固件
 
-**需要第 5 节的 Quartus。**
+**需要第 5 节的 Quartus。** 用 Quartus Prime Pro 26.1.1 的图形界面编译：
 
-```bash
-cd build/YuanNIC-NH400-C
-./yuannic_build.sh <VER> <BUILD> 1X400G [all|boot|active]
-# 例：./yuannic_build.sh 26.12.02 0116 1X400G all
-```
+1. **File → Open Project**，打开 `code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf`。
+2. **Processing → Start Compilation**。全量编译需要数小时。
+3. 产物是 `code/quartus/YuanNIC-NH400-C/active/output/YuanRDMA.sof`。
+4. boot（Factory 镜像）工程同理：`code/quartus/YuanNIC-NH400-C/boot/project/YuanRDMA.qpf`，产物在 `boot/output/YuanRDMA.sof`。
 
-| 参数 | 含义 |
-|---|---|
-| `VER` | 版本号，如 `26.12.16` |
-| `BUILD` | 构建号，如 `6457` |
-| `1X400G` | 配置（单口 400G） |
-| `all` / `boot` / `active` | 编哪个工程；`all` 额外合成含 Factory + Release 双镜像的 `.jic` |
+编译完先看时序：**Compilation Report → Timing Analyzer**，Setup / Hold / Recovery / Removal 四类的最差余量都应 ≥ 0。
 
-产物（`.sof` / `.rpd` / `.jic`）归档到仓库根 `firmware/`。全量编译约 **2~2.5 小时**。
+编译开始前，工程会把编译时间写进 `rtl_src/sys_cfg/compile_time.v`（固件里可读回的编译日期就来自这里），所以编译后 `git status` 里会看到这个文件被修改，属正常现象；
+`output/` 等编译输出目录已在 `.gitignore` 里。
 
-C 卡同理，在 `build/YuanNIC-NH400-C/` 下执行。
+整片烧写用的 `.jic` 由 boot 与 active 两个 `.sof` 合成，配置文件是 `code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg`，
+在 Quartus 的 Programming File Generator 中的操作步骤见 [《YuanNIC-NH400-C 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)附录二。
 
 ---
 

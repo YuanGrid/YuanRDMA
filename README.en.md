@@ -284,14 +284,16 @@ test/sim/rtl_prebuild_gate.sh --lint-only  # wiring check only (seconds)
 
 ### 9.3 Build the FPGA firmware
 
-```bash
-cd build/YuanNIC-NH400-C
-./yuannic_build.sh <VER> <BUILD> <PORT_MODE> [all|boot|active]
-./yuannic_build.sh 1 1 1X400G boot        # single 400G port
-./yuannic_build.sh 2 1 1X200G active      # drop to 200G
-```
+Open the project in Quartus Prime Pro 26.1.1 and run **Processing → Start Compilation**:
 
-`<PORT_MODE>` is one of `1X400G` / `1X200G` / `1X100G` / `1X40G`; outputs (`.sof` / `.rpd` / `.jic`) are archived by version under `build/firmware/`.
+| Project | Project file | Output |
+|---|---|---|
+| active (application image) | `code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf` | `code/quartus/YuanNIC-NH400-C/active/output/YuanRDMA.sof` |
+| boot (factory image) | `code/quartus/YuanNIC-NH400-C/boot/project/YuanRDMA.qpf` | `code/quartus/YuanNIC-NH400-C/boot/output/YuanRDMA.sof` |
+
+The full-flash `.jic` is assembled from the boot and active `.sof` files: open
+`code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg` in the Quartus Programming File Generator. Step-by-step
+instructions are in Appendix 2 of the [YuanNIC-NH400-C user manual](docs/manual/YuanNIC-NH400网卡使用手册.pdf) (Chinese).
 
 ### 9.4 Flash, load drivers and test
 

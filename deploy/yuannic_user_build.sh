@@ -38,8 +38,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-# 2026-11-20 从 build/user_tools/ 移到 deploy/：deploy 在仓库根下一层，
-# 所以根目录从「上两级」变成「上一级」。
+# 本脚本在仓库根下的 deploy/，仓库根是上一级。
 ROOT=$(cd "$HERE/.." && pwd)
 
 # rdma-core 和 perftest 源码已入库到本仓库 code/github/（commit 612d497，2026-11-11）。
@@ -65,11 +64,10 @@ SRC_YNICTRL="$ROOT/code/ynictrl"
 # 仓库保持干净，临时件统一落 /home/roce_build 下。
 # 换机器或要回到仓库内编译时用 YUANNIC_BUILD_WORK 覆盖。
 WORK="${YUANNIC_BUILD_WORK:-/home/roce_build/yuannic_build/work}"
-# 产物默认落在 build/user_tools/YuanNIC_User_Package。脚本都在 deploy/（本脚本 2026-11-20，
-# flash_and_init.sh 与 roce_perf_test.sh 2026-11-27），后两者在 deploy/ 下运行时按仓库根
-# 找 build/user_tools/YuanNIC_User_Package。要改存放位置就设 YUANNIC_PKG_OUT，
+# 产物默认落在 deploy/YuanNIC_User_Package（与 .tgz 同在 deploy/），flash_and_init.sh 与
+# roce_perf_test.sh 在 deploy/ 下运行时也找这里。要改存放位置就设 YUANNIC_PKG_OUT，
 # 三个脚本认同一个变量，不用再改脚本。
-OUT="${YUANNIC_PKG_OUT:-$ROOT/build/user_tools/YuanNIC_User_Package}"
+OUT="${YUANNIC_PKG_OUT:-$HERE/YuanNIC_User_Package}"
 
 BUILD_KO=1
 BUILD_TGZ=1
@@ -1042,7 +1040,7 @@ if [ -d "$FW_SRC" ]; then
 FWEOF
         echo "  共 $fw_count 个镜像，校验和写入 firmware/SHA256SUMS"
     else
-        echo "  [警告] $FW_SRC 下没有符合条件的带版本号镜像，跳过（先跑板卡的 yuannic_build.sh）"
+        echo "  [警告] $FW_SRC 下没有符合条件的带版本号镜像，跳过（用 Quartus 编译并按使用手册生成镜像后，按上表的文件名放进这个目录）"
     fi
 else
     echo "  [警告] 没有 $FW_SRC 目录（客户环境正常现象；可用 YUANNIC_FW_DIR 指定），跳过"
@@ -1058,9 +1056,8 @@ if [ "$BUILD_TGZ" = "1" ]; then
     log "10. 打包 $TGZ"
     rm -f "$TGZ"
     # 在产物目录的父目录里打，包内顶层目录名就是 YuanNIC_User_Package/。
-    # 注意这里必须是 $(dirname "$OUT") 而不是 $HERE：2026-11-20 脚本移到 deploy/ 后，
-    # 产物出在 build/user_tools/，与脚本所在的 deploy/ 不是同一个目录。
-    # 写成 -C "$HERE" 会报 "tar: YuanNIC_User_Package: Cannot stat"。
+    # 用 $(dirname "$OUT") 而不是 $HERE：YUANNIC_PKG_OUT 可以把产物放到别的目录，
+    # 写成 -C "$HERE" 时会报 "tar: YuanNIC_User_Package: Cannot stat"。
     # 保留符号链接（lib/ 下的 .so.1 -> .so.1.19.66.0 必须成对），所以不用 -h。
     tar czf "$TGZ" -C "$(dirname "$OUT")" "$(basename "$OUT")" || die "打包失败"
     chmod 644 "$TGZ"

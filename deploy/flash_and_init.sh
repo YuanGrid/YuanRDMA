@@ -70,8 +70,8 @@ mod_loaded() { grep -q "^$1 " /proc/modules; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 # 本脚本有两个合法的放置位置：
-#   1) deploy/                  —— 开发期（2026-11-27 从 build/user_tools/ 移来）。脚本在 deploy/，
-#                                  包与运行期状态（.gid_local）仍在 build/user_tools/
+#   1) deploy/                  —— 在源码仓库里直接运行。包（YuanNIC_User_Package/）与运行期状态
+#                                  （.gid_local）都在 deploy/ 下
 #   2) 包内 tools/                  —— 交付后在 YuanNIC_User_Package/tools/
 # 用「同目录下有没有 ../bin + ../env.sh」判定是不是在包内，比猜路径更可靠。
 if [ -d "$HERE/../bin" ] && [ -f "$HERE/../env.sh" ]; then
@@ -79,9 +79,9 @@ if [ -d "$HERE/../bin" ] && [ -f "$HERE/../env.sh" ]; then
     NIC=$(cd "$HERE/.." && pwd)
 else
     IN_PACKAGE=0
-    # 包仍由 yuannic_user_build.sh 出到 build/user_tools/YuanNIC_User_Package；
+    # 包由 yuannic_user_build.sh 出到 deploy/YuanNIC_User_Package；
     # 构建时用 YUANNIC_PKG_OUT 改了产物位置的，这里跟着同一个变量走。
-    UT="$(cd "$HERE/.." && pwd)/build/user_tools"
+    UT="$HERE"
     NIC="${YUANNIC_PKG_OUT:-$UT/YuanNIC_User_Package}"
 fi
 

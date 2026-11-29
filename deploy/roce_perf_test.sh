@@ -57,7 +57,7 @@
 #   GID_LOCAL   本机 GID 索引，默认现场探测 192.168.50.1 的 v2 那条
 #   GID_REMOTE  对端 GID 索引，默认 3（192.168.50.2 v2）
 #   BDF         卡在 PCIe 上的地址，yuancli 用，默认 0000:6f:00.0
-#   DIAG_DIR    诊断输出目录，默认 build/user_tools/work/diag（开发期）或 <脚本目录>/work/diag（包内）
+#   DIAG_DIR    诊断输出目录，默认 <脚本目录>/work/diag（在仓库 deploy/ 下或包内 tools/ 下运行都一样）
 
 set -uo pipefail
 # 判断模块是否已加载：直接读 /proc/modules，不要写成 `lsmod | grep -q`。
@@ -69,8 +69,8 @@ mod_loaded() { grep -q "^$1 " /proc/modules; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 # 本脚本有三个合法的放置位置：
-#   1) deploy/                      —— 开发期（2026-11-27 从 build/user_tools/ 移来），
-#                                      包与运行期产物（.gid_local、work/）仍在 build/user_tools/
+#   1) deploy/                      —— 在源码仓库里直接运行，包（YuanNIC_User_Package/）
+#                                      与运行期产物（.gid_local、work/）都在 deploy/ 下
 #   2) YuanNIC_User_Package/        —— 早期位置，包就是当前目录
 #   3) YuanNIC_User_Package/tools/  —— 当前交付布局，包在上一级
 # 用 env.sh + bin/ 是否存在来判定，比猜路径可靠。
@@ -82,9 +82,9 @@ elif [ -f "$HERE/../env.sh" ] && [ -d "$HERE/../bin" ]; then
     NIC=$(cd "$HERE/.." && pwd)                   # 位置 3
     WORK_BASE="$HERE/work"
 else
-    # 位置 1：包由 yuannic_user_build.sh 出到 build/user_tools/YuanNIC_User_Package，
+    # 位置 1：包由 yuannic_user_build.sh 出到 deploy/YuanNIC_User_Package，
     # 构建时用 YUANNIC_PKG_OUT 改了位置的，这里跟着同一个变量走。
-    UT="$(cd "$HERE/.." && pwd)/build/user_tools"
+    UT="$HERE"
     NIC="${YUANNIC_PKG_OUT:-$UT/YuanNIC_User_Package}"
     WORK_BASE="$UT/work"
 fi
@@ -105,7 +105,7 @@ SIDES=${SIDES:-"client server"}
 # 本机 GID 索引会随 IP 增减和驱动重载漂移（实测 192.168.50.1 在 2/3/5 之间变过）。
 # 缓存文件由 flash_and_init.sh 写，可能在这几处，按顺序找：
 #   $NIC/.gid_local   交付包内的位置（客户机器上）
-#   $UT/.gid_local    开发期（脚本在 deploy/，flash_and_init.sh 写在 build/user_tools/）
+#   $UT/.gid_local    在源码仓库里运行时（deploy/.gid_local，由 flash_and_init.sh 写）
 #   $HERE/.gid_local  脚本就在包根目录时
 #   $HERE/../.gid_local  早期布局
 # 都没有才退回现场探测（见下面的 probe_gid），最后才是默认值。
