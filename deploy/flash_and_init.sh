@@ -100,7 +100,7 @@ BDF=${BDF:-0000:6f:00.0}
 CABLE=${CABLE:-}
 DEVICE_INDEX=${DEVICE_INDEX:-1}
 # 配置器件名，只用于 --flash 烧 .jic 的 `pvi;<cfg_dev>;<file>` 形式。
-# 取值依据：fpga_gen_jic.pfg 的 <flash_device>，板载 flash 为 MX66U2G——这个值**没有在实卡上核对过**。
+# 取值依据：code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg 的 <flash_device>，板载 flash 为 MX66U2G——这个值**没有在实卡上核对过**。
 CFG_DEVICE=${CFG_DEVICE:-MX66U2G}
 QUARTUS_BIN=${QUARTUS_BIN:-/home/quartus/program/quartus/bin}
 NIC_IP=${NIC_IP:-192.168.50.1}
