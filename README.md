@@ -223,7 +223,8 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 ## 7 支持的硬件
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
-<tr><td style="border:0;padding:0">
+<tr>
+<td width="62%" valign="top" style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
 <tr><th style="width:48%">项</th><th style="width:52%">规格</th></tr>
@@ -237,7 +238,11 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 <tr><td style="width:48%">网卡型号</td><td style="width:52%"><code>YN400GA7B041C</code></td></tr>
 </table>
 
-</td></tr>
+</td>
+<td width="38%" valign="middle" align="center" style="border:0;padding:0">
+  <img src="docs/image/YuanNIC-NH400.png" alt="YuanNIC-NH400" width="300">
+</td>
+</tr>
 </table>
 
 端口模式随固件编译选定，上板后按链路协商生效；速率切换只改 MAC 与链路层配置，verbs 接口与上层软件栈保持不变。互通性以 NVIDIA ConnectX-7 为对端验证。PCIe Gen5 x16 的主机侧带宽与 400GbE 线速基本对等，避免主机接口先成为瓶颈。

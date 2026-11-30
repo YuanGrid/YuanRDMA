@@ -223,7 +223,8 @@ Write latency is 2.5–2.6 µs on both ends and send latency about 2.8 µs; read
 ## 7 Supported Hardware
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
-<tr><td style="border:0;padding:0">
+<tr>
+<td width="62%" valign="top" style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
 <tr><th style="width:48%">Item</th><th style="width:52%">Specification</th></tr>
@@ -237,7 +238,11 @@ Write latency is 2.5–2.6 µs on both ends and send latency about 2.8 µs; read
 <tr><td style="width:48%">Card model</td><td style="width:52%"><code>YN400GA7B041C</code></td></tr>
 </table>
 
-</td></tr>
+</td>
+<td width="38%" valign="middle" align="center" style="border:0;padding:0">
+  <img src="docs/image/YuanNIC-NH400.png" alt="YuanNIC-NH400" width="300">
+</td>
+</tr>
 </table>
 
 The port mode is chosen at firmware build time and takes effect after link negotiation; switching rate changes only MAC and link-layer configuration, leaving the verbs interface and the software stack untouched. Interoperability is validated against NVIDIA ConnectX-7. PCIe Gen5 x16 keeps the host-side bandwidth roughly at parity with 400GbE line rate, so the host interface does not become the first bottleneck.
