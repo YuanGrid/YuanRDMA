@@ -255,7 +255,7 @@ The port mode is chosen at firmware build time and takes effect after link negot
 <tr><td style="width:22%">System RDMA stack</td><td style="width:18%">DOCA 3.5.0</td><td style="width:60%">Coexists in isolation, no uninstall needed</td></tr>
 <tr><td style="width:22%">DPDK</td><td style="width:18%">25.11.2</td><td style="width:60%">User-space packet path, PMD <code>net_mcdma</code>; built with meson + ninja</td></tr>
 <tr><td style="width:22%">CUDA</td><td style="width:18%">12.4</td><td style="width:60%">Only needed for NCCL / GPUDirect RDMA (T4 = sm_75, <code>NVCC_GENCODE=compute_75,sm_75</code>)</td></tr>
-<tr><td style="width:22%">NCCL</td><td style="width:18%">2.22.3</td><td style="width:60%">Built from source; matches the 2.19.3–2.22.3 range validated against the reference product</td></tr>
+<tr><td style="width:22%">NCCL</td><td style="width:18%">2.22.3</td><td style="width:60%">Built from source; verified compatible with the 2.19.3–2.22.3 range</td></tr>
 <tr><td style="width:22%">nccl-tests</td><td style="width:18%">v2.21.1</td><td style="width:60%">Test suite matching the NCCL 2.21 / 2.22 API; two-node <code>all_reduce_perf</code></td></tr>
 <tr><td style="width:22%">Simulator</td><td style="width:18%">Verilator 5.032</td><td style="width:60%">Must be built from source (the apt 4.038 lacks <code>--timing</code>); install to <code>/opt/verilator</code> and add to <code>PATH</code></td></tr>
 <tr><td style="width:22%">Simulation framework</td><td style="width:18%">cocotb 1.9.2 · cocotb-bus 0.3.0 · cocotbext-axi 0.1.28</td><td style="width:60%">Testbenches target the cocotb 1.9 API; do not bump to 2.x casually</td></tr>
