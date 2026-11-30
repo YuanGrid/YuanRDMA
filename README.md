@@ -285,20 +285,7 @@ test/sim/rtl_prebuild_gate.sh              # 顶层连线检查 + cocotb 仿真�
 test/sim/rtl_prebuild_gate.sh --lint-only  # 只跑连线检查（秒级）
 ```
 
-### 9.3 编译 FPGA 固件
-
-用 Quartus Prime Pro 26.1.1 打开工程，执行 **Processing → Start Compilation**：
-
-| 工程 | 工程文件 | 编译产物 |
-|---|---|---|
-| active（应用镜像） | `code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf` | `code/quartus/YuanNIC-NH400-C/active/output/YuanRDMA.sof` |
-| boot（Factory 镜像） | `code/quartus/YuanNIC-NH400-C/boot/project/YuanRDMA.qpf` | `code/quartus/YuanNIC-NH400-C/boot/output/YuanRDMA.sof` |
-
-整片烧写用的 `.jic` 由 boot 与 active 两个 `.sof` 合成：在 Quartus 的 Programming File Generator 中打开
-`code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg`，具体步骤见
-[《YuanNIC-NH400-C 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)附录二。
-
-### 9.4 烧写、加载驱动与测试
+### 9.3 烧写、加载驱动与测试
 
 ```bash
 cd deploy                                  # 在仓库根目录下进入

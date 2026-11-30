@@ -285,20 +285,7 @@ test/sim/rtl_prebuild_gate.sh              # top-level wiring check + cocotb ben
 test/sim/rtl_prebuild_gate.sh --lint-only  # wiring check only (seconds)
 ```
 
-### 9.3 Build the FPGA firmware
-
-Open the project in Quartus Prime Pro 26.1.1 and run **Processing → Start Compilation**:
-
-| Project | Project file | Output |
-|---|---|---|
-| active (application image) | `code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf` | `code/quartus/YuanNIC-NH400-C/active/output/YuanRDMA.sof` |
-| boot (factory image) | `code/quartus/YuanNIC-NH400-C/boot/project/YuanRDMA.qpf` | `code/quartus/YuanNIC-NH400-C/boot/output/YuanRDMA.sof` |
-
-The full-flash `.jic` is assembled from the boot and active `.sof` files: open
-`code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg` in the Quartus Programming File Generator. Step-by-step
-instructions are in Appendix 2 of the [YuanNIC-NH400-C user manual](docs/manual/YuanNIC-NH400网卡使用手册.pdf) (Chinese).
-
-### 9.4 Flash, load drivers and test
+### 9.3 Flash, load drivers and test
 
 ```bash
 cd deploy                                  # from the repository root
