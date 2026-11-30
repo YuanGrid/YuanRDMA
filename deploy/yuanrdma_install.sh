@@ -404,9 +404,8 @@ if [ "$IN_PACKAGE" = 1 ]; then
     printf '  3. 性能测试     ：PEER_HOST=<对端管理 IP> PEER_PASS=<对端密码> ./tools/roce_perf_test.sh --label <版本>\n'
     printf '  详见包内 README.md 与 doc/user-guide.md\n'
 else
-    printf '  1. 编译前门禁 ：test/sim/rtl_prebuild_gate.sh\n'
-    printf '  2. 编译用户态 ：cd deploy && ./yuannic_user_build.sh（产物在 deploy/YuanNIC_User_Package，打包时本脚本与 INSTALL.md 一起带进包）\n'
-    printf '  3. 编译固件   ：Quartus Prime Pro 打开 code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf 编译；.jic 的生成见使用手册附录二\n'
-    printf '  4. 上板       ：cd deploy && ./flash_and_init.sh\n'
+    printf '  1. 编译用户态 ：cd deploy && ./yuannic_user_build.sh（产物在 deploy/YuanNIC_User_Package，打包时本脚本与 INSTALL.md 一起带进包）\n'
+    printf '  2. 编译固件   ：Quartus Prime Pro 打开 code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf 编译；.jic 的生成见使用手册附录二\n'
+    printf '  3. 上板       ：cd deploy && ./flash_and_init.sh\n'
 fi
 exit 0

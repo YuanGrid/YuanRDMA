@@ -326,7 +326,7 @@ YuanRDMA 旨在成为可开源、可学习、可扩展的 RDMA 网卡平台：RT
 
 有意参与的单位或个人，欢迎通过邮件 [hfli@yuangrid.com](mailto:hfli@yuangrid.com) 或电话 / 微信 18362630238 与我们联系。
 
-提交前跑 `test/sim/rtl_prebuild_gate.sh`；RTL 修改后至少完成综合与时序分析。不提交 Quartus 生成物（`qdb/`、`dni/`、`output_files/`）。文档以中文为主，技术名词保留英文。
+RTL 修改后至少完成综合与时序分析。不提交 Quartus 生成物（`qdb/`、`dni/`、`output_files/`）。文档以中文为主，技术名词保留英文。
 
 ## 12 许可证
 

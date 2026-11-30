@@ -327,7 +327,7 @@ YuanRDMA aims to be an open, learnable and extensible RDMA NIC platform: RTL, dr
 
 Organisations and individuals interested in taking part are welcome to reach us by email at [hfli@yuangrid.com](mailto:hfli@yuangrid.com), or by phone / WeChat on 18362630238.
 
-Run `test/sim/rtl_prebuild_gate.sh` before committing; after any RTL change, at minimum run synthesis and timing analysis. Do not commit Quartus outputs (`qdb/`, `dni/`, `output_files/`). Documentation is primarily in Chinese with English technical terms.
+After any RTL change, at minimum run synthesis and timing analysis. Do not commit Quartus outputs (`qdb/`, `dni/`, `output_files/`). Documentation is primarily in Chinese with English technical terms.
 
 ## 12 License
 
