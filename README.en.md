@@ -278,14 +278,7 @@ The port mode is chosen at firmware build time and takes effect after link negot
   The user package `YuanNIC_User_Package` also ships the installation guide (`INSTALL.md` at the package root) and this script (`tools/yuanrdma_install.sh`),
   so after unpacking you can run `./tools/yuanrdma_install.sh --check` inside the package directory
 
-### 9.2 Pre-build gate
-
-```bash
-test/sim/rtl_prebuild_gate.sh              # top-level wiring check + cocotb benches; non-zero on any failure
-test/sim/rtl_prebuild_gate.sh --lint-only  # wiring check only (seconds)
-```
-
-### 9.3 Flash, load drivers and test
+### 9.2 Flash, load drivers and test
 
 ```bash
 cd deploy                                  # from the repository root

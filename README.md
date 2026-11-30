@@ -278,14 +278,7 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
   用户态软件包 `YuanNIC_User_Package` 也带了安装指南（包根目录 `INSTALL.md`）和这个脚本（`tools/yuanrdma_install.sh`），
   拿到包后在包目录里执行 `./tools/yuanrdma_install.sh --check` 即可
 
-### 9.2 编译前门禁
-
-```bash
-test/sim/rtl_prebuild_gate.sh              # 顶层连线检查 + cocotb 仿真台，任一失败返回非 0
-test/sim/rtl_prebuild_gate.sh --lint-only  # 只跑连线检查（秒级）
-```
-
-### 9.3 烧写、加载驱动与测试
+### 9.2 烧写、加载驱动与测试
 
 ```bash
 cd deploy                                  # 在仓库根目录下进入
