@@ -274,6 +274,9 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 
 - Ubuntu 22.04，X86_64 或 ARM_64 主机；Quartus Prime Pro **26.1.1**（仅编译固件需要）
 - 仿真需 Verilator 5.032（源码编译）与 cocotb 1.9.2
+- 系统依赖可用 `./deploy/yuanrdma_install.sh --check` 体检、`sudo ./deploy/yuanrdma_install.sh` 补齐，详见 [INSTALL.md](INSTALL.md)。
+  用户态软件包 `YuanNIC_User_Package` 也带了安装指南（包根目录 `INSTALL.md`）和这个脚本（`tools/yuanrdma_install.sh`），
+  拿到包后在包目录里执行 `./tools/yuanrdma_install.sh --check` 即可
 
 ### 9.2 编译前门禁
 

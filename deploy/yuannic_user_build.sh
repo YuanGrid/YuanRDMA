@@ -11,7 +11,8 @@
 #   YuanNIC_User_Package/ko/        内核模块：yuanrdma.ko / yuanmcdma.ko / yuannic.ko
 #   YuanNIC_User_Package/doc/       用户手册：user-guide.md / perftest-guide.md + 《YuanNIC-NH400网卡使用手册》.pdf/.docx
 #                                   + 《YuanNIC-400G-C板卡资源和引脚手册》.xlsx（都取自 docs/manual/）
-#   YuanNIC_User_Package/tools/     运维脚本（flash_and_init.sh / roce_perf_test.sh）
+#   YuanNIC_User_Package/tools/     运维脚本（flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh）
+#   YuanNIC_User_Package/INSTALL.md 环境安装指南（取自仓库根 INSTALL.md，配合 tools/yuanrdma_install.sh 用）
 #   YuanNIC_User_Package/firmware/  最新一版烧写镜像（.jic + .rpd + .sof），取自 firmware/
 #   YuanNIC_User_Package-V<版本>-B<Build>-<YYYYMMDD>.tgz
 #                                   整个目录的打包，可直接交给最终用户（包内顶层目录名不带版本）
@@ -111,13 +112,17 @@ usage()
   2. 复制 code/github/perftest 到 work/，对着上面这套 rdma-core 编出 perftest 6.31。
   3. （未加 --no-ko 时）编 code/kernel 下的 yuanrdma.ko、yuanmcdma.ko、yuannic.ko。
   4. 编 code/ynictrl 下的 ynictrl（FPGA 网卡固件更新工具）。
-  5. 把程序、库、头文件、ko、yuancli、手册全部收集到 YuanNIC_User_Package/。
+  5. 把程序、库、头文件、ko、yuancli、手册全部收集到 YuanNIC_User_Package/；
+     deploy/ 下的 flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh 放进 tools/，
+     仓库根 INSTALL.md 放在包根目录。
   6. 生成 VERSION / README.md / doc/ 两份 markdown 指南，并拷入 docs/manual/ 下的手册（.pdf / .docx / .xlsx）。
   7. 打包成 YuanNIC_User_Package-V<版本>-B<Build>-<YYYYMMDD>.tgz（--no-tgz 可跳过），
      放在本脚本所在目录；包内顶层目录名固定为 YuanNIC_User_Package/。
 
 产物：
   YuanNIC_User_Package/env.sh      运行前 source 本文件
+  YuanNIC_User_Package/INSTALL.md  环境安装指南（仓库根 INSTALL.md 原样拷入）
+  YuanNIC_User_Package/tools/      flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh（环境体检与安装）
   YuanNIC_User_Package/bin/        perftest 6.31 + ibv_* 工具 + yuancli + ynictrl
   YuanNIC_User_Package/lib/        libibverbs(PABI 65) / librdmacm / libyuanrdma-rdmav65.so ...
   YuanNIC_User_Package/include/    头文件
@@ -592,6 +597,7 @@ MLNX_OFED）完全隔离，不需要卸载系统里任何东西。
 ```
 YuanNIC_User_Package/
 ├── README.md          本文件
+├── INSTALL.md         环境安装指南（系统软件包、CUDA 等；配合 tools/yuanrdma_install.sh）
 ├── VERSION            构建信息（版本、时间、内核、git commit）
 ├── env.sh             使用前必须 source
 ├── bin/               perftest 工具 + ibv_* + yuancli + ynictrl
@@ -599,7 +605,8 @@ YuanNIC_User_Package/
 ├── include/           头文件（自己编写基于本栈的程序时需要）
 ├── ko/                yuanrdma.ko / yuanmcdma.ko / yuannic.ko
 ├── etc/libibverbs.d/  provider 配置目录（libibverbs 启动时要读）
-├── tools/             flash_and_init.sh（烧写 + 环境初始化）/ roce_perf_test.sh
+├── tools/             flash_and_init.sh（烧写 + 环境初始化）/ roce_perf_test.sh（性能测试）
+│                      / yuanrdma_install.sh（系统环境体检与安装）
 ├── firmware/          最新一版固件（.jic / .rpd / .sof，见 firmware/README.md）
 └── doc/
     ├── user-guide.md      完整使用说明
@@ -613,6 +620,9 @@ YuanNIC_User_Package/
 
 ```bash
 tar xzf @PKG_NAME@.tgz && cd YuanNIC_User_Package
+
+# 0) 首次使用先体检系统环境（只报告，不安装）；缺包时 sudo ./tools/yuanrdma_install.sh 补齐，见 INSTALL.md
+./tools/yuanrdma_install.sh --check
 
 # 1) 加载驱动（顺序不能反，yuanmcdma 必须第一个）
 sudo insmod ko/yuanmcdma.ko     # 它做 pci_enable_device，打开 MemSpace+BusMaster
@@ -630,7 +640,7 @@ ibv_devinfo -d yuanrdma0             # 期望 state: PORT_ACTIVE
 ib_write_bw -d yuanrdma0 -x <gid> -F 192.168.50.2
 ```
 
-详细说明见 `doc/user-guide.md`。
+详细说明见 `doc/user-guide.md`，系统环境准备见 `INSTALL.md`。
 
 ## 重要说明
 
@@ -659,6 +669,20 @@ cd YuanNIC_User_Package
 
 本包不向系统路径安装任何文件，所有库和程序都留在包内目录里，
 通过 `env.sh` 临时改变当前 shell 的查找路径，因此**不会与系统 RDMA 栈冲突**。
+
+### 1.1 系统环境体检与安装
+
+包内 `tools/yuanrdma_install.sh` 检查并安装运行所需的系统软件（调试工具、内核头文件、RDMA 依赖等），
+`INSTALL.md` 是对应的安装指南：
+
+```bash
+./tools/yuanrdma_install.sh --check            # 只体检，报告缺什么，不改系统
+sudo ./tools/yuanrdma_install.sh               # 安装缺的系统软件包，并检测 Quartus / CUDA
+sudo ./tools/yuanrdma_install.sh --only apt    # 只装系统软件包
+```
+
+在包内运行时默认只做系统软件包、Quartus（JTAG 烧写用）、CUDA（NCCL / GPUDirect 用）三组；
+cocotb、Verilator 等仿真依赖只在源码仓库里用得上，默认跳过。
 
 ## 2. 加载驱动
 
@@ -945,10 +969,11 @@ else
     echo "  [警告] 找不到 $ROOT/deploy/yuancli，跳过"
 fi
 
-# 运维脚本放 tools/：这两个脚本会自己判断「在包内」还是「在开发目录」，
+# 运维脚本放 tools/：这几个脚本会自己判断「在包内」还是「在开发目录」，
 # 所以放进包里直接跑也行（见脚本头部的路径探测）。
+# yuanrdma_install.sh 在包内默认只做系统软件包 / Quartus / CUDA 三组，仿真依赖跳过。
 mkdir -p "$OUT/tools"
-for t in flash_and_init.sh roce_perf_test.sh; do
+for t in flash_and_init.sh roce_perf_test.sh yuanrdma_install.sh; do
     if [ -f "$HERE/$t" ]; then
         cp "$HERE/$t" "$OUT/tools/$t"
         chmod +x "$OUT/tools/$t"
@@ -957,6 +982,11 @@ for t in flash_and_init.sh roce_perf_test.sh; do
         echo "  [警告] 找不到 deploy/$t，跳过"
     fi
 done
+
+# 安装指南放包根目录，与 README.md 并列；包内 README 和 user-guide 都指向它，缺了直接报错
+[ -f "$ROOT/INSTALL.md" ] || die "找不到 $ROOT/INSTALL.md"
+cp "$ROOT/INSTALL.md" "$OUT/INSTALL.md"
+echo "  INSTALL.md 已放入包根目录"
 
 # ---------------------------------------------------------------------------
 # 9. 固件镜像：取最新一版，把 .jic / .rpd / .sof 带进交付包
@@ -1076,6 +1106,7 @@ echo "产物目录：$OUT"
 echo ""
 echo "使用："
 echo "  tar xzf $(basename "$TGZ") && cd $(basename "$OUT")"
+echo "  ./tools/yuanrdma_install.sh --check      # 体检系统环境（缺包时 sudo 去掉 --check 安装）"
 echo "  sudo insmod ko/yuanmcdma.ko && sudo insmod ko/yuannic.ko && sudo insmod ko/yuanrdma.ko"
 echo "  source ./env.sh && ibv_devinfo -d yuanrdma0"
 echo ""

@@ -13,6 +13,19 @@
 ./deploy/yuanrdma_install.sh --check       # 只体检，不装任何东西
 ```
 
+用户包 `YuanNIC_User_Package`（第 8.1 节）里也带了本文（包根目录 `INSTALL.md`）和这个脚本（`tools/yuanrdma_install.sh`），
+拿到包后在包目录里体检、安装即可：
+
+```bash
+cd YuanNIC_User_Package
+./tools/yuanrdma_install.sh --check        # 只体检
+sudo ./tools/yuanrdma_install.sh           # 安装缺的系统软件包，并检测 Quartus / CUDA
+```
+
+在包内运行时，脚本默认只做第 2 节（系统软件包）、第 5 节（Quartus，用 `tools/flash_and_init.sh --flash` 经 JTAG 烧写时需要）、第 6 节（CUDA）；
+第 3、4 节的仿真依赖只在源码仓库里用得上，默认跳过（需要时用 `--only python` / `--only verilator` 指定）。本文其余命令里的 `./deploy/yuanrdma_install.sh` 在包内换成 `./tools/yuanrdma_install.sh`，
+`docs/manual/` 下的手册在包内 `doc/` 目录。
+
 ---
 
 ## 1. 环境要求
@@ -304,7 +317,8 @@ YuanNIC_User_Package/
 ├── include/    头文件
 ├── ko/         yuanrdma.ko / yuanmcdma.ko / yuannic.ko
 ├── env.sh      运行前 source，切换库与程序路径
-├── tools/      flash_and_init.sh / roce_perf_test.sh
+├── INSTALL.md  本文（环境安装指南）
+├── tools/      flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh（环境体检与安装）
 └── firmware/   最新一版固件：.jic（整片 flash）/ .rpd（在线升级）/ .sof（JTAG 临时加载）+ SHA256SUMS
 ```
 
@@ -387,10 +401,15 @@ sudo ./deploy/yuanrdma_install.sh --skip-cuda     # 不做 NCCL 的机器
 ./deploy/yuanrdma_install.sh --check              # 只体检
 ./deploy/yuanrdma_install.sh --dry-run            # 只打印计划
 ./deploy/yuanrdma_install.sh -h                   # 完整用法
+
+# 在用户包目录（YuanNIC_User_Package/）里
+./tools/yuanrdma_install.sh --check               # 体检系统软件包 / Quartus / CUDA
+sudo ./tools/yuanrdma_install.sh --only apt       # 只装系统包
 ```
 
 脚本行为：
 
+- **两个运行位置**：在源码仓库 `deploy/` 下不给 `--only` 时跑全部组；在用户包 `tools/` 下（上一级目录有 `env.sh` 和 `bin/`）只跑 apt / quartus / cuda 三组，其他组用 `--only` 指定。
 - **幂等**：已装的跳过并标注「已存在」，可重复执行。
 - **只装缺的**：先 `dpkg -s` 求差集，不重复下载。
 - **缺什么直接 apt 装**，不手工下载第三方包。

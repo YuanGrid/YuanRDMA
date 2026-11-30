@@ -6,8 +6,8 @@
 
 | 文件 | 说明 |
 |---|---|
-| `yuanrdma_install.sh` | 环境一键安装（apt / Python / Verilator / DPDK 依赖 / CUDA），按 `INSTALL.md` 第 2~6 节。`ROOT=$HERE/..` 指向仓库根 |
-| `yuannic_user_build.sh` | 用户态栈构建与打包。产物默认出到本目录的 `YuanNIC_User_Package/`（与 `.tgz` 同在本目录），要改存放位置用 `YUANNIC_PKG_OUT` 覆盖（下面两个脚本认同一个变量） |
+| `yuanrdma_install.sh` | 环境一键安装（apt / Python / Verilator / DPDK 依赖 / CUDA），按 `INSTALL.md` 第 2~6 节。`ROOT=$HERE/..` 指向仓库根。打包时与仓库根 `INSTALL.md` 一起带进包（脚本放 `tools/`，`INSTALL.md` 放包根目录）；在包内运行时按「上一级有 `env.sh` 和 `bin/`」判定，默认只跑 apt / quartus / cuda 三组 |
+| `yuannic_user_build.sh` | 用户态栈构建与打包。产物默认出到本目录的 `YuanNIC_User_Package/`（与 `.tgz` 同在本目录），要改存放位置用 `YUANNIC_PKG_OUT` 覆盖（下面两个脚本认同一个变量）。本目录的 `flash_and_init.sh` / `roce_perf_test.sh` / `yuanrdma_install.sh` 放进包内 `tools/`，仓库根 `INSTALL.md` 放包根目录 |
 | `flash_and_init.sh` | 上板：清理 → 卸驱动 → [可选烧写] → PCIe 重枚举 → 装驱动 → 配网 → 自检。**默认不烧写**，烧写要显式加 `--flash` / `--sram`。在本目录运行时使用本目录的 `YuanNIC_User_Package/`，GID 缓存写在本目录的 `.gid_local`；打包时原样放进包内 `tools/` |
 | `roce_perf_test.sh` | perftest 六项 + 4 QP，双向；含 UD（`--ud`）、失败自动诊断。在本目录运行时诊断输出落本目录的 `work/`；打包时原样放进包内 `tools/` |
 

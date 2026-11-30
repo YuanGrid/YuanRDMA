@@ -274,6 +274,9 @@ The port mode is chosen at firmware build time and takes effect after link negot
 
 - Ubuntu 22.04 on an X86_64 or ARM_64 host; Quartus Prime Pro **26.1.1** (only needed to build firmware)
 - Simulation needs Verilator 5.032 (built from source) and cocotb 1.9.2
+- Check system dependencies with `./deploy/yuanrdma_install.sh --check` and install missing ones with `sudo ./deploy/yuanrdma_install.sh`; see [INSTALL.md](INSTALL.md) (Chinese).
+  The user package `YuanNIC_User_Package` also ships the installation guide (`INSTALL.md` at the package root) and this script (`tools/yuanrdma_install.sh`),
+  so after unpacking you can run `./tools/yuanrdma_install.sh --check` inside the package directory
 
 ### 9.2 Pre-build gate
 

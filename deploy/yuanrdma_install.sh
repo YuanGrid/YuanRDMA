@@ -6,6 +6,12 @@
 #   四类工作需要的软件装齐，并在每一步打印**正在装什么、结果成功还是失败**。
 #   详细说明见仓库根目录 INSTALL.md。
 #
+# 运行位置（脚本按上一级目录有没有 env.sh 和 bin/ 自动判断）
+#   源码仓库 deploy/           不给 --only 时跑全部组：apt python verilator quartus cuda
+#   用户包 tools/              YuanNIC_User_Package/tools/，安装指南是包根目录的 INSTALL.md。
+#                              不给 --only 时只跑 apt quartus cuda 三组。仿真依赖（python / verilator）
+#                              只在源码仓库里用得上，默认跳过，需要时用 --only 指定
+#
 # 用法
 #   ./yuanrdma_install.sh                  # 装全部（apt + Python + Verilator + DPDK 依赖）
 #   ./yuanrdma_install.sh --dry-run        # 只打印将要做什么，不改系统
@@ -31,6 +37,13 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
+# 打包时本脚本放进 YuanNIC_User_Package/tools/：上一级是包目录（有 env.sh 和 bin/），
+# 判定方法与 flash_and_init.sh 相同。包内只有预编译好的程序和驱动，没有源码与仿真台子。
+if [ -f "$ROOT/env.sh" ] && [ -d "$ROOT/bin" ]; then
+    IN_PACKAGE=1
+else
+    IN_PACKAGE=0
+fi
 
 # ---------------------------------------------------------------- 输出
 
@@ -77,7 +90,7 @@ ONLY=()
 SKIP_CUDA=0
 SKIP_VERILATOR=0
 
-usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -92,9 +105,16 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# 不给 --only 时：源码仓库跑全部组；用户包里只跑运行需要的三组
+PKG_DEFAULT_GROUPS="apt quartus cuda"
+
 want() {
-    [ ${#ONLY[@]} -eq 0 ] && return 0
     local g
+    if [ ${#ONLY[@]} -eq 0 ]; then
+        [ "$IN_PACKAGE" = 1 ] || return 0
+        for g in $PKG_DEFAULT_GROUPS; do [ "$g" = "$1" ] && return 0; done
+        return 1
+    fi
     for g in "${ONLY[@]}"; do [ "$g" = "$1" ] && return 0; done
     return 1
 }
@@ -113,7 +133,12 @@ SUDO=""
 OS_ID=$(lsb_release -is 2>/dev/null || echo unknown)
 OS_VER=$(lsb_release -rs 2>/dev/null || echo unknown)
 info "系统      ：$OS_ID $OS_VER（$(uname -r)）"
-info "仓库根目录：$ROOT"
+if [ "$IN_PACKAGE" = 1 ]; then
+    info "用户包目录：$ROOT"
+    [ ${#ONLY[@]} -gt 0 ] || info "运行位置  ：用户包 tools/，默认只做 $PKG_DEFAULT_GROUPS 三组（其他组用 --only 指定）"
+else
+    info "仓库根目录：$ROOT"
+fi
 info "架构      ：$(uname -m)"
 if [ "$OS_ID" != "Ubuntu" ]; then
     warn "本项目只在 Ubuntu 22.04 上验证过；当前是 $OS_ID，包名可能不同。"
@@ -373,8 +398,15 @@ elif [ "$DO_INSTALL" = 1 ]; then
 else
     printf '\n%s演练结束（--dry-run，未改动系统）。%s\n' "$C_YEL" "$C_RST"
 fi
-printf '  1. 编译前门禁 ：test/sim/rtl_prebuild_gate.sh\n'
-printf '  2. 编译用户态 ：cd deploy && ./yuannic_user_build.sh（产物在 deploy/YuanNIC_User_Package）\n'
-printf '  3. 编译固件   ：Quartus Prime Pro 打开 code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf 编译；.jic 的生成见使用手册附录二\n'
-printf '  4. 上板       ：./flash_and_init.sh\n'
+if [ "$IN_PACKAGE" = 1 ]; then
+    printf '  1. 加载驱动并配网：./tools/flash_and_init.sh（不带参数不烧写）\n'
+    printf '  2. 加载环境     ：source ./env.sh && ibv_devinfo -d yuanrdma0\n'
+    printf '  3. 性能测试     ：PEER_HOST=<对端管理 IP> PEER_PASS=<对端密码> ./tools/roce_perf_test.sh --label <版本>\n'
+    printf '  详见包内 README.md 与 doc/user-guide.md\n'
+else
+    printf '  1. 编译前门禁 ：test/sim/rtl_prebuild_gate.sh\n'
+    printf '  2. 编译用户态 ：cd deploy && ./yuannic_user_build.sh（产物在 deploy/YuanNIC_User_Package，打包时本脚本与 INSTALL.md 一起带进包）\n'
+    printf '  3. 编译固件   ：Quartus Prime Pro 打开 code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf 编译；.jic 的生成见使用手册附录二\n'
+    printf '  4. 上板       ：cd deploy && ./flash_and_init.sh\n'
+fi
 exit 0
