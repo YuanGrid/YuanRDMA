@@ -67,7 +67,7 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 
 1. **自建智算集群的行业用户 → 训练与推理集群的互联层 → 标准 verbs 接口 + 可编程拥塞控制。** 大模型训练的多机通信（AllReduce / AllGather / ReduceScatter）本质是 GPU 显存之间的大批量数据搬运，也是决定集群有效算力的关键变量。YuanNIC 走标准 verbs，NCCL 自带的 IB verbs 插件零改造即可运行；多 QP 并行下发把发送方向推到线速的 88%，配合 PFC 无损与 DCQCN 拥塞控制，在共享以太交换网上守住 collective 带宽的确定性。集群越过百卡、通信在迭代时间里的占比越来越大之后，拥塞参数与重传策略必须随规模调整——可编程性让网络从"不可控的瓶颈"变成"可规划的算力延伸"。
 
-2. **分布式存储与对象存储厂商 → NVMe-oF 前端与 KV / 对象存储数据面 → 低时延 + MR 规格。** RDMA Read / Write 绕过内核协议栈，单次写时延约 2.5 µs；128 个 QP、单 MR 最大 512 MiB，足以承载 NVMe-oF 前端与分布式 KV / 对象存储的数据面。KVCache 卸载、参数服务器这类"一块大 buffer 反复写远端"的负载，正是 Write with Immediate 加完成队列异步流水的最优形态。存储与计算的边界由此重划——远端内存的访问代价被压到接近本地。
+2. **分布式存储与对象存储厂商 → NVMe-oF 前端与 KV / 对象存储数据面 → 低时延 + MR 规格。** RDMA Read / Write 绕过内核协议栈，单次写时延约 2.7 µs；128 个 QP、单 MR 最大 512 MiB，足以承载 NVMe-oF 前端与分布式 KV / 对象存储的数据面。KVCache 卸载、参数服务器这类"一块大 buffer 反复写远端"的负载，正是 Write with Immediate 加完成队列异步流水的最优形态。存储与计算的边界由此重划——远端内存的访问代价被压到接近本地。
 
 3. **推理服务厂商 → P/D 分离架构下的 KV Cache 跨节点搬运 → 显存直连，免中转拷贝。** GPUDirect RDMA（dma-buf MR 注册）让数据不经主机内存直达显存，KV Cache 跨节点搬运省掉两次拷贝；IBGDA 让 GPU 自己写门铃发起请求，把 CPU 从每次通信的提交路径上摘除。两项均已实现，上板验证进行中——通信从"CPU 代劳"走向"设备自主"，这是万卡级推理集群的前置条件。
 
@@ -184,24 +184,24 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 
 ## 6 性能
 
-测试条件：YuanNIC-NH400-C，对端 NVIDIA ConnectX-7，400GbE 直连，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.03-B0122-20261126-1X400G`。
+测试条件：YuanNIC-NH400-C（PCIe Gen5 x16），对端 NVIDIA ConnectX-7（PCIe Gen5 x16），两端主机均为 Intel Xeon 服务器，400GbE 直连，IB MTU 1024，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.03-B0136-20261201-1X400G`。
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code>（1 QP）</td><td style="width:37%"><strong>352.0 Gb/s（88.0%）</strong></td><td style="width:37%">98.5 Gb/s（24.6%）</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">91.8 Gb/s（22.9%）</td><td style="width:37%">89.7 Gb/s（22.4%）</td></tr>
-<tr><td style="width:26%"><code>ib_send_bw</code>（1 QP）</td><td style="width:37%"><strong>353.0 Gb/s（88.2%）</strong></td><td style="width:37%">98.3 Gb/s（24.6%）</td></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code>（4 QP）</td><td style="width:37%"><strong>351.8 Gb/s（88.0%）</strong></td><td style="width:37%">97.5 Gb/s（24.4%）</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（4 QP）</td><td style="width:37%">99.6 Gb/s（24.9%）</td><td style="width:37%"><strong>328.2 Gb/s（82.1%）</strong></td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code>（1 QP）</td><td style="width:37%"><strong>353.0 Gb/s（88.3%）</strong></td><td style="width:37%">205.2 Gb/s（51.3%）</td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">93.0 Gb/s（23.3%）</td><td style="width:37%">89.7 Gb/s（22.4%）</td></tr>
+<tr><td style="width:26%"><code>ib_send_bw</code>（1 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%">204.2 Gb/s（51.1%）</td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code>（4 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code>（4 QP）</td><td style="width:37%"><strong>368.9 Gb/s（92.2%）</strong></td><td style="width:37%"><strong>327.7 Gb/s（81.9%）</strong></td></tr>
 </table>
 
 </td></tr>
 </table>
 
-括号内为占 400 Gb/s 线速的比例。单 QP 发送达 88%，与 4 QP 持平：MTU 1024 下 400GbE 端口的有效载荷理论上限约 370 Gb/s，单 QP 与 4 QP 都已达到其 95%，发送方向由端口带宽封顶。多 QP 并发时接收方向（YuanNIC 作服务端的 `ib_read_bw`）达 82%。YuanNIC 作服务端的单 QP 三项在本测试环境中受对端主机约 100 Gb/s 的限制。
+括号内为占 400 Gb/s 线速的比例。MTU 1024 下 400GbE 端口的有效载荷理论上限约 370 Gb/s。发送方向单 QP 达 353 Gb/s，与 4 QP 持平，由端口带宽封顶；接收方向 4 QP 并发时，YuanNIC 作服务端的 `ib_write_bw` 达 370 Gb/s、作客户端的 `ib_read_bw` 达 369 Gb/s，同样到达端口上限；单 QP 接收约 204–205 Gb/s。单 QP 的 RDMA Read 约 90–93 Gb/s，是当前的主要短板。
 
 时延（2 B 消息，单向，typical / p99）：
 
@@ -210,15 +210,15 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.60 / 2.81 µs</strong></td><td style="width:37%"><strong>2.48 / 2.71 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.32 / 4.64 µs</td><td style="width:37%">3.04 / 3.32 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.83 / 2.99 µs</td><td style="width:37%">2.79 / 2.96 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.73 / 2.81 µs</strong></td><td style="width:37%"><strong>2.66 / 2.75 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.39 / 4.50 µs</td><td style="width:37%">3.12 / 3.30 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.92 / 3.08 µs</td><td style="width:37%">2.89 / 2.96 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-写时延两端在 2.5–2.6 µs，发送时延约 2.8 µs；读时延客户端 4.3 µs、服务端 3.0 µs。p99 比 typical 高约 0.2–0.3 µs。时延对主机 CPU 的电源状态敏感，同一镜像隔几分钟复跑，typical 可相差约 0.3 µs：表中 YuanNIC 作客户端的 `ib_write_lat` / `ib_send_lat` 取 4 次测量的中位数，其余为单次测量；评估跨版本回归时以多次测量的 typical 为准。
+写时延两端约 2.66–2.73 µs，发送时延约 2.89–2.92 µs；读时延客户端 4.39 µs、服务端 3.12 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
 
 ## 7 支持的硬件
 
@@ -306,7 +306,7 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
 - [x] PFC 按优先级门控
 - [x] QP 128 / CQ 64 / MTT 131072，DCQCN 覆盖 128 QP
 - [x] UD 传输上板功能验证
-- [x] RoCE CM 上板验证：`rping`、`ucmatose`（含多连接）、`rdma_server` / `rdma_client`、perftest `-R` 两个方向全部通过
+- [x] RoCE CM 上板验证：`rping`、`ucmatose`（含多连接）、`rdma_server` / `rdma_client`、UD 的 `udaddy`、perftest `-R` 两个方向全部通过
 - [x] NCCL 双机：六类集合通信经 RoCE 传输，数据校验全部正确
 - [x] 1x400G / 1x200G / 1x100G / 1x40G 端口模式，X86_64 与 ARM_64 双架构软件栈
 - [x] GPUDirect RDMA 软件栈（`dma-buf` MR 注册），上板验证进行中
@@ -319,7 +319,7 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
 
 ### 10.2 扩大适配场景
 
-在已打通的 RoCE CM 与 NCCL 基础上：完成 UD 经 `rdma_cm` 建链（`udaddy`，需要按工作请求携带目的地址）；完成 GPUDirect RDMA（`dma-buf`）上板验证，让 NCCL 数据直达显存；完成 PFC 与 DCQCN 拥塞控制的上板验证；并覆盖更多实际负载形态：P/D 分离推理中的 KV Cache 跨节点搬运、训练侧的混合并行通信模式，以及多厂商网卡与交换机的互通矩阵。
+在已打通的 RoCE CM 与 NCCL 基础上：完成 GPUDirect RDMA（`dma-buf`）上板验证，让 NCCL 数据直达显存；完成 PFC 与 DCQCN 拥塞控制的上板验证；并覆盖更多实际负载形态：P/D 分离推理中的 KV Cache 跨节点搬运、训练侧的混合并行通信模式，以及多厂商网卡与交换机的互通矩阵。
 
 ### 10.3 800G（2027 年目标）
 
