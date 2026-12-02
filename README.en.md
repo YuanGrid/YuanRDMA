@@ -104,12 +104,14 @@ The full path of one RDMA operation, from application submission to usable data 
 ### 4.1 RDMA line-rate transport
 
 - **Native stack**: RoCEv2 RC / UD in RTL; assembly and parsing happen on the card, off the host software stack.
-- **RC semantics**: Write / Write with Immediate / Read / Send / Send with Immediate; PSN, ACK / NAK, Go-back-N retransmission and timeouts, and ICRC all in hardware.
+- **RC semantics**: Write / Write with Immediate / Read / Send / Send with Immediate; PSN, ACK / NAK, Go-back-N retransmission and timeouts, and ICRC all in hardware. NAK and retransmission follow the IBTA specification: one NAK-Sequence per PSN gap, with NAK-Sequence, implied NAK and timeouts sharing `retry_count`; verified against ConnectX-7.
 - **UD semantics**: Send / Send with Immediate (with DETH); the CQE reports the source QPN.
 - **Single-QP line rate**: one QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs — the transmit direction is now capped by port bandwidth. `QP_NUM` defaults to 128, scalable to 4096.
+- **On-card loopback**: when the destination QP is on the same card, packets loop back inside the card without touching the wire; local-destination request admission keeps WRITE / SEND lossless, at 264 Gb/s for one QP and 375 Gb/s for 4 QPs.
 - **Two connection setups**: RoCE CM (CM MADs over QP1 / GSI, the standard `rdma_cm` route), or TCP-based exchange (NCCL and perftest trade QP information over verbs, no CM needed).
 - **QPN window**: QPNs sit in a base-aligned contiguous window; `FORCE_MAX_QP` / `FORCE_QPN_BASE` stay in sync between software and RTL.
 - **PFC lossless**: per-priority transmit admission per IEEE 802.1Qbb, PFC frames handled by the F-tile hard MAC.
+- **Receive steering**: RoCE data frames and MAC Control (PAUSE / PFC) frames are filtered on the card before the netdev path, so a saturated RoCE link leaves netdev receive and its interrupts untouched.
 - **DCQCN**: full RP / NP / CNP across every QP, all parameters register-configurable.
 - **Run-time tuning**: PFC priorities, DSCP, ECN thresholds, DCQCN rates and timers readable and writable online, no firmware rebuild.
 - **Multi-rate port**: 1x400G / 1x200G / 1x100G / 1x40G selected by firmware build; the verbs interface and the software stack above it stay unchanged.
@@ -184,24 +186,24 @@ Queues, tables and memory translation are consolidated below; the figures follow
 
 ## 6 Performance
 
-Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.03-B0136-20261201-1X400G`.
+Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.03-B0138-20261202-1X400G`.
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code> (1 QP)</td><td style="width:37%"><strong>353.0 Gb/s (88.3%)</strong></td><td style="width:37%">205.2 Gb/s (51.3%)</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">93.0 Gb/s (23.3%)</td><td style="width:37%">89.7 Gb/s (22.4%)</td></tr>
-<tr><td style="width:26%"><code>ib_send_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">204.2 Gb/s (51.1%)</td></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code> (4 QP)</td><td style="width:37%"><strong>368.9 Gb/s (92.2%)</strong></td><td style="width:37%"><strong>327.7 Gb/s (81.9%)</strong></td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">205.2 Gb/s (51.3%)</td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">93.1 Gb/s (23.3%)</td><td style="width:37%">86.4 Gb/s (21.6%)</td></tr>
+<tr><td style="width:26%"><code>ib_send_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">204.3 Gb/s (51.1%)</td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.0 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (4 QP)</td><td style="width:37%"><strong>368.8 Gb/s (92.2%)</strong></td><td style="width:37%"><strong>327.7 Gb/s (81.9%)</strong></td></tr>
 </table>
 
 </td></tr>
 </table>
 
-Percentages are of the 400 Gb/s line rate. With MTU 1024 the payload ceiling of a 400GbE port is about 370 Gb/s. A single QP transmits at 353 Gb/s, on par with 4 QPs, so the transmit direction is capped by port bandwidth. In the receive direction, with 4 QPs `ib_write_bw` with YuanNIC as server reaches 370 Gb/s and `ib_read_bw` with YuanNIC as client reaches 369 Gb/s, also at the port ceiling; a single QP receives at about 204–205 Gb/s. Single-QP RDMA Read, at about 90–93 Gb/s, is the main remaining gap.
+Percentages are of the 400 Gb/s line rate. With MTU 1024 the payload ceiling of a 400GbE port is about 370 Gb/s. A single QP transmits at 353 Gb/s, on par with 4 QPs, so the transmit direction is capped by port bandwidth. In the receive direction, with 4 QPs `ib_write_bw` with YuanNIC as server reaches 370 Gb/s and `ib_read_bw` with YuanNIC as client reaches 369 Gb/s, also at the port ceiling; a single QP receives at about 204–205 Gb/s. Single-QP RDMA Read, at about 86–93 Gb/s, is the main remaining gap.
 
 Latency (2 B messages, one-way, typical / p99):
 
@@ -210,15 +212,15 @@ Latency (2 B messages, one-way, typical / p99):
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.73 / 2.81 µs</strong></td><td style="width:37%"><strong>2.66 / 2.75 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.39 / 4.50 µs</td><td style="width:37%">3.12 / 3.30 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.92 / 3.08 µs</td><td style="width:37%">2.89 / 2.96 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.73 / 2.87 µs</strong></td><td style="width:37%"><strong>2.63 / 2.76 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.38 / 4.51 µs</td><td style="width:37%">3.04 / 3.13 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.91 / 3.06 µs</td><td style="width:37%">2.91 / 3.02 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-Write latency is 2.66–2.73 µs on both ends and send latency 2.89–2.92 µs; read latency is 4.39 µs as client and 3.12 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
+Write latency is 2.63–2.73 µs on both ends and send latency 2.91 µs; read latency is 4.38 µs as client and 3.04 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
 
 ## 7 Supported Hardware
 
@@ -307,6 +309,9 @@ Done:
 - [x] Per-priority PFC gating
 - [x] 128 QPs / 64 CQs / 131072 MTT entries; DCQCN across all 128 QPs
 - [x] UD transport validated on board
+- [x] Lossless on-card loopback for WRITE / SEND: 264 Gb/s for one QP, 375 Gb/s for 4 QPs
+- [x] RC retransmission per the IBTA specification (one NAK-Sequence per PSN gap; NAK-Sequence, implied NAK and timeouts share `retry_count`), verified against ConnectX-7
+- [x] RoCE data frames and PAUSE / PFC frames filtered on the card, kept off the netdev path
 - [x] RoCE CM validated on board: `rping`, `ucmatose` (including multiple connections), `rdma_server` / `rdma_client`, UD `udaddy` and perftest `-R` all pass in both directions
 - [x] NCCL across two nodes: six collective types run over RoCE with all data checks passing
 - [x] 1x400G / 1x200G / 1x100G / 1x40G port modes, and a software stack on both X86_64 and ARM_64
@@ -316,7 +321,7 @@ In progress and beyond, along three tracks:
 
 ### 10.1 400G performance work and a collective communication library
 
-A single QP now transmits at 353 Gb/s (88% of line rate), on par with 4 QPs and at 95% of the port's payload ceiling with MTU 1024 (about 370 Gb/s); the transmit direction is capped by port bandwidth. Next: DMA read credits are already about 94% utilized and are the next wall; harden the timing margin of the RoCE engine's 250 MHz clock; and extend the single-QP work to RDMA Read and the receive direction. On that basis, consolidate multi-QP dispatch, congestion feedback and retransmission into reusable communication primitives. A collective communication library (AllReduce / AllGather / ReduceScatter) is built on top, so upper layers no longer manage QP parallelism themselves.
+A single QP now transmits at 353 Gb/s (88% of line rate), on par with 4 QPs and at 95% of the port's payload ceiling with MTU 1024 (about 370 Gb/s); the transmit direction is capped by port bandwidth. Next: DMA read credits are already about 94% utilized and are the next wall; harden the timing margin of the RoCE engine's 250 MHz clock; and extend the single-QP work to RDMA Read and the receive direction; on-card loopback RDMA Read currently runs at about 31 Gb/s and relies on retransmission, so the next step extends loopback admission to read responses. On that basis, consolidate multi-QP dispatch, congestion feedback and retransmission into reusable communication primitives. A collective communication library (AllReduce / AllGather / ReduceScatter) is built on top, so upper layers no longer manage QP parallelism themselves.
 
 ### 10.2 Broader workload coverage
 
