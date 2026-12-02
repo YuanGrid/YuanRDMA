@@ -1,0 +1,25 @@
+# NVIDIA 公开文档存档
+
+本目录是 NVIDIA 公开发布的 RoCE 拥塞控制（DCQCN、ZTR-RTT）、无损网络（PFC / ECN / QoS）、自适应重传、RDMA 计数器与 NCCL 相关文档的存档副本，供开发和调试时离线查阅。版权归 NVIDIA Corporation 所有；官网内容会持续更新，以 NVIDIA 官网最新版为准。
+
+- `.pdf`：NVIDIA 官网提供的 PDF 导出，原样保存。
+- `.md`：官网只有网页的，取正文转成 Markdown（去掉导航、页脚和脚本；图片只保留指向原站的链接；公式保留 LaTeX 源码），文件头注明原始 URL、文档版本和抓取日期。
+
+| 文件 | 标题 | 覆盖内容 | 原始 URL | 版本 / 日期 | 抓取日期 |
+|---|---|---|---|---|---|
+| `doca-dcqcn-cc-parameters-3.6.0.md` | DCQCN CC Parameters | DCQCN 各参数（alpha 更新、降速、升速、CNP）在 WinOF / MLNX_OFED / NVConfig 下的名称、单位、取值范围与默认值 | <https://networking-docs.nvidia.com/doca/archive/3-6-0/dcqcn-cc-parameters> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `doca-dcqcn-cc-algorithm-3.6.0.md` | DCQCN CC Algorithm | DCQCN 的 CP / NP / RP 分工，alpha 更新、降速、Fast Recovery / AI / HAI 升速的规则与公式 | <https://networking-docs.nvidia.com/doca/archive/3-6-0/dcqcn-cc-algorithm> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `doca-congestion-control-infrastructure-3.6.0.md` | Congestion Control Infrastructure | 网卡原生拥塞控制算法（DCQCN、ZTR-RTT）总览，`USER_PROGRAMMABLE_CC` 与 PPCC 寄存器的作用 | <https://networking-docs.nvidia.com/doca/archive/3-6-0/congestion-control-infrastructure> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `doca-ztr-rtt-cc-algorithm-3.6.0.md` | ZTR-RTT CC Algorithm | Zero Touch RoCE 基于 RTT 的拥塞控制：拥塞判据、速率更新、RTT 测量流程 | <https://networking-docs.nvidia.com/doca/archive/3-6-0/ztr-rtt-cc-algorithm> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `doca-ztr-rtt-cc-parameter-and-counter-configuration-3.6.0.md` | ZTR-RTT CC Parameter and Counter Configuration | ZTR-RTT 参数表（默认值、推荐范围）、算法计数器、用 `mlxreg` 读写 PPCC 调参与调试 | <https://networking-docs.nvidia.com/doca/archive/3-6-0/ztr-rtt-cc-parameter-and-counter-configuration> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `doca-rdma-over-converged-ethernet-3.6.0.md` | RDMA over Converged Ethernet | RoCEv1 / v2 封装、GID 表与 sysfs 路径、QP 与 RDMA CM 的 RoCE 模式选择、ToS / DSCP 映射、Force DSCP / TTL | <https://networking-docs.nvidia.com/doca/archive/3-6-0/rdma-over-converged-ethernet> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `doca-ethernet-qos-2025-05-05.pdf` | Ethernet QoS | ToS → sk_prio → UP → TC 映射，`mlnx_qos` 用法（PFC、ETS、trust、dscp2prio、接收缓冲）与限速 | <https://docs.nvidia.com/doca/sdk/ethernet-qos.pdf> | PDF 生成于 2025-05-05，正文与 DOCA 3.6.0 网页一致 | 2026-12-02 |
+| `doca-flow-control-2025-05-05.pdf` | Flow Control | 主机侧 PFC 配置（`mlnx_qos`、LLDP DCBX）、每优先级 pause 计数器、PFC storm prevention、dropless RQ | <https://docs.nvidia.com/doca/sdk/flow-control.pdf> | PDF 生成于 2025-05-05，正文与 DOCA 3.6.0 网页一致 | 2026-12-02 |
+| `doca-explicit-congestion-notification-2025-05-05.pdf` | Explicit Congestion Notification | 主机侧 ECN 使能，`/sys/class/net/<if>/ecn/` 下 RP / NP 的开关与参数路径 | <https://docs.nvidia.com/doca/sdk/explicit-congestion-notification.pdf> | PDF 生成于 2025-05-05，正文与 DOCA 3.6.0 网页一致 | 2026-12-02 |
+| `doca-ethtool-2025-05-05.pdf` | Ethtool | mlx5 支持的 ethtool 选项：pause 查询与设置（`-a` / `-A`）、私有标志、`-S` 统计、链路模式 | <https://docs.nvidia.com/doca/sdk/ethtool.pdf> | PDF 生成于 2025-05-05，正文与 DOCA 3.6.0 网页一致 | 2026-12-02 |
+| `adaptive-retransmission-parameters-control-rev1.0-2025-08.pdf` | Adaptive Retransmission: Parameters Control | 自适应重传：ROCE_ACCL 寄存器字段、超时档位（profile / timeout range）与计算公式、使能方法、已知问题、使用示例 | <https://docs.nvidia.com/networking/display/adaptive-retransmission-parameters-control.pdf> | Rev 1.0（2025-08，PDF 生成于 2025-08-18） | 2026-12-02 |
+| `doca-telemetry-service-guide-3.6.0.md` | DOCA Telemetry Service Guide | 计数器释义：IB 端口 `counters`、`hw_counters`（`out_of_sequence`、`packet_seq_err`、`local_ack_timeout_err`、`np_cnp_sent`、`rp_cnp_handled` 等）与 ethtool 物理口计数器（`rx_pause_ctrl_phy` 等），见 Telemetry Providers 下的 Sysfs、Ethtool Counters 两节 | <https://networking-docs.nvidia.com/doca/archive/3-6-0/doca-telemetry-service-guide> | DOCA 3.6.0（页面更新于 2026-11-16） | 2026-12-02 |
+| `nccl-environment-variables-2.32.3.md` | NCCL User Guide: Environment Variables | NCCL 全部环境变量，含 `NCCL_IB_HCA`、`NCCL_IB_GID_INDEX`、`NCCL_IB_TC`、`NCCL_IB_SL`、`NCCL_IB_TIMEOUT`、`NCCL_IB_RETRY_CNT` 等 | <https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html> | NCCL 2.32.3 | 2026-12-02 |
+| `nccl-networking-troubleshooting-2.32.3.md` | NCCL User Guide: Networking Troubleshooting | 网口选择、NIC 级检查、`ib_write_bw` / `ib_write_lat` 测试、RDMA 统计与 RoCE 端口错误、拥塞计数器排查 | <https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/networking_troubleshooting.html> | NCCL 2.32.3 | 2026-12-02 |
+| `cumulus-linux-roce-5.19.md` | Cumulus Linux User Guide: RDMA over Converged Ethernet - RoCE | 交换机侧 RoCE lossless / lossy 模式（`nv set qos roce`）及其默认 PFC / ECN / ETS 配置 | <https://docs.nvidia.com/networking-ethernet-software/cumulus-linux-519/Layer-1-and-Switch-Ports/Quality-of-Service/RDMA-over-Converged-Ethernet-RoCE/> | Cumulus Linux 5.19 | 2026-12-02 |
+| `cumulus-linux-qos-5.19.md` | Cumulus Linux User Guide: Quality of Service | 交换机侧 trust 与标记、Link Pause、PFC 与 PFC watchdog、ECN 与 Dynamic ECN、缓冲区调优、QoS 计数器 | <https://docs.nvidia.com/networking-ethernet-software/cumulus-linux-519/Layer-1-and-Switch-Ports/Quality-of-Service/> | Cumulus Linux 5.19 | 2026-12-02 |
