@@ -825,9 +825,10 @@ drop:
 /*
  * eth0 的收包挂钩。yuanmcdma 走 netif_receive_skb，rx_handler 在协议栈之前、tcpdump 之后
  * 被调用，所以抓包仍然看得到这些帧。分类见 fgsi_classify（yuanrdma_gsi_packet.h）：
- *   - PASS（不是 IPv4 无选项 / 不是 UDP / 分片 / 目的 IP 不是本端 RoCEv2 地址 / 端口不是 4791 /
- *     dest QP != 1 的 UD）→ 原样放行；
- *   - RC（UDP 4791 但不是 UD SEND）→ 计 rx_rc_dropped，drop_rc_on_netdev 时丢弃；
+ *   - PASS（不是 IPv4 无选项 / 不是 UDP / 分片 / 目的 IP 不是本端 RoCEv2 地址 / 端口不是 4791）
+ *     → 原样放行；
+ *   - RC（UDP 4791、发给本端、不是 QP1 的 UD SEND：RC / UD 数据、ACK、CNP……）→ 计 rx_rc_dropped，
+ *     drop_rc_on_netdev 时丢弃。FPGA 默认已把这类帧挡在 QDMA 外，这里是旧镜像 / 关掉硬件过滤时的兜底；
  *   - QP1 → 校验并交付，帧被消费。
  * 返回 RX_HANDLER_CONSUMED 时 __netif_receive_skb **不会**再释放 skb（约定是 handler
  * 已经接手），所以每条 CONSUMED 路径都必须自己释放，否则每帧泄漏一个 skb。
@@ -837,7 +838,7 @@ static rx_handler_result_t yuanrdma_gsi_rx(struct sk_buff **pskb)
 {
 	struct sk_buff *skb = *pskb;
 	struct yuanrdma_dev *dev = rcu_dereference(skb->dev->rx_handler_data);
-	u8 buf[FGSI_L3_HDR_LEN + FGSI_DETH_LEN + FGSI_IMM_LEN];
+	u8 buf[FGSI_CLASSIFY_LEN];
 	struct sk_buff *copy;
 	const u8 *l3;
 
@@ -845,7 +846,7 @@ static rx_handler_result_t yuanrdma_gsi_rx(struct sk_buff **pskb)
 		return RX_HANDLER_PASS;
 	if (skb->protocol != htons(ETH_P_IP))
 		return RX_HANDLER_PASS;
-	/* 只在包头完整时预判；不够长就放行交给协议栈 */
+	/* 只取分类要看的 IP/UDP/BTH（40 B）：ACK 整个 L3 才 48 B，多取就取不到、被当成非 RoCE 漏计 */
 	l3 = skb_header_pointer(skb, 0, sizeof(buf), buf);
 	if (!l3)
 		return RX_HANDLER_PASS;

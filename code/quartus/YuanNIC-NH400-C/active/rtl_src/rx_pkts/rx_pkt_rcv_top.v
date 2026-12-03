@@ -28,6 +28,14 @@
 //   avm_config 对 user_avm_wait 没有超时保护，直接删掉会让该 BAR 的总线访问永久挂住。
 //   所以这里保留一个 avm_register 作为空寄存器文件：正常握手、读回恒 0、写丢弃。
 //   寄存器地址空间仍在（不越界、不报错），只是不再有功能。
+//
+// （2026-12-01）：RoCEv2 数据面帧不进 QDMA（判据与实现见 rx_mux_nto1.sv）。空寄存器文件改成 4 个寄存器
+//   （slot 0x0140_0000 内偏移，axil_aclk 域；未列出的地址仍读 0、写丢）：
+//     0x000  bit0 过滤使能，复位 1（FPGA 重配 / 软复位后自动打开）；写 0 放行全部帧（eth0 上抓 RoCE 调试用）
+//     0x004  lane0 被挡帧数（mac_clk 计数器直接跨域读，与 system_config 的调试计数同一口径，偶有撕裂读）
+//     0x008  lane1 被挡帧数
+//     0x00C  标识 0x52464C01（"RFL" + 版本 1）：读到 0 说明镜像没有这个功能
+//   使能进 mac_clk 前两级同步。system_config 0x0F0/0x0F4 的 eth_fifo_full_err_cnt 随之改为不含被挡帧（FIFO 满 / MAC 错误位）。
 //////////////////////////////////////////////////////////////////////////////////  
 
 module rx_pkt_rcv_top#(
@@ -79,17 +87,20 @@ module rx_pkt_rcv_top#(
     input                           mac_clk
 );
 
-    // ---------------------------------------------------------------- 空寄存器文件
-    // 只为维持 AVM 握手（见文件头）。reg_dout 恒 0：读回全 0，写入被丢弃。
-    wire            reg_en_unused  ;
-    wire            reg_we_unused  ;
-    wire [27:0]     reg_addr_unused;
-    wire [31:0]     reg_din_unused ;
+    // ---------------------------------------------------------------- 寄存器文件
+    localparam [31:0]   RX_FILT_ID     = 32'h52464C01;
+    wire                reg_en         ;
+    wire                reg_we         ;
+    wire [27:0]         reg_addr       ;
+    wire [31:0]         reg_din        ;
+    reg  [31:0]         reg_dout       ;
+    reg                 roce_filt_en_cfg;        // axil_aclk 域
+    wire [63:0]         roce_filt_cnt  ;         // mac_clk 域，{lane1, lane0}
 
     avm_register #(
         .ADDR_W                     (28                     ),
         .DATA_W                     (32                     )
-    ) u_avm_stub (
+    ) u_avm_reg (
         .avm_addr                   (s_avm_addr             ),
         .avm_read                   (s_avm_read             ),
         .avm_write                  (s_avm_write            ),
@@ -99,14 +110,36 @@ module rx_pkt_rcv_top#(
         .avm_rvld                   (s_avm_rvld             ),
         .avm_rspo                   (s_avm_rspo             ),
         .avm_wrsp                   (s_avm_wrsp             ),
-        .reg_en                     (reg_en_unused          ),
-        .reg_we                     (reg_we_unused          ),
-        .reg_addr                   (reg_addr_unused        ),
-        .reg_din                    (reg_din_unused         ),
-        .reg_dout                   (32'd0                  ),
+        .reg_en                     (reg_en                 ),
+        .reg_we                     (reg_we                 ),
+        .reg_addr                   (reg_addr               ),
+        .reg_din                    (reg_din                ),
+        .reg_dout                   (reg_dout               ),
         .clk                        (axil_aclk              ),
         .rst_n                      (axil_rstn              )
     );
+
+    always @(posedge axil_aclk) begin
+        if (!axil_rstn)
+            roce_filt_en_cfg <= 1'b1;
+        else if (reg_we && reg_addr[11:0] == 12'h000)
+            roce_filt_en_cfg <= reg_din[0];
+    end
+
+    // 读数据寄存一拍（avm_register 在 reg_en 后第 2 拍取 reg_dout），跨域的计数器只进这一个寄存器
+    always @(posedge axil_aclk) begin
+        case (reg_addr[11:0])
+            12'h000: reg_dout <= {31'd0, roce_filt_en_cfg};
+            12'h004: reg_dout <= roce_filt_cnt[31:0];
+            12'h008: reg_dout <= roce_filt_cnt[63:32];
+            12'h00C: reg_dout <= RX_FILT_ID;
+            default: reg_dout <= 32'd0;
+        endcase
+    end
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg     [1:0]       roce_filt_en_sync;
+    always @(posedge mac_clk) roce_filt_en_sync <= {roce_filt_en_sync[0], roce_filt_en_cfg};
 
     // ---------------------------------------------------------------- 收包合并
     // 唯一的收包通路：两个 MAC 口的 AXIS 合并成一路。
@@ -129,6 +162,7 @@ module rx_pkt_rcv_top#(
         // {过滤丢弃, fcs, err[1:0]}；B6462 删掉它之后两路 3 位直接拼成 6 位接 8 位口，位全错开：路 1 的 FCS 位落到
         // 路 0 的 bit3 / 路 1 看到恒 0（路 1 FCS 错帧照送、路 1 计数恒 0），路 0 的丢弃还带上路 1 的 err[0]（误丢好帧）。
         // 现在每路高位补 0，过滤丢弃位已随 rx_pkt_pkg 删除（台子 test/sim/rx_rcv_tuser）。
+        // RoCE 数据面过滤在 rx_mux_nto1 内部按帧头判、走 roce_filt_en，不占这里的 tuser 位。
         .s_axis_rx_tuser            ({1'b0,s_axis_rx1_tuser_err,1'b0,s_axis_rx0_tuser_err}),
         .m_axis_rx_tvalid           (m_axis_rx_tvalid       ),
         .m_axis_rx_tdata            (m_axis_rx_tdata        ),
@@ -140,7 +174,9 @@ module rx_pkt_rcv_top#(
         .eth_mfmd_err_cnt           (eth_mfmd_err_cnt       ),
         .eth_under_over_err_cnt     (eth_under_over_err_cnt ),
         .eth_plen_err_cnt           (eth_plen_err_cnt       ),
-        .eth_fifo_full_err_cnt      (eth_fifo_full_err_cnt  )
+        .eth_fifo_full_err_cnt      (eth_fifo_full_err_cnt  ),
+        .roce_filt_en               (roce_filt_en_sync[1]   ),
+        .roce_filt_cnt              (roce_filt_cnt          )
     );
 
     // timestamp_delay_type 原本由 packet_adapter_register 驱动（测试仪的时间戳延迟补偿）。

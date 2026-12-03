@@ -329,9 +329,15 @@ static inline int fgsi_parse(const u8 *l3, size_t length, struct fgsi_rx *r)
 
 /* fgsi_classify 的结果 */
 #define FGSI_CLASS_PASS		0	/* 不是发给本端 QP1 / 本端 RoCE 的帧：交给协议栈 */
-#define FGSI_CLASS_RC		1	/* UDP 4791、发给本端，但不是 UD SEND（RC 数据流） */
+#define FGSI_CLASS_RC		1	/* UDP 4791、发给本端、不是 QP1 的 UD SEND：RoCE 数据面帧（RC / UD 数据、ACK、CNP……），引擎已收 */
 #define FGSI_CLASS_QP1		2	/* UD SEND_ONLY[_IMM]、dest QP = 1：软件 GSI 收 */
 #define FGSI_GSI_QPN		1
+/*
+ * 分类要看的字节数（IP + UDP + BTH）。收包挂钩只取这么多：最短的 RoCE 帧是 ACK
+ * （IP20 + UDP8 + BTH12 + AETH4 + ICRC4 = 48 B），多要一个字节都会让它取不到包头、
+ * 被当成「不是 RoCE」放进协议栈且不计数（B0135 上 client 侧几百万个 ACK 就是这样漏掉的）。
+ */
+#define FGSI_CLASSIFY_LEN	FGSI_L3_HDR_LEN
 
 /*
  * 收包分类：l3 指向 IP 头，length 是可用字节数（不到 IP/UDP/BTH 一律 PASS）。
@@ -342,13 +348,16 @@ static inline int fgsi_parse(const u8 *l3, size_t length, struct fgsi_rx *r)
  * 目的 IP 必须按大端取值再比（fgsi_get32），不能拿线上字节和主机序 u32 做 memcmp：
  * 小端机器上两者字节序相反、恒不相等，每一帧 QP1 都会被静默放行，
  * 表现为 gsi_stats 全 0、CM 永远连不上。
+ *
+ * dest QP != 1 的 UD SEND（用户态 UD QP 的数据）与 RC 一样归 RC 类：引擎已经收了，
+ * 这一份只是线上复制进 QDMA 的副本（FPGA 侧默认已挡，见 rx_mux_nto1 的，过滤）。
  */
 static inline int fgsi_classify(const u8 *l3, size_t length, u32 local_ip)
 {
 	const u8 *udp = l3 + FGSI_IP_LEN;
 	const u8 *bth = udp + FGSI_UDP_LEN;
 
-	if (length < FGSI_L3_HDR_LEN)
+	if (length < FGSI_CLASSIFY_LEN)
 		return FGSI_CLASS_PASS;
 	if (l3[0] != 0x45 || l3[9] != 17)
 		return FGSI_CLASS_PASS;		/* 只认 IPv4 无选项 + UDP */
@@ -361,7 +370,7 @@ static inline int fgsi_classify(const u8 *l3, size_t length, u32 local_ip)
 	if (bth[0] != FGSI_OP_UD_SEND_ONLY && bth[0] != FGSI_OP_UD_SEND_ONLY_IMM)
 		return FGSI_CLASS_RC;
 	if (fgsi_get24(bth + 5) != FGSI_GSI_QPN)
-		return FGSI_CLASS_PASS;		/* 用户态 UD QP 的帧，归引擎收 */
+		return FGSI_CLASS_RC;		/* 用户态 UD QP 的帧，引擎已收 */
 	return FGSI_CLASS_QP1;
 }
 

@@ -23,14 +23,30 @@ module rx_mux_nto1 #(
     output  wire    [RCV_NUM*32-1:0]        eth_mfmd_err_cnt,
     output  wire    [RCV_NUM*32-1:0]        eth_under_over_err_cnt,
     output  wire    [RCV_NUM*32-1:0]        eth_plen_err_cnt,
-    output  wire    [RCV_NUM*32-1:0]        eth_fifo_full_err_cnt
+    output  wire    [RCV_NUM*32-1:0]        eth_fifo_full_err_cnt,
+    // RoCEv2 数据面帧不进 QDMA：使能（s_clk 域，调用方已同步，准静态）与每路被挡帧数（s_clk 域计数器）
+    input   wire                            roce_filt_en,
+    output  wire    [RCV_NUM*32-1:0]        roce_filt_cnt
 );
     reg                                     s_axis_fifo_valid[RCV_NUM-1:0];
     reg     [DATA_W-1:0]                    s_axis_fifo_data[RCV_NUM-1:0];
     reg     [KEEP_W-1:0]                    s_axis_fifo_keep[RCV_NUM-1:0];
     reg                                     s_axis_fifo_last[RCV_NUM-1:0];
     reg                                     s_axis_fifo_drop[RCV_NUM-1:0];
-    wire        s_axis_fifo_drop_eff[RCV_NUM-1:0];   // 有效丢弃：drop 寄存器 | 本拍 FIFO 满
+    wire        s_axis_fifo_drop_eff[RCV_NUM-1:0]; // 有效丢弃：drop 寄存器 | 本拍 FIFO 满 | RoCE 数据面帧
+    // 输入寄存级 A（每路）：线上原样寄存一拍，同时寄存头部字段的分段比较结果（见下方 generate 里的说明）
+    localparam int                          RF_NM = 11;                 // 匹配段：62 位头部字段按 6 位切 11 段（末段 2 位 + 使能）
+    localparam int                          RF_NQ = 4;                  // dest QP 段：24 位切 4 段
+    reg                                     a_valid[RCV_NUM-1:0];
+    reg     [DATA_W-1:0]                    a_data[RCV_NUM-1:0];
+    reg     [KEEP_W-1:0]                    a_keep[RCV_NUM-1:0];
+    reg                                     a_last[RCV_NUM-1:0];
+    reg     [3:0]                           a_user[RCV_NUM-1:0];
+    reg     [RF_NM-1:0]                     a_pm[RCV_NUM-1:0];          // 全 1 = IPv4/IHL5/非分片/UDP/dport 4791 且过滤使能
+    reg     [RF_NQ-1:0]                     a_pq[RCV_NUM-1:0];          // 全 1 = BTH dest QP == 1
+    reg                                     rf_in_frame[RCV_NUM-1:0];   // A 级帧内标志（求 SOP）
+    reg                                     rf_drop[RCV_NUM-1:0];       // 与 s_axis_fifo_* 同拍：本帧是 RoCEv2 数据面帧
+    reg                                     roce_filt_vld[RCV_NUM-1:0];
     wire                                    s_axis_fifo_ready[RCV_NUM-1:0];
     wire                                    m_axis_fifo_valid[RCV_NUM-1:0];
     wire    [DATA_W-1:0]                    m_axis_fifo_data[RCV_NUM-1:0];
@@ -116,19 +132,51 @@ module rx_mux_nto1 #(
     reg     [1:0]                           fir_info_reg;
     reg                                     fir_info_reg_vld;
     reg                                     sec_info_reg_vld;
+    // 头部字段（帧首拍内，字节 b 在 [b*8 +: 8]）与常数：
+    //   EtherType 0x0800（字节 12..13）、版本 / IHL 0x45（14）、flags/offset 的 MF + offset[12:8]（20 低 6 位）与 offset[7:0]（21）全 0、
+    //   protocol 17（23）、UDP dport 4791（36..37）；BTH dest QP（47..49）== 1 则豁免
+    localparam [61:0] RF_MC = {16'hB712, 8'h11, 8'h00, 6'h00, 8'h45, 16'h0008};
+    localparam [23:0] RF_QC = 24'h010000;
     generate
         for(genvar i=0 ; i<RCV_NUM ; i=i+1)begin 
+            // A 级：线上原样寄存一拍（帧内容、帧边界、错误位都不动），后面原有逻辑把 A 级当输入，只整体晚一拍。
+            // 同拍把 86 位头部比较切成 15 段、每段 ≤ 6 个输入（1 级 LUT）寄存进 a_pm / a_pq。
+            wire [DATA_W-1:0] in_d  = s_axis_rx_tdata[i*DATA_W+:DATA_W];
+            wire [61:0]       rf_mv = {in_d[36*8 +: 16], in_d[23*8 +: 8], in_d[21*8 +: 8], in_d[20*8 +: 6],
+                                       in_d[14*8 +: 8], in_d[12*8 +: 16]};
+            wire [23:0]       rf_qv = in_d[47*8 +: 24];
             always @(posedge s_clk ) begin
-                s_axis_fifo_valid[i] <= s_axis_rx_tvalid[i];
-                s_axis_fifo_data[i]  <= s_axis_rx_tdata[i*DATA_W+:DATA_W];
-                s_axis_fifo_keep[i]  <= s_axis_rx_tkeep[i*KEEP_W+:KEEP_W];
-                s_axis_fifo_last[i]  <= s_axis_rx_tlast[i];
+                a_valid[i] <= s_axis_rx_tvalid[i];
+                a_data[i]  <= in_d;
+                a_keep[i]  <= s_axis_rx_tkeep[i*KEEP_W+:KEEP_W];
+                a_last[i]  <= s_axis_rx_tlast[i];
+                a_user[i]  <= s_axis_rx_tuser[i*4+:4];
+            end
+            wire [RF_NM-1:0]  pm_n;
+            wire [RF_NQ-1:0]  pq_n;
+            for(genvar k=0 ; k<RF_NM-1 ; k=k+1)begin : g_pm
+                assign pm_n[k] = (rf_mv[6*k +: 6] == RF_MC[6*k +: 6]);
+            end
+            assign pm_n[RF_NM-1] = (rf_mv[61:6*(RF_NM-1)] == RF_MC[61:6*(RF_NM-1)]) & roce_filt_en;
+            for(genvar k=0 ; k<RF_NQ ; k=k+1)begin : g_pq
+                assign pq_n[k] = (rf_qv[6*k +: 6] == RF_QC[6*k +: 6]);
+            end
+            always @(posedge s_clk ) begin
+                a_pm[i] <= pm_n;
+                a_pq[i] <= pq_n;
+            end
+
+            always @(posedge s_clk ) begin
+                s_axis_fifo_valid[i] <= a_valid[i];
+                s_axis_fifo_data[i]  <= a_data[i];
+                s_axis_fifo_keep[i]  <= a_keep[i];
+                s_axis_fifo_last[i]  <= a_last[i];
 
                 if(!rst_n)
                     s_axis_fifo_drop[i] <= 1'b0;
-                else if(s_axis_rx_tvalid[i] & s_axis_rx_tlast[i] & (|s_axis_rx_tuser[(i*4+2)+:2]))
+                else if(a_valid[i] & a_last[i] & (|a_user[i][3:2]))
                     s_axis_fifo_drop[i] <= 1'b1;
-                else if(s_axis_rx_tvalid[i] & (!s_axis_fifo_ready[i]))
+                else if(a_valid[i] & (!s_axis_fifo_ready[i]))
                     s_axis_fifo_drop[i] <= 1'b1;
                 // 2026-11-12：FIFO 在帧中间某拍拒写（本拍 ram_full）时整帧剩余拍一起丢，
                 // 防止帧内有气泡、下一拍到来时 ram_full 已落下而把后半帧写进去拼成残帧。
@@ -144,12 +192,42 @@ module rx_mux_nto1 #(
             // mux 往 drop FIFO 记「保留」而 FIFO 没提交这帧 → info FIFO 比数据 lane 多一条，
             // 合并级从此错位一帧（板上 ping 奇偶交替 ~1 s、新回包先出旧回包紧随，只有重配能清）。
             // 修法：本拍 FIFO 满并入有效丢弃，同一信号送 axis_fifo（拒写即整帧回滚）、drop FIFO 记录与丢帧计数。
-            assign s_axis_fifo_drop_eff[i] = s_axis_fifo_drop[i] | (s_axis_fifo_valid[i] & (!s_axis_fifo_ready[i]));
+            //
+            // RoCEv2 数据面帧挡在 QDMA 之外。rx_path_avst 把线上每一帧同时送给 RoCE 引擎和本模块，
+            // 原来 RC / UD 数据、ACK、READ 响应、CNP 全部再复制一份进 QDMA → eth0：B0135 RoCE 测试时 yuanmcdma
+            // 收包中断几百万次 / 30 s，占住一个核；QDMA 侧慢时这些帧还会把本模块的数据 FIFO 打满、挤掉 ARP / ICMP / TCP。
+            // 判据（与驱动 fgsi_classify 的头部口径一致，只看固定偏移、不看 MAC / IP 地址）：
+            //   EtherType 0x0800、IPv4 版本 / IHL = 0x45、protocol 17、非分片（MF = 0 且 offset = 0）、
+            //   UDP dport 4791、BTH dest QP != 1。dest QP = 1（GSI：CM MAD，驱动软件 GSI 收）照常进 QDMA；
+            //   VLAN / IPv6 / 带选项 / 分片的帧引擎本来就不收，也照常进 QDMA。
+            // 时序（mac_clk，最薄 +0.020）按级寄存：
+            //   输入 → a_pm / a_pq：每段 6 位常数比较（末段 2 位 + 使能），1 级 LUT；
+            //   A 级 → rf_drop：g0 = &a_pm[5:0]、g1 = &a_pm[10:6]、g2 = ~&a_pq（各 1 个 LUT），
+            //   再与 a_valid、rf_in_frame、rf_drop（保持）合成 6 输入，第 2 级 LUT；
+            //   drop_eff 只多一个寄存器输入（3 → 4 输入，级数不变）。数据通路 A → s_axis_fifo_* 0 级。
+            // rf_drop 在帧首拍从 A 级进 s_axis_fifo_* 的同一沿装入、保持到下一帧首拍：单拍帧（ACK 62 B）也赶得上，帧内气泡不影响。
+            // 被挡的帧走与 FIFO 满同一条整帧丢弃路径（axis_fifo 回滚、drop FIFO 记「丢」、info FIFO 不写），合并级的配对与顺序不变。
+            // 计数口径分开：eth_fifo_full_err_cnt 只计被挡以外的整帧丢弃（FIFO 满 / MAC 错误位），roce_filt_cnt 只计被挡帧。
+            always @(posedge s_clk ) begin
+                if(!rst_n) begin
+                    rf_in_frame[i] <= 1'b0;
+                    rf_drop[i]     <= 1'b0;
+                end else if(a_valid[i]) begin
+                    rf_in_frame[i] <= !a_last[i];
+                    if(!rf_in_frame[i])
+                        rf_drop[i] <= (&a_pm[i]) & ~(&a_pq[i]);
+                end
+            end
+
+            assign s_axis_fifo_drop_eff[i] = s_axis_fifo_drop[i] | (s_axis_fifo_valid[i] & (!s_axis_fifo_ready[i])) | rf_drop[i];
 
             always @(posedge s_clk ) begin
+                roce_filt_vld[i]        <= s_axis_fifo_valid[i] & s_axis_fifo_last[i] & rf_drop[i];
                 s_drop_fifo_wen[i]      <= s_axis_fifo_valid[i] & s_axis_fifo_last[i];
                 s_drop_fifo_wdata[i]    <= s_axis_fifo_valid[i] & s_axis_fifo_last[i] & s_axis_fifo_drop_eff[i];
             end
+            // 被挡帧计数（放在本 generate 里，不新增 generate 块，免得后面 genblk 编号整体后移）
+            cnt#(.WIDTH(32))cnt_rf(.clear(cnt_clear_en),.clk(s_clk),.vld(roce_filt_vld[i]),.step({15'b0,1'b1}),.cnt(roce_filt_cnt[i*32+:32]));
         end  
     endgenerate
     //同步fifo写处理  
@@ -403,8 +481,9 @@ module rx_mux_nto1 #(
         eth_under_over_err_vld[1] <= s_axis_rx_tvalid[1] & s_axis_rx_tlast[1] & s_axis_rx_tuser[1*4+:3] == 3'b110;
         eth_plen_err_vld[0]       <= s_axis_rx_tvalid[0] & s_axis_rx_tlast[0] & s_axis_rx_tuser[0*4+:3] == 3'b111;
         eth_plen_err_vld[1]       <= s_axis_rx_tvalid[1] & s_axis_rx_tlast[1] & s_axis_rx_tuser[1*4+:3] == 3'b111;
-        eth_fifo_full_err_vld[0]  <= s_axis_fifo_valid[0] & s_axis_fifo_last[0] & s_axis_fifo_drop_eff[0];
-        eth_fifo_full_err_vld[1]  <= s_axis_fifo_valid[1] & s_axis_fifo_last[1] & s_axis_fifo_drop_eff[1];
+        // 被挡的 RoCE 帧不计在这里（单独计 roce_filt_cnt），这里仍是「FIFO 满 / MAC 错误位」的整帧丢弃
+        eth_fifo_full_err_vld[0]  <= s_axis_fifo_valid[0] & s_axis_fifo_last[0] & s_axis_fifo_drop_eff[0] & (!rf_drop[0]);
+        eth_fifo_full_err_vld[1]  <= s_axis_fifo_valid[1] & s_axis_fifo_last[1] & s_axis_fifo_drop_eff[1] & (!rf_drop[1]);
     end
 
     cnt#(.WIDTH(32))cnt_u00(.clear(cnt_clear_en),.clk(s_clk),.vld(eth_fcs_err_vld[0]),.step({15'b0,1'b1}),.cnt(eth_fcs_err_cnt[0*32+:32]));

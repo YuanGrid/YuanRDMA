@@ -84,7 +84,8 @@ struct yuanrdma_gsi_stats {
 	u64 rx_bad_header;	/* 截短、qkey/pkey 不符、非 UD SEND */
 	u64 rx_no_qp;		/* QP1 不存在或不在 RTR/RTS */
 	u64 rx_no_recv;		/* RQ 空，按 UD 语义静默丢弃 */
-	u64 rx_rc_dropped;	/* 非 QP1 的 RoCE 帧（drop_rc_on_netdev=1 时才在这里丢） */
+	u64 rx_rc_dropped;	/* eth0 上收到的非 QP1 RoCE 数据面帧（RC / UD 数据、ACK……；drop_rc_on_netdev=1 时才在这里丢）。
+				 * FPGA 默认把这类帧挡在 QDMA 外，正常应不涨；涨说明硬件过滤关了或镜像没有这个功能 */
 	/* CM MAD 分类计数（yuanrdma_cm_pkt.h 的 fgcm_classify）：上板时用来确认
 	 * 「REQ 到底有没有到驱动」。attr_id 0x0010..0x001a 映射到下标 0..10。 */
 	u64 cm_rx[11];

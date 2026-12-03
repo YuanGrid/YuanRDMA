@@ -58,6 +58,19 @@
 #   GID_REMOTE  对端 GID 索引，默认 3（192.168.50.2 v2）
 #   BDF         卡在 PCIe 上的地址，yuancli 用，默认 0000:6f:00.0
 #   DIAG_DIR    诊断输出目录，默认 <脚本目录>/work/diag（在仓库 deploy/ 下或包内 tools/ 下运行都一样）
+#   PIN_CPU     小消息时本机 perftest 绑哪个核：auto（默认，自动避开 ifc_mcdma 收包中断核）/ off（不绑）/ 指定核号或列表
+#   PIN_MAX_BYTES  「小消息」上限，默认 4096：消息 ≤ 它的带宽 / 延迟 / UD 用例才绑核（1 MiB 基线不受影响）
+#   SRV_RX_DEPTH   FPGA 作服务端的小消息 send_bw 加 --rx-depth（默认 2048，0 = 不加；本卡 max_recv_wr 4095）
+#
+# 小消息绑核（PIN_CPU，2026-12-01 起）：
+#   本机 perftest 线程被调度到 yuanmcdma 收包中断核（/proc/interrupts 里 ifc_mcdma_netdev 那几个 IRQ 的核）上时，
+#   小消息吞吐整段掉到约 1/3（RC 64 B write -l 1：7.5 → 2.7 Mpps，同一条命令时快时慢、双峰）；
+#   FPGA 作服务端的小消息 send 不绑核、RQ 512 深时主机一忙就 RNR。所以消息 ≤ PIN_MAX_BYTES 时：
+#     - 本机一侧（client 或 server）用 taskset 绑到「没接过 ifc_mcdma 中断、与网卡同 NUMA 节点」编号最大的核；
+#     - FPGA 作服务端的 send_bw 另加 --rx-depth=$SRV_RX_DEPTH（与 2026-11-30 定的服务端口径一致）。
+#   选核看 /proc/interrupts 里「重」的 ifc_mcdma 中断（累计 ≥ 最重那个的 PIN_IRQ_FRAC %，默认 5，且 ≥ PIN_IRQ_MIN，默认 1000）
+#   指向的核（effective_affinity_list）与接过它的核；中断名按 PIN_IRQ_PAT（默认 ifc_mcdma|yuan）匹配；
+#   选不出来就不绑并告警。用的核打在「环境」一节。
 
 set -uo pipefail
 # 判断模块是否已加载：直接读 /proc/modules，不要写成 `lsmod | grep -q`。
@@ -188,6 +201,13 @@ IB_MTU=${IB_MTU:-0}
 DURATION=${DURATION:-30}
 # 单个（用例,长度）组合的客户端超时。正常 = 跑满 DURATION 再加握手/收尾余量。
 CLI_TIMEOUT=${CLI_TIMEOUT:-$(( DURATION + 120 ))}
+# 小消息绑核（见文件头「小消息绑核」）
+PIN_CPU=${PIN_CPU:-auto}
+PIN_MAX_BYTES=${PIN_MAX_BYTES:-4096}
+PIN_IRQ_PAT=${PIN_IRQ_PAT:-ifc_mcdma|yuan}
+PIN_IRQ_MIN=${PIN_IRQ_MIN:-1000}
+PIN_IRQ_FRAC=${PIN_IRQ_FRAC:-5}
+SRV_RX_DEPTH=${SRV_RX_DEPTH:-2048}
 
 # ---- UD（Unreliable Datagram）----
 # UD 用例与 RC 的差别不只是 connection type：
@@ -260,6 +280,94 @@ say()  { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 
+# ---- 小消息绑核：选一个不承载 ifc_mcdma 收包中断的核（PIN_BEGIN..PIN_END 之间可单独抽出来测）
+# PIN_BEGIN
+# "0-3,8,10-11" → 每行一个核号
+cpulist_expand()
+{
+    local part a b
+    local IFS=','
+    for part in $1; do
+        case "$part" in
+            *-*) a=${part%-*}; b=${part#*-}; seq "$a" "$b" ;;
+            "") ;;
+            *) echo "$part" ;;
+        esac
+    done
+}
+
+# 输出：被 ifc_mcdma 中断占着的核（每行一个，可重复）。
+# 只看「重」的中断：累计次数（各核之和）≥ 门限 = max(PIN_IRQ_MIN, 最重那个中断的 PIN_IRQ_FRAC %)。
+# yuanmcdma 每个通道都注册了中断（64 个），effective_affinity 铺满所有核；真正重的是通道 0 的收包中断
+# （B0135：IRQ 83 在 CPU 4 上 1.7 亿次），eth0 发包时各发送通道的完成中断也会各涨几万～几十万次，
+# 用绝对门限会把几乎所有核都排除掉，所以按最重那个的比例取。
+# 对选中的中断取两个来源：现在指向的核（effective_affinity_list；没有就用 smp_affinity_list，但它是「全部核」时不算），
+# 以及本中断在该核上累计 ≥ 门限的核（历史上接过、irqbalance 可能再挪回去）。
+pin_irq_cpus()
+{
+    local procint=${PIN_PROC_INTERRUPTS:-/proc/interrupts} irqdir=${PIN_PROC_IRQ:-/proc/irq}
+    local ncpu all aff a b
+    ncpu=$(awk 'NR==1{print NF; exit}' "$procint")
+    all="0-$(( ncpu - 1 ))"
+    awk -v pat="$PIN_IRQ_PAT" -v min="$PIN_IRQ_MIN" -v frac="$PIN_IRQ_FRAC" -v n="$ncpu" '
+        NR == 1 { for (i = 1; i <= NF; i++) { c = $i; sub(/^CPU/, "", c); id[i] = c }; next }
+        $NF ~ pat {
+            k++; line[k] = $0; t = 0
+            for (i = 1; i <= n; i++) t += $(i + 1)
+            tot[k] = t; if (t > mx) mx = t
+        }
+        END {
+            th = mx * frac / 100; if (th < min) th = min
+            for (j = 1; j <= k; j++) {
+                if (tot[j] < th) continue
+                split(line[j], f, " "); irq = f[1]; sub(/:$/, "", irq); print "IRQ " irq
+                for (i = 1; i <= n; i++) if (f[i + 1] + 0 >= th) print id[i]
+            }
+        }' "$procint" |
+    while read -r a b; do
+        if [ "$a" = "IRQ" ]; then
+            aff=""
+            [ -r "$irqdir/$b/effective_affinity_list" ] && aff=$(cat "$irqdir/$b/effective_affinity_list" 2>/dev/null)
+            if [ -z "$aff" ] && [ -r "$irqdir/$b/smp_affinity_list" ]; then
+                aff=$(cat "$irqdir/$b/smp_affinity_list" 2>/dev/null)
+                [ "$aff" = "$all" ] && aff=""
+            fi
+            [ -n "$aff" ] && cpulist_expand "$aff"
+        else
+            echo "$a"
+        fi
+    done
+}
+
+# 选核：PIN_CPU=off/none/0 长度为空 → 不绑；auto → 候选 = 本进程可用核 − 中断核 − CPU 0，
+# 优先与网卡（BDF）同 NUMA 节点，取编号最大的；其它值原样当作 taskset -c 的核列表。
+pin_pick_cpu()
+{
+    case "${PIN_CPU:-}" in
+        ""|off|none|no) return 1 ;;
+        auto) ;;
+        *) echo "$PIN_CPU"; return 0 ;;
+    esac
+    local allowed busy node nodecpus c pick="" pick_any=""
+    allowed=$(awk '/^Cpus_allowed_list:/{print $2}' "${PIN_PROC_STATUS:-/proc/self/status}")
+    busy=" $(pin_irq_cpus | sort -un | tr '\n' ' ') "
+    node=$(cat "${PIN_SYS_PCI:-/sys/bus/pci/devices}/$BDF/numa_node" 2>/dev/null)
+    nodecpus=""
+    if [ -n "$node" ] && [ "$node" -ge 0 ] 2>/dev/null; then
+        nodecpus=" $(cpulist_expand "$(cat "${PIN_SYS_NODE:-/sys/devices/system/node}/node$node/cpulist" 2>/dev/null)" | tr '\n' ' ') "
+    fi
+    for c in $(cpulist_expand "$allowed"); do
+        [ "$c" = 0 ] && continue
+        case "$busy" in *" $c "*) continue ;; esac
+        pick_any=$c
+        case "$nodecpus" in ""|*" $c "*) pick=$c ;; esac
+    done
+    pick=${pick:-$pick_any}
+    [ -n "$pick" ] || return 1
+    echo "$pick"
+}
+# PIN_END
+
 # ---------------------------------------------------------------- 编译
 if [ "$DO_BUILD" = 1 ]; then
     # --build 只在开发期有意义：包内没有源码和构建脚本
@@ -306,6 +414,18 @@ printf '  FPGA   : yuanrdma0  %s  GID %s   port %s\n' "$NIC_IP" "$GID_LOCAL" "$S
 printf '  CX7    : %s  mlx5_0  %s  GID %s\n' "$PEER_HOST" "$PEER_IP" "$GID_REMOTE"
 printf '  方向   : %s  （client = FPGA 客户端，server = FPGA 服务端）\n' "$SIDES"
 [ -n "$LABEL" ] && printf '  label  : %s\n' "$LABEL"
+PIN_SEL=""
+if PIN_SEL=$(pin_pick_cpu); then
+    printf '  绑核   : 消息 ≤ %s B 的本机 perftest 绑 CPU %s（ifc_mcdma 中断核：%s；PIN_CPU=%s）\n' \
+        "$PIN_MAX_BYTES" "$PIN_SEL" "$(pin_irq_cpus | sort -un | tr '\n' ' ')" "$PIN_CPU"
+else
+    PIN_SEL=""
+    if [ "${PIN_CPU:-}" = auto ]; then
+        warn "  绑核   : 自动选核失败（没有避开 ifc_mcdma 中断的空闲核），小消息不绑核，结果可能出现双峰"
+    else
+        printf '  绑核   : 关（PIN_CPU=%s）\n' "$PIN_CPU"
+    fi
+fi
 
 [ -n "$PEER_PASS" ] || die "PEER_PASS 未设置：对端 root 密码必须显式给出，不再有内置默认值。
     用法：PEER_PASS=<密码> ./roce_perf_test.sh ...
@@ -372,6 +492,15 @@ run_pair()
         cx7_args="$cx7_args -m $IB_MTU"
     fi
 
+    # 小消息：本机 perftest 绑核；FPGA 作服务端的 send_bw 加深 RQ（见文件头「小消息绑核」）
+    local pin=""
+    if [ "$bytes" -le "$PIN_MAX_BYTES" ] 2>/dev/null; then
+        [ -n "$PIN_SEL" ] && pin="taskset -c $PIN_SEL"
+        if [ "$side" = "server" ] && [ "$test" = "send_bw" ] && [ "$SRV_RX_DEPTH" -gt 0 ] 2>/dev/null; then
+            fpga_args="$fpga_args --rx-depth=$SRV_RX_DEPTH"
+        fi
+    fi
+
     if [ "$kind" = "bw" ]; then
         # 只用 -s 指定单一尺寸 + -D 控制时长，不再用 -a 全尺寸扫描
         fpga_args="$fpga_args -D $DURATION --report_gbits -F"
@@ -391,7 +520,7 @@ run_pair()
             2>&1 | grep -E "SRV_OK|SRV_FAIL" || warn "服务端启动异常"
         sleep 1
 
-        timeout "$CLI_TIMEOUT" "$NIC/bin/$tool" $fpga_args "$PEER_IP" > "$logf" 2>&1
+        timeout "$CLI_TIMEOUT" $pin "$NIC/bin/$tool" $fpga_args "$PEER_IP" > "$logf" 2>&1
         rc=$?
     else
         # 服务端在 FPGA：本机后台起。同样用 setsid 脱离当前会话，否则被 Ctrl-C 或
@@ -400,7 +529,7 @@ run_pair()
         srvlog="$SRV_LOG_DIR/srv_${test}_${size}.log"
         pkill -x "$tool" 2>/dev/null
         sleep 0.5
-        setsid nohup "$NIC/bin/$tool" $fpga_args > "$srvlog" 2>&1 < /dev/null &
+        setsid nohup $pin "$NIC/bin/$tool" $fpga_args > "$srvlog" 2>&1 < /dev/null &
         disown 2>/dev/null
         sleep 2
         pgrep -x "$tool" >/dev/null 2>&1 \
@@ -545,6 +674,8 @@ run_ud()
         *) printf '  %-12s FAIL  未知 UD 用例 %s\n' "$test" "$test"; return 1 ;;
     esac
     logf="$UD_LOG_DIR/$test-$side-$size-$(date +%H%M%S).log"
+    local pin=""
+    [ -n "$PIN_SEL" ] && [ "$size" -le "$PIN_MAX_BYTES" ] 2>/dev/null && pin="taskset -c $PIN_SEL"
 
     if [ "$side" = "client" ]; then
         # 服务端在 CX7
@@ -554,7 +685,7 @@ run_ud()
             pgrep -x $tool >/dev/null && echo SRV_OK || { echo SRV_FAIL; tail -5 /tmp/ud_srv.log; }" \
             2>&1 | grep -q SRV_OK || { printf '  %-12s %-8s FAIL  对端起不来\n' "$test" "$size"; return 1; }
         sleep 1
-        timeout $((DURATION + 120)) "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" \
+        timeout $((DURATION + 120)) $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" \
             -p "$port" -s "$size" $extra "$PEER_IP" > "$logf" 2>&1
         rc=$?
         pkill -x "$tool" 2>/dev/null
@@ -564,7 +695,7 @@ run_ud()
         # ibv_ud_pingpong / ib_send_bw 的服务端不带主机参数、客户端必须带。
         pkill -x "$tool" 2>/dev/null
         sleep 0.5
-        setsid nohup "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" -p "$port" -s "$size" \
+        setsid nohup $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" -p "$port" -s "$size" \
             $extra > "$logf.srv" 2>&1 < /dev/null &
         disown 2>/dev/null
         sleep 3
