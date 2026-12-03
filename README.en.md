@@ -67,7 +67,7 @@ Organisations and individuals interested in taking part are welcome to reach us 
 
 2. **Distributed and object storage vendors → NVMe-oF front ends and the data plane of KV / object stores → low latency plus MR capacity.** RDMA Read / Write bypass the kernel stack, with a single write at roughly 2.7 µs; 128 QPs and up to 512 MiB per MR carry NVMe-oF front ends and the data plane of distributed KV / object stores. Workloads that repeatedly write one large buffer to a remote node — KVCache offload, parameter servers — are exactly the shape Write with Immediate plus asynchronous completion was built for. The boundary between storage and compute is redrawn: remote memory costs almost as little to reach as local memory.
 
-3. **Inference service providers → KV-cache transfer between nodes under prefill/decode disaggregation → direct GPU-memory access with no staging copies.** GPUDirect RDMA (dma-buf MR registration) carries data straight to GPU memory without staging through host memory, removing two copies when KV cache moves between nodes; IBGDA lets the GPU ring the doorbell itself, lifting the CPU off the submission path. Both are implemented, with on-board validation in progress — communication moving from "the CPU does it on our behalf" to "the device does it itself" is the precondition for inference clusters at ten-thousand-GPU scale.
+3. **Inference service providers → KV-cache transfer between nodes under prefill/decode disaggregation → direct GPU-memory access with no staging copies.** GPUDirect RDMA (dma-buf MR registration) carries data straight to GPU memory without staging through host memory, removing two copies when KV cache moves between nodes; IBGDA lets the GPU ring the doorbell itself, lifting the CPU off the submission path. GPUDirect RDMA is validated on board (perftest and NCCL send and receive GPU memory directly), and IBGDA on-board validation is in progress — communication moving from "the CPU does it on our behalf" to "the device does it itself" is the precondition for inference clusters at ten-thousand-GPU scale.
 
 4. **Network equipment and test-instrument vendors → a 400G peer NIC and interop test cases → fully configurable lossless-Ethernet parameters.** A single 400GbE port, per-priority PFC gating and register-configurable ECN + DCQCN let the card act as a switch's peer NIC under PFC / ECN and reproduce real behaviour, or stand in a 400G test instrument's port position; dropping to 200G / 100G / 40G plugs it into existing environments directly. In fabrics at hyperscale, stability comes down to the determinism of every parameter on the lossless path — and determinism can only be verified when those parameters can be read and changed.
 
@@ -168,7 +168,7 @@ Queues, tables and memory translation are consolidated below; the figures follow
 <tr><td style="width:48%">MTT entries</td><td style="width:52%">131072</td></tr>
 <tr><td style="width:48%">Max per MR</td><td style="width:52%">512 MiB</td></tr>
 <tr><td style="width:48%">Checking and translation</td><td style="width:52%"><code>lkey / rkey</code> checks and the address-translation cache in hardware</td></tr>
-<tr><td style="width:48%">GPU memory access</td><td style="width:52%"><code>dma-buf</code> MR registration (<code>ibv_reg_dmabuf_mr</code>, kernel ≥ 6.2); software stack complete, on-board validation in progress</td></tr>
+<tr><td style="width:48%">GPU memory access</td><td style="width:52%"><code>dma-buf</code> MR registration (<code>ibv_reg_dmabuf_mr</code>, kernel ≥ 5.12); validated on board with perftest and NCCL</td></tr>
 </table>
 
 </td></tr>
@@ -176,7 +176,7 @@ Queues, tables and memory translation are consolidated below; the figures follow
 
 ## 6 Performance
 
-Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.03-B0138-20261202-1X400G`.
+Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.04-B0141-20261203-1X400G`.
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
@@ -184,10 +184,10 @@ Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
 <tr><td style="width:26%"><code>ib_write_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">205.2 Gb/s (51.3%)</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">93.1 Gb/s (23.3%)</td><td style="width:37%">86.4 Gb/s (21.6%)</td></tr>
-<tr><td style="width:26%"><code>ib_send_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">204.3 Gb/s (51.1%)</td></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.0 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code> (4 QP)</td><td style="width:37%"><strong>368.8 Gb/s (92.2%)</strong></td><td style="width:37%"><strong>327.7 Gb/s (81.9%)</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">93.1 Gb/s (23.3%)</td><td style="width:37%">86.2 Gb/s (21.5%)</td></tr>
+<tr><td style="width:26%"><code>ib_send_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">204.1 Gb/s (51.0%)</td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (4 QP)</td><td style="width:37%"><strong>368.9 Gb/s (92.2%)</strong></td><td style="width:37%"><strong>327.7 Gb/s (81.9%)</strong></td></tr>
 </table>
 
 </td></tr>
@@ -202,15 +202,15 @@ Latency (2 B messages, one-way, typical / p99):
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.73 / 2.87 µs</strong></td><td style="width:37%"><strong>2.63 / 2.76 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.38 / 4.51 µs</td><td style="width:37%">3.04 / 3.13 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.91 / 3.06 µs</td><td style="width:37%">2.91 / 3.02 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.88 µs</strong></td><td style="width:37%"><strong>2.64 / 2.68 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.43 / 4.53 µs</td><td style="width:37%">3.09 / 3.22 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.91 / 2.99 µs</td><td style="width:37%">2.92 / 3.00 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-Write latency is 2.63–2.73 µs on both ends and send latency 2.91 µs; read latency is 4.38 µs as client and 3.04 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
+Write latency is 2.64–2.72 µs on both ends and send latency 2.91–2.92 µs; read latency is 4.43 µs as client and 3.09 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
 
 ## 7 Supported Hardware
 
@@ -305,7 +305,7 @@ Board overview, FPGA resources, the full pinout and JTAG wiring are in the [Yuan
 - **Performance**
   - [x] One QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the transmit direction is capped by port bandwidth
   - [x] Receive with 4 QPs reaches the port ceiling: 370 Gb/s `ib_write_bw` with YuanNIC as server, 369 Gb/s `ib_read_bw` with YuanNIC as client
-  - [x] Latency (typical): write 2.63–2.73 µs, send 2.91 µs
+  - [x] Latency (typical): write 2.64–2.72 µs, send 2.91–2.92 µs
   - [x] RoCE engine at 250 MHz with timing fully closed
   - [ ] Faster single-QP RDMA Read (about 86–93 Gb/s) and single-QP receive (about 205 Gb/s)
 - **perftest**
