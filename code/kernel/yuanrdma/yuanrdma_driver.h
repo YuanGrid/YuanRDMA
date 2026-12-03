@@ -75,8 +75,10 @@
 
 /* 软件 GSI 的计数，debugfs 只读导出（/sys/kernel/debug/yuanrdma/gsi_*） */
 struct yuanrdma_gsi_stats {
-	u64 tx_packets;
+	u64 tx_packets;		/* 发出的 QP1 帧，含本机短路的 */
 	u64 tx_bad_wr;		/* 地址翻译失败 / 长度超限 / AH 非 RoCEv2-IPv4 */
+	u64 tx_local;		/* 目的 MAC 是本端、不进 eth0 的帧（本机短路） */
+	u64 tx_local_drop;	/* 本机短路的帧不是发给本端 QP1（目的 IP / QPN 不符），丢弃 */
 	u64 rx_packets;
 	u64 rx_icrc_error;
 	u64 rx_bad_header;	/* 截短、qkey/pkey 不符、非 UD SEND */
@@ -110,7 +112,8 @@ struct yuanrdma_dev {
 	struct yuanrdma_gsi_qp __rcu *gsi;	/* 当前的 QP1，收包路径 RCU 读 */
 	struct workqueue_struct *gsi_wq;	/* 发包：post_send 在关中断上下文，dev_queue_xmit 推到这里 */
 	bool gsi_rx_registered;			/* eth0 上的 rx_handler 是我们挂的 */
-	__be32 ipv4;				/* add_gid 记下的本机 RoCEv2 IPv4，收包按它过滤 */
+	/* add_gid 记下的本机 RoCEv2 IPv4，主机序（get_unaligned_be32 读出），收包按它过滤 */
+	u32 ipv4;
 	struct dentry *debugfs;
 	struct yuanrdma_gsi_stats gsi_stats;
 

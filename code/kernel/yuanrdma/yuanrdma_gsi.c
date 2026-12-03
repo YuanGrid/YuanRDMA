@@ -10,6 +10,11 @@
  *         MAD 层的接收 WR 和软件 CQ。
  *   报文组装/解析/ICRC 在 yuanrdma_gsi_pkt.h，与 test/sw/gsi_pkt 的单测共用同一份。
  *
+ * 本机短路（rdma_cm 连本机地址）
+ *   目的 MAC 是本端 netdev 地址的帧不交给 eth0：QDMA 发出的帧出了 MAC 就回不来，
+ *   RTL 的本机环回只管 RoCE 引擎发出的帧。tx_work 组好帧后直接按「从线路收到」处理，
+ *   见 yuanrdma_gsi_loopback。
+ *
  * 为什么要先把 kverbs_provider 变成 true
  *   ib_core 的 add_client_context 对 !kverbs_provider 的设备直接跳过（device.c:698-703），
  *   而 kverbs_provider 要求 post_send/post_recv/poll_cq/req_notify_cq/get_dma_mr 五个
@@ -17,8 +22,12 @@
  *   QP1 从不创建，rdma_cm 也就永远建不了连接。
  *
  * 上下文约束（踩坑重点）
- *   - post_send / post_recv 由 MAD 层在关中断、持锁的上下文里调用：只能 GFP_ATOMIC
- *     组包入队，dev_queue_xmit 推进有序 workqueue 里做。
+ *   - post_send 由 MAD 层在关中断、持锁的上下文里调用（ib_send_mad 先 spin_lock_irqsave
+ *     再 ib_post_send）：只入队，组帧、dev_queue_xmit、本机短路都推进有序 workqueue 里做。
+ *     post_send / post_recv 拿 gsi->lock 用 spin_lock_irqsave、不用 spin_lock_bh：关中断时
+ *     spin_unlock_bh 的 local_bh_enable 会就地执行挂起的 softirq（__do_softirq 期间重新开中断），
+ *     调用者以为中断一直关着、锁还持着；开了 lockdep 的内核会直接告警。
+ *     gsi->lock 不在硬中断里拿，其它地方（进程上下文 / softirq）继续用 _bh。
  *   - SGE 里是 DMA 地址而不是内核虚拟地址（MAD 用 ib_dma_map_single 映射，本驱动以
  *     pdev 注册、不走 CONFIG_INFINIBAND_VIRT_DMA）。必须自己做 DMA→物理→虚拟转换：
  *     无 IOMMU 时 dma 地址即物理地址；有 IOMMU 时经 iommu_iova_to_phys。
@@ -83,6 +92,7 @@ struct yuanrdma_gsi_ring {
 };
 
 static void yuanrdma_gsi_tx_work(struct work_struct *work);
+static void yuanrdma_gsi_loopback(struct yuanrdma_dev *dev, struct sk_buff *skb);
 
 struct yuanrdma_gsi_qp {
 	struct yuanrdma_dev *dev;
@@ -509,8 +519,18 @@ static void yuanrdma_gsi_tx_work(struct work_struct *work)
 			yuanrdma_gsi_complete(gsi->ibqp, &wr, IB_WC_LOC_PROT_ERR);
 			continue;
 		}
-		dev_queue_xmit(skb);
 		dev->gsi_stats.tx_packets++;
+		if (ether_addr_equal(eth_hdr(skb)->h_dest, dev->netdev->dev_addr)) {
+			/*
+			 * 发给自己：send CQE 先出（UD 的发送完成本来就与对方收没收下无关，
+			 * 次序与走线路时相同），再按收包处理；接收方也是本端 QP1。
+			 */
+			dev->gsi_stats.tx_local++;
+			yuanrdma_gsi_complete(gsi->ibqp, &wr, IB_WC_SUCCESS);
+			yuanrdma_gsi_loopback(dev, skb);
+			continue;
+		}
+		dev_queue_xmit(skb);
 		yuanrdma_gsi_complete(gsi->ibqp, &wr, IB_WC_SUCCESS);
 	}
 }
@@ -519,11 +539,12 @@ int yuanrdma_post_send(struct ib_qp *ibqp, const struct ib_send_wr *wr, const st
 {
 	struct yuanrdma_qp *qp = to_yuanrdma_qp(ibqp);
 	struct yuanrdma_gsi_qp *gsi = qp->gsi;
+	unsigned long flags;
 	int ret = 0;
 
 	if (!gsi)
 		return -EOPNOTSUPP;		/* 用户态 RC 的数据面在 provider 里，内核不经这里 */
-	spin_lock_bh(&gsi->lock);
+	spin_lock_irqsave(&gsi->lock, flags);
 	for (; wr; wr = wr->next) {
 		struct yuanrdma_gsi_wr *e;
 		int i;
@@ -574,7 +595,7 @@ int yuanrdma_post_send(struct ib_qp *ibqp, const struct ib_send_wr *wr, const st
 		gsi->work_queued = true;
 		queue_work(gsi->dev->gsi_wq, &gsi->tx_work);
 	}
-	spin_unlock_bh(&gsi->lock);
+	spin_unlock_irqrestore(&gsi->lock, flags);
 	return ret;
 }
 
@@ -582,11 +603,12 @@ int yuanrdma_post_recv(struct ib_qp *ibqp, const struct ib_recv_wr *wr, const st
 {
 	struct yuanrdma_qp *qp = to_yuanrdma_qp(ibqp);
 	struct yuanrdma_gsi_qp *gsi = qp->gsi;
+	unsigned long flags;
 	int ret = 0;
 
 	if (!gsi)
 		return -EOPNOTSUPP;
-	spin_lock_bh(&gsi->lock);
+	spin_lock_irqsave(&gsi->lock, flags);
 	for (; wr; wr = wr->next) {
 		struct yuanrdma_gsi_wr *e;
 		int i;
@@ -613,7 +635,7 @@ int yuanrdma_post_recv(struct ib_qp *ibqp, const struct ib_recv_wr *wr, const st
 	}
 	if (ret && bad_wr)
 		*bad_wr = wr;
-	spin_unlock_bh(&gsi->lock);
+	spin_unlock_irqrestore(&gsi->lock, flags);
 	return ret;
 }
 
@@ -760,25 +782,64 @@ out:
 }
 
 /*
+ * 一帧已判成 QP1（fgsi_classify == FGSI_CLASS_QP1）的 UD SEND：解析（含 ICRC）后交付。
+ * skb 是调用者交过来的**私有、线性**的 skb，data 指向 IP 头、mac header 指向以太网头；
+ * 本函数负责释放它。线路收包（rx_handler，softirq）与本机短路（tx_work，
+ * 进程上下文）共用。
+ *
+ * 整个处理（含 yuanrdma_gsi_deliver）必须在 rcu_read_lock() 保护区内完成：
+ * destroy_qp 是 rcu_assign_pointer(NULL) + synchronize_rcu() 后 kfree(gsi)，
+ * 一旦提前解锁，synchronize_rcu() 就可以返回并释放 gsi，而 deliver 还在用它
+ * （读 gsi->lock / rq / dead），是典型的 UAF 窗口。这里没有会睡眠的调用。
+ */
+static void yuanrdma_gsi_rx_qp1(struct yuanrdma_dev *dev, struct sk_buff *skb)
+{
+	struct yuanrdma_gsi_qp *gsi;
+	struct fgsi_rx r;
+	int rc;
+
+	rcu_read_lock();
+	gsi = rcu_dereference(dev->gsi);
+	if (!gsi) {
+		dev->gsi_stats.rx_no_qp++;
+		goto drop;
+	}
+	rc = fgsi_parse(skb->data, skb->len, &r);
+	if (rc == FGSI_ERR_ICRC) {
+		dev->gsi_stats.rx_icrc_error++;
+		goto drop;
+	}
+	if (rc) {
+		dev->gsi_stats.rx_bad_header++;
+		goto drop;
+	}
+	yuanrdma_gsi_deliver(dev, gsi, skb, &r, skb->data);
+	rcu_read_unlock();
+	consume_skb(skb);
+	return;
+drop:
+	rcu_read_unlock();
+	kfree_skb(skb);
+}
+
+/*
  * eth0 的收包挂钩。yuanmcdma 走 netif_receive_skb，rx_handler 在协议栈之前、tcpdump 之后
- * 被调用，所以抓包仍然看得到这些帧。
- *   - 不是 IPv4 无选项 / 不是 UDP / 分片 / 目的 IP 不是我们的 RoCEv2 地址 / 端口不是 4791
- *     → 原样放行；
- *   - UDP 4791 但不是 UD SEND 或 dest QP != 1（RC 数据流）→ drop_rc_on_netdev 时丢弃；
+ * 被调用，所以抓包仍然看得到这些帧。分类见 fgsi_classify（yuanrdma_gsi_packet.h）：
+ *   - PASS（不是 IPv4 无选项 / 不是 UDP / 分片 / 目的 IP 不是本端 RoCEv2 地址 / 端口不是 4791 /
+ *     dest QP != 1 的 UD）→ 原样放行；
+ *   - RC（UDP 4791 但不是 UD SEND）→ 计 rx_rc_dropped，drop_rc_on_netdev 时丢弃；
  *   - QP1 → 校验并交付，帧被消费。
+ * 返回 RX_HANDLER_CONSUMED 时 __netif_receive_skb **不会**再释放 skb（约定是 handler
+ * 已经接手），所以每条 CONSUMED 路径都必须自己释放，否则每帧泄漏一个 skb。
  * 注意 rx_handler 是独占的：eth0 上不能同时挂 bridge/bond/macvlan。
  */
 static rx_handler_result_t yuanrdma_gsi_rx(struct sk_buff **pskb)
 {
 	struct sk_buff *skb = *pskb;
 	struct yuanrdma_dev *dev = rcu_dereference(skb->dev->rx_handler_data);
-	const u8 *l3, *udp, *bth;
-	struct sk_buff *copy;
-	unsigned int l3_len;
-	struct yuanrdma_gsi_qp *gsi;
-	struct fgsi_rx r;
 	u8 buf[FGSI_L3_HDR_LEN + FGSI_DETH_LEN + FGSI_IMM_LEN];
-	int rc;
+	struct sk_buff *copy;
+	const u8 *l3;
 
 	if (!dev)
 		return RX_HANDLER_PASS;
@@ -788,73 +849,69 @@ static rx_handler_result_t yuanrdma_gsi_rx(struct sk_buff **pskb)
 	l3 = skb_header_pointer(skb, 0, sizeof(buf), buf);
 	if (!l3)
 		return RX_HANDLER_PASS;
-	if (l3[0] != 0x45 || l3[9] != 17)
-		return RX_HANDLER_PASS;
-	if (fgsi_get16(l3 + 6) & 0x1fff)
-		return RX_HANDLER_PASS;		/* 分片帧不拆，交给协议栈 */
-	udp = l3 + FGSI_IP_LEN;
-	if (fgsi_get16(udp + 2) != FGSI_ROCE_UDP_PORT)
-		return RX_HANDLER_PASS;
-	/*
-	 * 本端 IPv4 过滤：**必须用 fgsi_get32 比大端值，不能用 memcmp 比内存字节**。
-	 *
-	 * dev->ipv4 在 yuanrdma_add_gid() 里用 get_unaligned_be32(&raw[12]) 赋值，
-	 * 是「按大端读出来的主机序 u32」。而 l3+16 是线上字节（网络序）。
-	 * 在 x86 这种小端机器上 &dev->ipv4 的内存字节是反的（192.168.50.1 →
-	 * 内存 01 32 A8 C0，线上 C0 A8 32 01），memcmp 恒不相等 ⇒ **每一帧 QP1
-	 * 都在这里被静默 PASS 掉**，表现为 gsi_stats 全部为 0、CM 永远连不上
-	 * （2026-11-18 B6502 实测：对端 REP 已回到网口、tcpdump 抓得到，
-	 * 但 rx_packets/rx_rc_dropped 都不动）。上面几处 fgsi_get16/24 已经是
-	 * 大端解析，这里保持同一口径即可。
-	 */
-	if (dev->ipv4 && fgsi_get32(l3 + 16) != dev->ipv4)
-		return RX_HANDLER_PASS;
-	bth = udp + FGSI_UDP_LEN;
-	if (bth[0] != FGSI_OP_UD_SEND_ONLY && bth[0] != FGSI_OP_UD_SEND_ONLY_IMM) {
+	/* dev->ipv4 是主机序值（add_gid 里 get_unaligned_be32 读出），见 fgsi_classify 的说明 */
+	switch (fgsi_classify(l3, sizeof(buf), dev->ipv4)) {
+	case FGSI_CLASS_QP1:
+		break;
+	case FGSI_CLASS_RC:
 		dev->gsi_stats.rx_rc_dropped++;
-		return drop_rc_on_netdev ? RX_HANDLER_CONSUMED : RX_HANDLER_PASS;
-	}
-	if (fgsi_get24(bth + 5) != YUANRDMA_GSI_QPN)
-		return RX_HANDLER_PASS;
-	rcu_read_lock();
-	gsi = rcu_dereference(dev->gsi);
-	if (!gsi) {
-		dev->gsi_stats.rx_no_qp++;
-		rcu_read_unlock();
+		if (!drop_rc_on_netdev)
+			return RX_HANDLER_PASS;
+		kfree_skb(skb);
 		return RX_HANDLER_CONSUMED;
+	default:
+		return RX_HANDLER_PASS;
 	}
 
-	/* QP1 帧很少，直接拷贝一份私有副本处理，不动共享 skb。
-	 * 整个处理（含 yuanrdma_gsi_deliver）必须在 rcu_read_lock() 保护区内完成：
-	 * destroy_qp 是 rcu_assign_pointer(NULL) + synchronize_rcu() 后 kfree(gsi)，
-	 * 一旦这里提前解锁，synchronize_rcu() 就可以返回并释放 gsi，而 deliver 还在用它
-	 * （读 gsi->lock / rq / dead），是典型的 UAF 窗口。软拷贝与 linearize 都不睡眠。 */
-	/* 原始 skb 由网络栈负责释放：rx_handler 返回 CONSUMED 时 __netif_receive_skb
-	 * **不会** free 它（约定是 handler 已消费），所以这里必须自己 consume_skb()，
-	 * 否则每来一个 QP1 帧泄漏一个 skb。后面 free 标签只释放这份私有副本，所以副本
-	 * 用独立变量名，别再覆盖 skb。 */
+	/*
+	 * QP1 帧很少，拷一份私有线性副本处理（skb_copy 的结果已是线性的，含 headroom 里的
+	 * 以太网头，deliver 从 mac header 取源 MAC），原 skb 在这里释放。
+	 */
 	copy = skb_copy(skb, GFP_ATOMIC);
 	consume_skb(skb);
-	if (!copy) {
-		rcu_read_unlock();
+	if (!copy)
+		return RX_HANDLER_CONSUMED;
+	if (skb_linearize(copy)) {
+		kfree_skb(copy);
 		return RX_HANDLER_CONSUMED;
 	}
-	skb = copy;
-	if (skb_linearize(skb))
-		goto free;
-	l3 = skb->data;
-	l3_len = skb->len;
-	rc = fgsi_parse(l3, l3_len, &r);
-	if (rc == FGSI_ERR_ICRC)
-		dev->gsi_stats.rx_icrc_error++;
-	else if (rc)
-		dev->gsi_stats.rx_bad_header++;
-	else
-		yuanrdma_gsi_deliver(dev, gsi, skb, &r, l3);
-free:
-	kfree_skb(skb);
-	rcu_read_unlock();
+	yuanrdma_gsi_rx_qp1(dev, copy);
 	return RX_HANDLER_CONSUMED;
+}
+
+/*
+ * 本机短路：tx_work 组好的帧目的 MAC 是本端 netdev 地址时，不交给 eth0，
+ * 直接当作从线路收到。
+ *
+ * 判据与 rxe 相同（rxe_net.c 的 rxe_prepare：skb->dev->dev_addr 等于 AV 的 dmac 就置
+ * RXE_LOOPBACK_MASK，rxe_xmit_packet 改走 rxe_loopback → rxe_rcv）。目的是本机 IP 时路由
+ * 走 lo，ib_addr 的 addr_resolve_neigh 把源 MAC 拷成目的 MAC，所以 rdma_cm 连本机地址时
+ * AH 里的 dmac 就是 eth0 的地址。多播 / 广播 MAC 不可能等于本端单播地址，不受影响。
+ *
+ * 上下文：tx_work（有序 workqueue、进程上下文、不持 gsi->lock）。收方向的 deliver /
+ *   cq_push 只用 spin_lock_bh，在这里调用安全。不经 netif_rx 之类再排队，也就没有
+ *   发送 → 接收 → 发送的递归：收到的 MAD 由 MAD 层在它自己的 workqueue 里处理，回包经
+ *   post_send 入队，由本 work 的下一轮循环发出。
+ * skb：yuanrdma_gsi_build 刚分配的私有线性 skb，所有权直接交给收包处理，不再复制。
+ * 清理：同步处理、不留待投递项；destroy_qp 的 cancel_work_sync 与 gsi_cleanup 的
+ *   flush_workqueue 等的就是这一轮。
+ * 收下的条件与线路完全相同（fgsi_classify + fgsi_parse，ICRC 照样校验）。帧不经过 eth0，
+ * tcpdump 抓不到本机 CM 交互，看 gsi_stats 的 tx_local。
+ */
+static void yuanrdma_gsi_loopback(struct yuanrdma_dev *dev, struct sk_buff *skb)
+{
+	/*
+	 * 与 yuanmcdma 收包（eth_type_trans + netif_receive_skb）一致：拉掉以太网头、
+	 * mac header 指向帧首，deliver 从 mac header 取源 MAC（即本端）。
+	 */
+	skb->protocol = eth_type_trans(skb, dev->netdev);
+	if (skb->protocol != htons(ETH_P_IP) ||
+	    fgsi_classify(skb->data, skb->len, dev->ipv4) != FGSI_CLASS_QP1) {
+		dev->gsi_stats.tx_local_drop++;
+		kfree_skb(skb);
+		return;
+	}
+	yuanrdma_gsi_rx_qp1(dev, skb);
 }
 
 /* ---------------------------------------------------------------- init / cleanup */
@@ -866,6 +923,8 @@ static int yuanrdma_gsi_stats_show(struct seq_file *s, void *unused)
 
 	seq_printf(s, "tx_packets     %llu\n", g->tx_packets);
 	seq_printf(s, "tx_bad_wr      %llu\n", g->tx_bad_wr);
+	seq_printf(s, "tx_local       %llu\n", g->tx_local);
+	seq_printf(s, "tx_local_drop  %llu\n", g->tx_local_drop);
 	seq_printf(s, "rx_packets     %llu\n", g->rx_packets);
 	seq_printf(s, "rx_icrc_error  %llu\n", g->rx_icrc_error);
 	seq_printf(s, "rx_bad_header  %llu\n", g->rx_bad_header);
