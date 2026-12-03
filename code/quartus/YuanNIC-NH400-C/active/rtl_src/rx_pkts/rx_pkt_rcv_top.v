@@ -43,6 +43,10 @@
 //            bit1 取「放行」语义，是为了让只会整字写 0 / 1 的老脚本（roce_rx_filter.sh on/off）不会顺手把 MAC Control 过滤关掉。
 //     0x00C  标识升为 0x52464C02（版本 2 = 有 MAC Control 过滤）；脚本按高 24 位 0x52464C 判断有无过滤、按低 8 位 ≥ 2 判断有无本节功能。
 //     0x010  lane0 被挡的 MAC Control 帧数   0x014  lane1（口径同 0x004 / 0x008，与 RoCE 被挡数分开计）
+//
+// 2026-12-02：带 tag 的 MAC Control 帧也不进 QDMA——单层 0x8100 / 0x88A8 后接 0x8808，或双层（外 0x8100 / 0x88A8、
+//   内 0x8100）后接 0x8808（判据与实现见 rx_mux_nto1.sv）。计数并进 0x010 / 0x014，MC_PASS 同样放行它们。
+//     0x00C  标识升为 0x52464C03（版本 3）；脚本按低 8 位 ≥ 3 判断「带 tag 的也挡」。
 //////////////////////////////////////////////////////////////////////////////////  
 
 module rx_pkt_rcv_top#(
@@ -95,7 +99,7 @@ module rx_pkt_rcv_top#(
 );
 
     // ---------------------------------------------------------------- 寄存器文件
-    localparam [31:0]   RX_FILT_ID     = 32'h52464C02; // 版本 2（加 MAC Control 过滤）
+    localparam [31:0]   RX_FILT_ID     = 32'h52464C03; // 版本 2（加 MAC Control 过滤）；版本 3（带 tag 的 0x8808 也挡）
     wire                reg_en         ;
     wire                reg_we         ;
     wire [27:0]         reg_addr       ;

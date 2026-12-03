@@ -49,9 +49,11 @@ module rx_mux_nto1 #(
     reg     [RF_NQ-1:0]                     a_pq[RCV_NUM-1:0];          // 全 1 = BTH dest QP == 1
     localparam int                          RF_NP = 3; // EtherType 0x8808：16 位切 3 段（6 / 6 / 4 + 使能）
     reg     [RF_NP-1:0]                     a_pp[RCV_NUM-1:0];          // 全 1 = MAC Control 帧且 MAC Control 过滤使能
+    localparam int                          RF_NV = 10; // 带 tag 的 0x8808：字节 12..13 / 16..17 / 20..21 三个字段切 10 段
+    reg     [RF_NV-1:0]                     a_pv[RCV_NUM-1:0];          // 分段比较结果，组合方式见 generate 里的说明
     reg                                     rf_in_frame[RCV_NUM-1:0];   // A 级帧内标志（求 SOP）
     reg                                     rf_drop[RCV_NUM-1:0];       // 与 s_axis_fifo_* 同拍：本帧是 RoCEv2 数据面帧（只用于 RoCE 挡帧计数）
-    reg                                     rf_mc[RCV_NUM-1:0];         // 与 s_axis_fifo_* 同拍：本帧是 MAC Control 帧（只用于 MAC Control 挡帧计数）
+    reg                                     rf_mc[RCV_NUM-1:0]; // 与 s_axis_fifo_* 同拍：本帧是 MAC Control 帧（含带 tag 的；只用于 MAC Control 挡帧计数）
     reg                                     rf_blk[RCV_NUM-1:0];        // 与 s_axis_fifo_* 同拍：本帧要挡（= rf_drop | rf_mc，单独寄存，丢弃路径只看它）
     reg                                     roce_filt_vld[RCV_NUM-1:0];
     reg                                     mc_filt_vld[RCV_NUM-1:0];
@@ -147,6 +149,22 @@ module rx_mux_nto1 #(
     localparam [23:0] RF_QC = 24'h010000;
     // EtherType 0x8808（字节 12 = 0x88、13 = 0x08，在 [12*8 +: 16] 里是 16'h0888）
     localparam [15:0] RF_PC = 16'h0888;
+    // 带 tag 的 0x8808。三个 16 位字段（[b*8 +: 16] 里低字节是线上先到的字节 b）：
+    //   字节 12..13 ∈ {0x8100 → 16'h0081, 0x88A8 → 16'hA888}（外层 C-tag / S-tag）
+    //   字节 16..17 ∈ {0x8808 → 16'h0888（单层 tag 后的 MAC Control）, 0x8100 → 16'h0081（内层 C-tag）}
+    //   字节 20..21 = 0x8808（双层 tag 后的 MAC Control）
+    // 两值集合的比较按位拆：两值相同的位直接比常数，不同的位（XOR 掩码）整组比「全像 A 或全像 B」。
+    // 每段 ≤ 6 个输入（含使能），1 级 LUT。掩码在下面逐段列出，仿真 initial 里核对三组掩码互不重叠且覆盖 16 位。
+    localparam [15:0] RV_T_C  = 16'h0081;           // 0x8100
+    localparam [15:0] RV_T_S  = 16'hA888;           // 0x88A8
+    localparam [15:0] RV_T_MA = 16'h00F6;           // 字节 12..13：两值相同的位 1、2、4..7（6 位）
+    localparam [15:0] RV_T_MB = 16'h5700;           // 两值相同的位 8..10、12、14（5 位，+ 使能）
+    localparam [15:0] RV_T_MD = 16'hA809;           // 两值不同的位 0、3、11、13、15（5 位）= RV_T_C ^ RV_T_S
+    localparam [15:0] RV_E_M  = 16'h0888;           // 0x8808
+    localparam [15:0] RV_E_T  = 16'h0081;           // 0x8100
+    localparam [15:0] RV_E_MA = 16'h00F6;           // 字节 16..17：两值相同的位 1、2、4..7（6 位）
+    localparam [15:0] RV_E_MB = 16'h7700;           // 两值相同的位 8..10、12..14（6 位）
+    localparam [15:0] RV_E_MD = 16'h8809;           // 位 0、3、11（两值不同）+ 位 15（相同），4 位，分别比 0x8808 / 0x8100
     generate
         for(genvar i=0 ; i<RCV_NUM ; i=i+1)begin 
             // A 级：线上原样寄存一拍（帧内容、帧边界、错误位都不动），后面原有逻辑把 A 级当输入，只整体晚一拍。
@@ -172,17 +190,43 @@ module rx_mux_nto1 #(
                 assign pq_n[k] = (rf_qv[6*k +: 6] == RF_QC[6*k +: 6]);
             end
             // MAC Control：EtherType 16 位切 6 / 6 / 4 位三段常数比较，末段并入使能（5 输入），各 1 级 LUT，寄存进 a_pp。
-            // 只看字节 12..13（不带 VLAN 的 0x8808）：802.3 Annex 31B 的 MAC Control 帧不带 VLAN，MAC 也只按这个位置认 pause。
+            // 这里只看字节 12..13（不带 tag 的 0x8808）：802.3 Annex 31B 的 MAC Control 帧不带 VLAN，MAC 也只按这个位置认 pause。
+            // 带 tag 的 0x8808（MAC 不认、主机也没人收）由下面的 a_pv 另判。
             wire [15:0]       rf_ev = in_d[12*8 +: 16];
             wire [RF_NP-1:0]  pp_n;
             assign pp_n[0] = (rf_ev[5:0]   == RF_PC[5:0]);
             assign pp_n[1] = (rf_ev[11:6]  == RF_PC[11:6]);
             assign pp_n[2] = (rf_ev[15:12] == RF_PC[15:12]) & mc_filt_en;
+            // 带 tag 的 MAC Control：单层 0x8100 / 0x88A8 后接 0x8808，或双层（外 0x8100 / 0x88A8、内 0x8100）后接 0x8808。
+            // 10 段各 1 级 LUT 寄存进 a_pv（同 a_pm / a_pp 的写法）：
+            //   [0] 12..13 相同位 6 位   [1] 12..13 相同位 5 位 + 使能   [2] 12..13 不同位 5 位 ∈ {C, S}
+            //   [3] 16..17 相同位 6 位   [4] 16..17 相同位 6 位   [5] 16..17 余下 4 位 = 0x8808   [6] 16..17 余下 4 位 = 0x8100
+            //   [7..9] 20..21 = 0x8808（6 / 6 / 4 位）
+            // 组合：带 tag 的 MAC Control = &[2:0] & [3] & [4] & ([5] | ([6] & &[9:7]))。
+            // 0x9100 等老式 TPID、内层 S-tag、三层及以上不认（照常进 QDMA）；使能与 pp_n 同一个 mc_filt_en（MC_PASS 同样生效）。
+            wire [15:0]       rv_t  = in_d[12*8 +: 16];
+            wire [15:0]       rv_e  = in_d[16*8 +: 16];
+            wire [15:0]       rv_f  = in_d[20*8 +: 16];
+            wire [RF_NV-1:0]  pv_n;
+            assign pv_n[0] = ((rv_t & RV_T_MA) == (RV_T_C & RV_T_MA));
+            assign pv_n[1] = ((rv_t & RV_T_MB) == (RV_T_C & RV_T_MB)) & mc_filt_en;
+            assign pv_n[2] = ((rv_t & RV_T_MD) == (RV_T_C & RV_T_MD)) | ((rv_t & RV_T_MD) == (RV_T_S & RV_T_MD));
+            assign pv_n[3] = ((rv_e & RV_E_MA) == (RV_E_M & RV_E_MA));
+            assign pv_n[4] = ((rv_e & RV_E_MB) == (RV_E_M & RV_E_MB));
+            assign pv_n[5] = ((rv_e & RV_E_MD) == (RV_E_M & RV_E_MD));
+            assign pv_n[6] = ((rv_e & RV_E_MD) == (RV_E_T & RV_E_MD));
+            assign pv_n[7] = (rv_f[5:0]   == RF_PC[5:0]);
+            assign pv_n[8] = (rv_f[11:6]  == RF_PC[11:6]);
+            assign pv_n[9] = (rv_f[15:12] == RF_PC[15:12]);
             always @(posedge s_clk ) begin
                 a_pm[i] <= pm_n;
                 a_pq[i] <= pq_n;
                 a_pp[i] <= pp_n;
+                a_pv[i] <= pv_n;
             end
+            // B 级用的两个 5 输入与 / 或（各 1 级 LUT），见下方 rf_mc / rf_blk
+            wire              rv_x1 = (&a_pv[i][2:0]) & a_pv[i][3] & a_pv[i][4];
+            wire              rv_x2 = a_pv[i][5] | (a_pv[i][6] & (&a_pv[i][9:7]));
 
             always @(posedge s_clk ) begin
                 s_axis_fifo_valid[i] <= a_valid[i];
@@ -236,6 +280,10 @@ module rx_mux_nto1 #(
             //   rf_blk ← RoCE 判据 | &a_pp：与 rf_drop 同一组 A 级输入再多一个 3 输入与，2 级（同 rf_drop）；
             // 丢弃路径（drop_eff → axis_fifo 写指针回滚 / drop FIFO / 丢帧计数）只看 rf_blk 一个寄存器：输入个数与原来相同（rf_drop 换成 rf_blk），
             // 不给 axis_fifo 的写指针选择逻辑加输入。rf_drop / rf_mc 只进各自的计数。三者同一个使能、同一个复位，rf_blk ≡ rf_drop | rf_mc（仿真断言）。
+            // 带 tag 的 0x8808 并进 rf_mc / rf_blk（同一个 MAC Control 计数、同一条丢弃路径）：
+            //   rf_mc  ← &a_pp | (rv_x1 & rv_x2)：第 1 级 &a_pp、rv_x1、rv_x2（各 ≤ 5 输入），第 2 级 3 输入或，2 级；
+            //   rf_blk ← g0 & g1 & g2 | &a_pp | (rv_x1 & rv_x2)：第 1 级 6 个 LUT，第 2 级 6 输入，仍是 2 级（不带 tag 时是 4 输入 2 级）。
+            //   保持（帧首拍装、保持到下一帧首拍）走寄存器使能；drop_eff 的输入不变。
             always @(posedge s_clk ) begin
                 if(!rst_n) begin
                     rf_in_frame[i] <= 1'b0;
@@ -246,8 +294,8 @@ module rx_mux_nto1 #(
                     rf_in_frame[i] <= !a_last[i];
                     if(!rf_in_frame[i]) begin
                         rf_drop[i] <= (&a_pm[i]) & ~(&a_pq[i]);
-                        rf_mc[i]   <= (&a_pp[i]);
-                        rf_blk[i]  <= ((&a_pm[i]) & ~(&a_pq[i])) | (&a_pp[i]);
+                        rf_mc[i]   <= (&a_pp[i]) | (rv_x1 & rv_x2);
+                        rf_blk[i]  <= ((&a_pm[i]) & ~(&a_pq[i])) | (&a_pp[i]) | (rv_x1 & rv_x2);
                     end
                 end
             end
@@ -270,6 +318,17 @@ module rx_mux_nto1 #(
             cnt#(.WIDTH(32))cnt_mc(.clear(cnt_clear_en),.clk(s_clk),.vld(mc_filt_vld[i]),.step({15'b0,1'b1}),.cnt(mc_filt_cnt[i*32+:32]));
         end  
     endgenerate
+    // synthesis translate_off
+    // 掩码自检：每个字段的分段掩码互不重叠、合起来覆盖 16 位，两值不同的位只出现在「整组比」的那一段
+    initial begin
+        if ((RV_T_MA | RV_T_MB | RV_T_MD) != 16'hFFFF || (RV_T_MA & RV_T_MB) != 0 || (RV_T_MA & RV_T_MD) != 0
+            || (RV_T_MB & RV_T_MD) != 0 || (RV_T_C ^ RV_T_S) != RV_T_MD)
+            $fatal(1, "rx_mux_nto1: 字节 12..13 的 tag 掩码不对");
+        if ((RV_E_MA | RV_E_MB | RV_E_MD) != 16'hFFFF || (RV_E_MA & RV_E_MB) != 0 || (RV_E_MA & RV_E_MD) != 0
+            || (RV_E_MB & RV_E_MD) != 0 || ((RV_E_M ^ RV_E_T) & ~RV_E_MD) != 0)
+            $fatal(1, "rx_mux_nto1: 字节 16..17 的掩码不对");
+    end
+    // synthesis translate_on
     //同步fifo写处理  
     always @(posedge s_clk ) begin
         if(!rst_n)
