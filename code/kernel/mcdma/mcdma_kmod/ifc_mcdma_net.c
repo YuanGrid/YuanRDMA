@@ -616,12 +616,21 @@ static void ifc_mcdma_rx_desc_done(struct ifc_mcdma_queue *q,
 	len = skb->len;
 	skb_record_rx_queue(skb, q->chnl->channel_id);
 	skb->protocol = eth_type_trans(skb, netdev);
-	if (netif_receive_skb(skb) != NET_RX_SUCCESS) {
-		netdev->stats.rx_dropped++;
-	} else {
-		netdev->stats.rx_packets++;
-		netdev->stats.rx_bytes += len;
-	}
+	/*
+	 * rx_packets / rx_bytes 计交给协议栈的每一帧，
+	 * 含协议栈之后丢掉的（uapi if_link.h 对
+	 * rtnl_link_stats64 的定义；mlx5 / ixgbe 等也是交出前计数，
+	 * 不看 netif_receive_skb / napi_gro_receive 的返回值）。
+	 * 返回值也不能拿来计 rx_dropped：核心自己丢帧时
+	 * （没有 handler 的 EtherType、RPS backlog 满）已在
+	 * dev->rx_dropped 记过，dev_get_stats 会把它加进
+	 * rx_dropped，驱动再记一次就成了两倍；ip_rcv 等协议层的
+	 * 丢弃记在各自的 MIB 里，不是设备丢帧。
+	 * 驱动侧真正的丢帧（skb 分配失败）在上面单独计 rx_dropped。
+	 */
+	netdev->stats.rx_packets++;
+	netdev->stats.rx_bytes += len;
+	netif_receive_skb(skb);
 }
 
 /* TX 描述符完成：bounce 缓冲可复用；EOF 槽记一帧统计。skb 在 xmit 拷完就已释放。 */
