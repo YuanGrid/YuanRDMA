@@ -32,6 +32,12 @@
 #   ./roce_perf_test.sh --ud                  # 只跑 UD：ud_send_bw + ud_pingpong
 #   ./roce_perf_test.sh --only ud_send_bw --sides client
 #   ./roce_perf_test.sh --ud --ud-size 512    # 指定 UD 报文长度（> active_mtu 会被截断并告警）
+#   ./roce_perf_test.sh --cuda 0 --only write_bw   # 本机 perftest 收发 GPU 0 的显存（GPUDirect RDMA，dma-buf）
+#
+# GPU 显存（--cuda <GPU 号>）：
+#   本机一侧的 perftest 加 --use_cuda=<GPU 号> --use_cuda_dmabuf，对端仍用主机内存；只作用于 RC 用例。
+#   需要 NVIDIA 开源内核模块（modinfo -F license nvidia = Dual MIT/GPL）和带 CUDA 编出的包内 perftest。
+#   FPGA 作接收方时 P2P 写显存跟不上线速，RX_DROP / RX_SEQ_ERR / TX_NAK 会涨（go-back-N 重传，数据不错）。
 #
 # UD 用例（ud_send_bw / ud_pingpong）与 RC 的差别：
 #   - **报文长度不能超过 active_mtu**，perftest 直接拒绝 "Max message size in
@@ -47,6 +53,12 @@
 #   诊断（probe_engine / 计数器 / 卡死快照 / 全量调试寄存器），输出落到
 #   work/diag/diag-<用例>-<尺寸>-<时间>.txt。原因没查清之前继续跑剩下几个用例
 #   只是把同一个故障重演五遍，还浪费三分钟。
+#
+# 命令回显：
+#   每个用例开跑前先打出两侧实际执行的 perftest 命令（FPGA 作客户端时紧跟在 SRV_OK 下面），
+#   照着就能手工复现；--build、--load 和自动诊断里执行的命令也同样先打出来。
+#   对端命令只打 perftest 本身，不打 sshpass / ssh 外壳（口令不上屏）；
+#   timeout / setsid / nohup 这类外壳、pkill / pgrep 清场与探活、对端连通检查不打。
 #
 # 环境变量：
 #   SIDES       要测的方向，默认 "client server"（先 FPGA 作客户端，再作服务端）
@@ -208,6 +220,8 @@ PIN_IRQ_PAT=${PIN_IRQ_PAT:-ifc_mcdma|yuan}
 PIN_IRQ_MIN=${PIN_IRQ_MIN:-1000}
 PIN_IRQ_FRAC=${PIN_IRQ_FRAC:-5}
 SRV_RX_DEPTH=${SRV_RX_DEPTH:-2048}
+# 本机 perftest 用哪块 GPU 的显存（--cuda，见文件头）；空 = 主机内存
+FPGA_CUDA=${FPGA_CUDA:-}
 
 # ---- UD（Unreliable Datagram）----
 # UD 用例与 RC 的差别不只是 connection type：
@@ -268,6 +282,7 @@ while [ $# -gt 0 ]; do
         --ud)         ONLY="ud_send_bw ud_pingpong" ;;
         --ud-size)    UD_SIZE="$2"; shift ;;
         --ud-iters)   UD_ITERS="$2"; shift ;;
+        --cuda)       FPGA_CUDA="$2"; shift ;;
         -h|--help) usage 0 ;;
         *) echo "未知参数: $1"; usage 1 ;;
     esac
@@ -279,6 +294,9 @@ done
 say()  { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+# 命令回显（见文件头「命令回显」）：show_cmd <哪一侧> <命令…> 只打不跑；run_show <命令…> 打出来再在本机执行。
+show_cmd() { local who="$1"; shift; printf '    %s: %s\n' "$who" "$*"; }
+run_show() { show_cmd 本机 "$@"; "$@"; }
 
 # ---- 小消息绑核：选一个不承载 ifc_mcdma 收包中断的核（PIN_BEGIN..PIN_END 之间可单独抽出来测）
 # PIN_BEGIN
@@ -374,7 +392,7 @@ if [ "$DO_BUILD" = 1 ]; then
     [ -x "$HERE/yuannic_user_build.sh" ] \
         || die "--build 需要在仓库的 deploy/ 下运行（包内只有二进制，无法重编）"
     say "== 重编 RDMA 用户态栈（yuannic_user_build.sh --no-ko）=="
-    "$HERE/yuannic_user_build.sh" --no-ko || die "yuannic_user_build.sh 失败"
+    run_show "$HERE/yuannic_user_build.sh" --no-ko || die "yuannic_user_build.sh 失败"
 fi
 
 # ---------------------------------------------------------------- 加载驱动
@@ -382,16 +400,16 @@ if [ "$DO_LOAD" = 1 ]; then
     say "== 加载驱动（ib_core -> ib_uverbs -> yuanmcdma -> yuannic -> yuanrdma）=="
     # 先卸（忽略未加载的报错），再按序装
     for m in yuanrdma yuannic yuanmcdma; do
-        mod_loaded "$m" && rmmod "$m" 2>/dev/null
+        mod_loaded "$m" && run_show rmmod "$m" 2>/dev/null
     done
     # yuanrdma 依赖内核自带的 ib_core / ib_uverbs，冷启动后它们不会自动加载，
     # 而 insmod 不处理依赖。缺了会报一串 "Unknown symbol ib_umem_get/rdma_user_mmap_*"。
     for m in ib_core ib_uverbs; do
-        mod_loaded "$m" || modprobe "$m" || die "modprobe $m 失败"
+        mod_loaded "$m" || run_show modprobe "$m" || die "modprobe $m 失败"
     done
-    insmod "$NIC/ko/yuanmcdma.ko"  || die "insmod yuanmcdma.ko 失败"
-    [ -f "$NIC/ko/yuannic.ko" ] && { insmod "$NIC/ko/yuannic.ko" || warn "insmod yuannic.ko 失败（非致命）"; }
-    insmod "$NIC/ko/yuanrdma.ko" || die "insmod yuanrdma.ko 失败"
+    run_show insmod "$NIC/ko/yuanmcdma.ko"  || die "insmod yuanmcdma.ko 失败"
+    [ -f "$NIC/ko/yuannic.ko" ] && { run_show insmod "$NIC/ko/yuannic.ko" || warn "insmod yuannic.ko 失败（非致命）"; }
+    run_show insmod "$NIC/ko/yuanrdma.ko" || die "insmod yuanrdma.ko 失败"
     sleep 2
     dmesg | tail -5 | grep -i yuanrdma || true
 fi
@@ -426,6 +444,8 @@ else
         printf '  绑核   : 关（PIN_CPU=%s）\n' "$PIN_CPU"
     fi
 fi
+[ -n "$FPGA_CUDA" ] && printf '  显存   : 本机 perftest 收发 GPU %s 的显存（--use_cuda=%s --use_cuda_dmabuf），对端主机内存；UD 用例不受影响\n' \
+    "$FPGA_CUDA" "$FPGA_CUDA"
 
 [ -n "$PEER_PASS" ] || die "PEER_PASS 未设置：对端 root 密码必须显式给出，不再有内置默认值。
     用法：PEER_PASS=<密码> ./roce_perf_test.sh ...
@@ -491,6 +511,8 @@ run_pair()
         fpga_args="$fpga_args -m $IB_MTU"
         cx7_args="$cx7_args -m $IB_MTU"
     fi
+    # 本机收发 GPU 显存（--cuda）
+    [ -n "$FPGA_CUDA" ] && fpga_args="$fpga_args --use_cuda=$FPGA_CUDA --use_cuda_dmabuf"
 
     # 小消息：本机 perftest 绑核；FPGA 作服务端的 send_bw 加深 RQ（见文件头「小消息绑核」）
     local pin=""
@@ -518,6 +540,8 @@ run_pair()
             setsid nohup /usr/bin/$tool $cx7_args > /tmp/srv_${test}_${size}.log 2>&1 < /dev/null & \
             disown; sleep 2; pgrep -x $tool >/dev/null && echo SRV_OK || { echo SRV_FAIL; cat /tmp/srv_${test}_${size}.log; }" \
             2>&1 | grep -E "SRV_OK|SRV_FAIL" || warn "服务端启动异常"
+        show_cmd "对端（服务端）" "/usr/bin/$tool $cx7_args"
+        show_cmd "本机（客户端）" $pin "$NIC/bin/$tool" $fpga_args "$PEER_IP"
         sleep 1
 
         timeout "$CLI_TIMEOUT" $pin "$NIC/bin/$tool" $fpga_args "$PEER_IP" > "$logf" 2>&1
@@ -534,6 +558,8 @@ run_pair()
         sleep 2
         pgrep -x "$tool" >/dev/null 2>&1 \
             || warn "本机服务端没起来，日志见 $srvlog"
+        show_cmd "本机（服务端）" $pin "$NIC/bin/$tool" $fpga_args
+        show_cmd "对端（客户端）" "/usr/bin/$tool $cx7_args $NIC_IP"
 
         timeout "$CLI_TIMEOUT" $SSH "/usr/bin/$tool $cx7_args $NIC_IP 2>&1 | tee /tmp/cli_${test}_${size}.log" > "$logf" 2>&1
         rc=$?
@@ -639,15 +665,16 @@ run_diag()
             printf '\n### 对端客户端输出\n'
             timeout 15 $SSH "cat /tmp/cli_${test}_${size}.log 2>/dev/null || echo '(无)'" 2>&1
         fi
-        printf '\n### probe_engine\n'
+        printf '\n### probe_engine：%s\n' "$NIC/bin/yuancli register probe_engine -d $BDF"
         timeout 20 "$NIC/bin/yuancli" register probe_engine -d "$BDF" 2>&1
-        printf '\n### 计数器（对比失败前的快照看哪个不涨）\n'
+        printf '\n### 计数器（对比失败前的快照看哪个不涨）：%s\n' "$NIC/bin/yuancli register read_counters -d $BDF"
         timeout 20 "$NIC/bin/yuancli" register read_counters -d "$BDF" 2>&1
-        printf '\n### 卡死快照\n'
+        printf '\n### 卡死快照：%s\n' "$NIC/bin/yuancli register dump_stall_snapshot -d $BDF"
         timeout 30 "$NIC/bin/yuancli" register dump_stall_snapshot -d "$BDF" 2>&1
     } | tee "$out" | sed 's/^/    /'
 
     # 全量调试寄存器单独落盘：几十行，读的人未必需要，但事后对比很有用
+    show_cmd 本机 "$NIC/bin/yuancli" register dump_debug_registers -d "$BDF"
     timeout 30 "$NIC/bin/yuancli" register dump_debug_registers -d "$BDF" \
         > "$DIAG_DIR/dbgall-${test}-${size}-${ts}.txt" 2>&1
 
@@ -683,7 +710,9 @@ run_ud()
             setsid nohup /usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port -s $size $extra \
             > /tmp/ud_srv.log 2>&1 < /dev/null & disown; sleep 2; \
             pgrep -x $tool >/dev/null && echo SRV_OK || { echo SRV_FAIL; tail -5 /tmp/ud_srv.log; }" \
-            2>&1 | grep -q SRV_OK || { printf '  %-12s %-8s FAIL  对端起不来\n' "$test" "$size"; return 1; }
+            2>&1 | grep SRV_OK || { printf '  %-12s %-8s FAIL  对端起不来\n' "$test" "$size"; return 1; }
+        show_cmd "对端（服务端）" "/usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port -s $size $extra"
+        show_cmd "本机（客户端）" $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" -p "$port" -s "$size" $extra "$PEER_IP"
         sleep 1
         timeout $((DURATION + 120)) $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" \
             -p "$port" -s "$size" $extra "$PEER_IP" > "$logf" 2>&1
@@ -700,6 +729,8 @@ run_ud()
         disown 2>/dev/null
         sleep 3
         pgrep -x "$tool" >/dev/null 2>&1 || { printf '  %-12s %-8s FAIL  本机服务端起不来\n' "$test" "$size"; return 1; }
+        show_cmd "本机（服务端）" $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" -p "$port" -s "$size" $extra
+        show_cmd "对端（客户端）" "/usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port -s $size $extra $NIC_IP"
         timeout $((DURATION + 120)) $SSH "/usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port \
             -s $size $extra $NIC_IP 2>&1" > "$logf.cli" 2>&1
         rc=$?
