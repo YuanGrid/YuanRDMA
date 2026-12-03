@@ -125,7 +125,11 @@ module rx_pkt_rcv_top#(
         .s_axis_rx_tdata            ({s_axis_rx1_tdata,s_axis_rx0_tdata}),
         .s_axis_rx_tkeep            ({s_axis_rx1_tkeep,s_axis_rx0_tkeep}),
         .s_axis_rx_tlast            ({s_axis_rx1_tlast,s_axis_rx0_tlast}),
-        .s_axis_rx_tuser            ({s_axis_rx1_tuser_err,s_axis_rx0_tuser_err}),
+        // rx_mux_nto1 每路吃 4 位 tuser：[3:2] 非 0 整帧丢、[2] 计 FCS 错、[2:0] 分类计数。原来由 rx_pkt_pkg 给
+        // {过滤丢弃, fcs, err[1:0]}；B6462 删掉它之后两路 3 位直接拼成 6 位接 8 位口，位全错开：路 1 的 FCS 位落到
+        // 路 0 的 bit3 / 路 1 看到恒 0（路 1 FCS 错帧照送、路 1 计数恒 0），路 0 的丢弃还带上路 1 的 err[0]（误丢好帧）。
+        // 现在每路高位补 0，过滤丢弃位已随 rx_pkt_pkg 删除（台子 test/sim/rx_rcv_tuser）。
+        .s_axis_rx_tuser            ({1'b0,s_axis_rx1_tuser_err,1'b0,s_axis_rx0_tuser_err}),
         .m_axis_rx_tvalid           (m_axis_rx_tvalid       ),
         .m_axis_rx_tdata            (m_axis_rx_tdata        ),
         .m_axis_rx_tkeep            (m_axis_rx_tkeep        ),
