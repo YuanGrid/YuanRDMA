@@ -17,6 +17,13 @@
 // （第 -1 拍视为 0；s < 128，所以上一拍只用得到高 128 B）。s==0 时右移 128 字节就是第 k 拍本身——
 // 但右移量只取低 7 位时 128 变成 0，所以 s==0 单独旁路。DW=1024 时「上一拍的高 128 B」就是整拍，
 // 与原来的写法逐位相同。最后一个输出拍可能不够 BB 字节，用 wstrb 截断。
+//
+// MCDMA BAS 两条板上规则（见 roce_dma.sv）：
+//   request_tail_split（B1）：最后一个常规 burst 的末拍单独成 1 拍 burst——倒数第二个 128 B 半拍也打 write_last，数据 / wstrb 不变。
+//   request_dw_split（B2）：单拍请求（s + L ≤ 128）在首个 DW 边界 mid = (s|3)+1 拆成两个 1 拍 burst——
+//     同一输出拍发两次：第一次 wstrb = [s, mid)，第二次数据保持不变（不再取输入）、wstrb = [mid, s+L)，两次都打 write_last，
+//     都只有低半拍（DW=2048 时 write_half_valid = 2'b01）。实现上第一次出拍后 beat_index 不前进，start/end_offset 换成后半段。
+//   两个都为 0 时与改动之前逐拍相同（test/sim/wr_align_equiv 对冻结的改前实现逐拍比较）。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_dma_wr_align #(
@@ -31,6 +38,8 @@ module roce_dma_wr_align #(
     input  wire  [12:0]       request_length,        // 1..4096
     input  wire  [5:0]        request_first_burst_beats,
     input  wire               request_head_split,    // 首拍单独成 burst（见 roce_dma 的头拍拆分），该拍也打 write_last
+    input  wire               request_tail_split, // B1：倒数第二个 128 B 半拍也打 write_last（末拍单独成 burst）
+    input  wire               request_dw_split, // B2：单拍请求同一拍发两次，wstrb 在首个 DW 边界分前后两段
     // 输入数据（每请求 ceil(transfer_length/(DW/8)) 拍）
     input  wire               write_data_in_valid,
     output wire               write_data_in_ready,
@@ -57,6 +66,10 @@ module roce_dma_wr_align #(
     reg  [6:0]    beats_needed;         // 还需读入的输入拍数
     reg  [5:0]    first_burst_beats;
     reg           head_split;
+    reg           tail_split;
+    reg           dw_first;                      // B2：下一次出拍是前半段（出完 beat_index 不前进）
+    reg           dw_replay;                     // B2：下一次出拍是后半段（数据保持上一拍，不取输入）
+    reg  [7:0]    dw_end;                        // B2：后半段的 end_offset（= s + L ≤ 127）
     reg  [1023:0] previous_beat;        // 上一输入拍的高 128 B（DW=1024 时即整拍）
 
     wire          can_advance = !write_valid || write_ready;
@@ -97,7 +110,8 @@ module roce_dma_wr_align #(
         for (half = 0; half < H; half = half + 1) begin
             beat_last[half] = (7'(beat_index * H + half) + 7'd1 == total_halves) ||
                               ((first_burst_beats != 6'd0) && (7'(beat_index * H + half) + 7'd1 == {1'b0, first_burst_beats})) ||
-                              (head_split && (7'(beat_index * H + half) == 7'd0));
+                              (head_split && (7'(beat_index * H + half) == 7'd0)) ||
+                              (tail_split && (7'(beat_index * H + half) + 7'd2 == total_halves));
             beat_half_valid[half] = 7'(beat_index * H + half) < total_halves;
         end
     end
@@ -134,25 +148,46 @@ module roce_dma_wr_align #(
                                                                           : 7'((request_end_offset + 14'd127) >> 7);
                 right_shift_bytes <= RSHIFT_W'(128) - {1'b0, request_address_low};
                 start_offset      <= {7'd0, request_address_low};
-                end_offset        <= request_end_offset;
+                // B2：前半段的 end 先装 mid（s 不在 DW 边界，mid = {s[6:2] + 1, 2'b00} ≤ 124），后半段的 end 另存
+                end_offset        <= request_dw_split ? 14'({request_address_low[6:2] + 6'd1, 2'b00}) : request_end_offset;
                 beats_needed      <= 7'((request_length + 13'(BB - 1)) >> LB);
                 first_burst_beats <= request_first_burst_beats;
                 head_split        <= request_head_split;
                 previous_beat     <= 1024'd0;
             end else if (produce_beat) begin
-                beat_index <= beat_index + 7'd1;
+                if (!dw_first)
+                    beat_index <= beat_index + 7'd1;
                 if (take_input) begin
                     previous_beat <= write_data_in[DW-1 -: 1024];
                     beats_needed  <= beats_needed - 7'd1;
                 end
                 write_valid      <= 1'b1;
-                write_data       <= beat_data;
+                if (!dw_replay)                  // B2 后半段：数据就是前半段那一拍（此时 beats_needed == 0，不取输入）
+                    write_data   <= beat_data;
                 write_strobe     <= beat_strobe;
                 write_last       <= beat_last;
                 write_half_valid <= beat_half_valid;
-                if (beat_index + 7'd1 == beat_count)
+                if (dw_first) begin              // B2 前半段出完：换成后半段 [mid, end)，同一拍再出一次
+                    start_offset <= end_offset;
+                    end_offset   <= {6'd0, dw_end};
+                end else if (beat_index + 7'd1 == beat_count)
                     request_active <= 1'b0;
             end
+        end
+    end
+
+    // B1 / B2 的四个寄存器不挂 rst：空闲时每拍装载（与上面的请求字段同一个时机），只在 request_active 时被读。
+    // 放在 rst 分支外是为了不加大 rst_dma 的扇出——B0138 core_clk 余量最小的一组就是 rst_dma → beats_needed（+0.019，1 级）。
+    // 复位那拍若正好在出 B2 的前半段，这里照样翻到后半段，但复位后 request_active = 0，下一拍就按空闲重装，不留状态。
+    always @(posedge clk) begin
+        if (!request_active) begin
+            tail_split <= request_tail_split;
+            dw_first   <= request_dw_split;
+            dw_replay  <= 1'b0;
+            dw_end     <= request_end_offset[7:0];
+        end else if (produce_beat && dw_first) begin
+            dw_first   <= 1'b0;
+            dw_replay  <= 1'b1;
         end
     end
 endmodule

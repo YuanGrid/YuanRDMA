@@ -662,6 +662,7 @@ axis_keep_pack #(
     reg                             qdma_d2h_last_vld;
     reg                             pcie_d2h_last_vld;
     reg                             pcie_d2h_sof_vld;
+    reg                             d2h_pad_vld; // D2H 补 4 字节的帧（打一拍再计数）
     reg                             pcie_h2d_eop_vld;
     reg                             rdma2qdma_eop_vld;
     reg                             qdma_h2d_eop_vld;
@@ -676,6 +677,7 @@ axis_keep_pack #(
     wire    [31:0]                  qdma_d2h_last_cnt   ;
     wire    [31:0]                  pcie_d2h_last_cnt   ;
     wire    [31:0]                  pcie_d2h_sof_cnt   ;
+    wire    [31:0]                  d2h_pad_cnt        ;
     wire    [31:0]                  pcie_h2d_eop_cnt    ;
     wire    [31:0]                  rdma2qdma_eop_cnt    ;
     wire    [31:0]                  qdma_h2d_eop_cnt    ;
@@ -1111,6 +1113,24 @@ axis_keep_pack #(
     wire [DATA_W-1:0]                       d2h_pre_data;
     wire [6:0]                              d2h_pre_empty;
     wire [11:0]                             d2h_pre_channel;
+    // 帧长 % 512 ∈ 1..4 的帧末尾补 4 字节再交给 MCDMA（MCDMA 对这种帧发 LastBE 非 0 的 1 DW MWr = MalfTLP，
+    // 主机平台复位的根因之一）。纯组合，接在 qdma 输出与 u_d2h_pre_slice 输入寄存器之间。
+    wire [DATA_W-1:0]                       d2h_pad_data;
+    wire [6:0]                              d2h_pad_empty;
+    wire                                    d2h_pad_fire;
+    d2h_tlp_pad #(.DW(DATA_W), .EW(7)) u_d2h_tlp_pad (
+        .clk                                (pcie_app_clk                   ),
+        .rst                                (~pcie_rstn_d2h                 ),
+        .s_valid                            (d2h_st_valid_0_i               ),
+        .s_ready                            (d2h_st_ready_0_o               ),
+        .s_sof                              (d2h_st_sof_0_i                 ),
+        .s_eof                              (d2h_st_eof_0_i                 ),
+        .s_empty                            (d2h_st_empty_0_i               ),
+        .s_data                             (d2h_st_data_0_i                ),
+        .m_empty                            (d2h_pad_empty                  ),
+        .m_data                             (d2h_pad_data                   ),
+        .pad_fire                           (d2h_pad_fire                   )
+    );
     axi_stream_register_slice #(
         .TDATA_W                            (DATA_W                         ),
         .TKEEP_W                            (1                              ),
@@ -1120,12 +1140,12 @@ axis_keep_pack #(
         .MODE                               ("full"                         )
     )u_d2h_pre_slice (
         .s_axis_tvalid                      (d2h_st_valid_0_i               ),
-        .s_axis_tdata                       (d2h_st_data_0_i                ),
+        .s_axis_tdata                       (d2h_pad_data                   ),
         .s_axis_tkeep                       (1'b1                           ),
         .s_axis_tlast                       (d2h_st_eof_0_i                 ),
         .s_axis_tid                         (1'b0                           ),
         .s_axis_tdest                       (1'b0                           ),
-        .s_axis_tuser                       ({d2h_st_empty_0_i, d2h_st_channel_0_i}),
+        .s_axis_tuser                       ({d2h_pad_empty, d2h_st_channel_0_i}),
         .s_axis_tready                      (d2h_st_ready_0_o               ),
         .m_axis_tvalid                      (d2h_pre_valid                  ),
         .m_axis_tdata                       (d2h_pre_data                   ),
@@ -1514,6 +1534,7 @@ axis_keep_pack #(
         .debug_qdma_d2h_last_cnt            ({32'b0,qdma_d2h_last_cnt   }),
         .debug_pcie_d2h_last_cnt            ({32'b0,pcie_d2h_last_cnt   }),
         .debug_pcie_d2h_sof_cnt             ({32'b0,pcie_d2h_sof_cnt    }),
+        .debug_d2h_pad_cnt                  (d2h_pad_cnt                ),
         .debug_stream_mark0_eop_cnt         (64'b0),
         .debug_stream_mark1_eop_cnt         (64'b0),
         .debug_pcie_h2d_eop_cnt             ({32'b0,pcie_h2d_eop_cnt    }),
@@ -1590,6 +1611,7 @@ axis_keep_pack #(
         qdma_d2h_last_vld <= rcv_to_qdma_tvalid & rcv_to_qdma_tlast & rcv_to_qdma_tready;
         pcie_d2h_last_vld <= d2h_st_valid_0_i & d2h_st_eof_0_i & d2h_st_ready_0_o;
         pcie_d2h_sof_vld  <= d2h_st_valid_0_i & d2h_st_sof_0_i & d2h_st_ready_0_o;
+        d2h_pad_vld       <= d2h_pad_fire;
     end
     //rx 方向  
     cnt#(.WIDTH(32))cnt_u00(.clear(statis_cnt_clear_en),.clk(eth_mac_clk),.vld(rx_path_eop_vld),.step({14'b0,rx_path_eop_num}),.cnt(rx_path_eop_cnt));
@@ -1598,6 +1620,7 @@ axis_keep_pack #(
     cnt#(.WIDTH(32))cnt_u07(.clear(statis_cnt_clear_en),.clk(pcie_app_clk),.vld(qdma_d2h_last_vld),.step({15'b0,1'b1}),.cnt(qdma_d2h_last_cnt));
     cnt#(.WIDTH(32))cnt_u08(.clear(statis_cnt_clear_en),.clk(pcie_app_clk),.vld(pcie_d2h_last_vld),.step({15'b0,1'b1}),.cnt(pcie_d2h_last_cnt));
     cnt#(.WIDTH(32))cnt_u09(.clear(statis_cnt_clear_en),.clk(pcie_app_clk),.vld(pcie_d2h_sof_vld),.step({15'b0,1'b1}),.cnt(pcie_d2h_sof_cnt));
+    cnt#(.WIDTH(32))cnt_u_d2h_pad(.clear(statis_cnt_clear_en),.clk(pcie_app_clk),.vld(d2h_pad_vld),.step({15'b0,1'b1}),.cnt(d2h_pad_cnt));
     //tx 方向
 
     always @(posedge pcie_app_clk ) begin

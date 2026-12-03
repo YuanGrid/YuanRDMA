@@ -278,6 +278,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/rx_pkts/rx_mux_nto1.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/qdma_function.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/qdma_subsystem_function_register.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/qdma_subsystem_hash.sv
+set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/d2h_tlp_pad.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/qdma_top.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/rx_width_convt.sv
 set_global_assignment -name SYSTEMVERILOG_FILE ../rtl_src/qdma/tx_width_convt.sv

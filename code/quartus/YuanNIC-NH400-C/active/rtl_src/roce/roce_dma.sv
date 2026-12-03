@@ -328,35 +328,76 @@ module roce_dma #(
     wire [5:0]  write_first_burst_beats    = write_crosses_page ? 6'(32 - dma_write_request_address[11:7]) :
                                              (6'(((write_end_in_page + 14'd127) >> 7) - dma_write_request_address[11:7]) == 6'd0) ? 6'd1
                                            : 6'(((write_end_in_page + 14'd127) >> 7) - dma_write_request_address[11:7]);
-    wire [5:0]  write_second_burst_beats    = 6'((write_end_in_page - 14'd4096 + 14'd127) >> 7);
     // 头拍拆分（2026-11-24）：起始地址不按 128 B 对齐、且首页不止一拍时，首拍单独发一个 1 拍 burst，
-    // 首页余下的拍再发一个对齐 burst（跨页时第二页照旧再一个）。一个请求因此最多 3 个 AW / 3 个 B。
+    // 首页余下的拍再发一个对齐 burst（跨页时第二页照旧再一个）。一个请求因此最多 3 个 AW / 3 个 B（再加 B1 / B2 的末拍单拍，最多 4 个）。
     // 原因（上板实测，B0116）：PCIe BAS 对「多拍 burst 的首拍 wstrb 低位为 0」不按 wstrb 屏蔽，
     // 把首拍里地址之前的 addr[6:0] 个字节用它内部缓冲的旧数据一并写出——接收缓冲之前的主机内存被改写
     // （malloc 的块头被冲掉，ucmatose 在 free 时崩）。单拍 burst 的部分 wstrb、多拍 burst 末拍的部分
     // wstrb 上板都正确，所以只把首拍拆出去。地址对齐的写（perftest/NCCL 缓冲、CQE）完全不受影响。
     wire        write_head_split = (dma_write_request_address[6:0] != 7'd0) && (write_first_burst_beats > 6'd1);
-    // 0 = 首个 burst（头拍，或不拆分时的整段首页）；1 = 首页余下（只在头拍拆分时有）；2 = 第二页
-    reg  [1:0]  write_phase;
-    // B0121 时序：请求在**首个 burst 入队那拍**就从上游取走（dma_write_request_ready = write_request_start），
-    // 首页余下 / 第二页这两个后续 burst 用下面在那一拍锁存的字段发，不再回头读上游。
+
+    // ------------------------------------------------------------ MCDMA BAS 写的两条板上规则（2026-12-02）
+    // BAS 把一个 AW burst 翻成 MWr TLP 时，下面两种 burst 会出错（板上 2811 个 (页内偏移, 长度) 用例与规则零不符，
+    // 用户手册 §4.6 却写「all write bursts 任意连续 byteenable 都支持」——没有厂商文档背书，只是板上归纳）：
+    //   B1：多拍 burst 且末拍只有 1..3 个有效字节 → TLP 的 FirstBE 取了末拍的 BE（非连续）→ root port 记 MalfTLP；
+    //       之后再来上百个，FPGA 不再应答 MMIO 读，BIOS 默认（MalfTLP 致命）下直接平台复位。
+    //   B2：单拍 burst、起点不在 DW 边界、且字节横跨 ceil(L/4)+1 个 DW（((L-1)%4) + (A%4) >= 4）→ IP 按 ceil(L/4) 计 DW，
+    //       末尾字节没写进去（数据静默错，板上 do=1 L=4 / L=8 就是这样）。
+    // 不出错（板上验证过）：起点 DW 对齐的单拍；终点在 128 B 边界的单拍（头拍拆分出的头拍）；末拍 ≥ 4 字节的多拍。
+    // 绕法：
+    //   B1 → 把最后一个常规 burst 的末拍拆成单独的 1 拍 burst（起点 128 B 对齐 → 也是 DW 对齐，落不到 B2）；
+    //   B2 → 单拍请求在首个 DW 边界拆成两个 1 拍 burst：[A, mid) 只占一个 DW，[mid, end) 起点 DW 对齐（mid = A|3 + 1）。
+    // 两者都落在「额外的 1 拍 burst」上：地址 = 末字节所在的 128 B 块（B2 时就是首拍那块），所以统一成第 4 种 burst（下面 wb_mask[3]）。
     //
-    // 原来请求要等最后一个 burst 才 ready，ready 里带着「是不是最后一个」，而这要从请求现算跨页与头拍拆分
-    // （end_in_page、+127、−addr[11:7] 三级加法）。B0120（2048 位）core_clk 违例环之一就是它：
-    // engine 的 u_write_request_skid.main_data → 三级加法 → write_head_split → write_last_burst
-    // → write_request_done（= ready）→ 回到同一个 skid 的装载使能（扇出 141 位），−0.018，近临界 118 条。
-    // 现在 ready 只看 valid、aw_space_q、write_align_ready、bresp_count_fifo_ready 和 phase，与请求内容无关，
-    // 环上没有数据通路；跨页 / 拆分 / 拍数只进 write_phase 与锁存寄存器的 D 端。
-    // u_wr_align 与 B 计数 FIFO 本来就只在首个 burst 那拍采样请求（u_wr_align 空闲时每拍装载字段，request_valid
-    // 那拍进入 request_active 后保持），提前取走对它们没有影响；请求更早离开 skid，下一个请求更早就位，吞吐只会持平或更好。
-    reg  [63:12] write_rest_page0;        // 首页余下：address[63:12]
-    reg  [4:0]   write_rest_block;        //           address[11:7] + 1（头拍拆分要求首页 > 1 拍，addr[11:7] != 31，不进位出页）
-    reg  [5:0]   write_rest_first_m1;     //           首页拍数 − 1
-    reg  [63:12] write_rest_page1;        // 第二页：page1[63:12]
-    reg  [5:0]   write_rest_second;       //         第二页拍数
-    reg          write_rest_crosses;      // 首页余下之后还有没有第二页
-    wire        write_last_burst = (write_phase == 2'd0) ? (!write_crosses_page && !write_head_split) :
-                                   (write_phase == 2'd1) ? !write_rest_crosses : 1'b1;
+    // 判定只用请求本身（页内偏移、长度）：
+    //   末字节在 128 B 块内的位置 end%128 ∈ 1..3，且最后一个常规 burst 有 ≥ 2 拍：
+    //     跨页：第二页 ≥ 2 拍 ⇔ end_in_page > 4096 + 128；
+    //     不跨页：s = addr[6:0]，end_offset = s + L；s == 0 时整段一个 burst，≥ 2 拍 ⇔ end_offset > 128；
+    //             s != 0 时（头拍拆出去以后）首页余下 ≥ 2 拍 ⇔ end_offset > 256（s != 0 且只有 1 个块时没有头拍拆分，end_offset ≤ 128 也落在这里）。
+    //   B2：end_offset ≤ 128（单拍、不跨页、不会头拍拆分）且 L != 0 且 ((L-1)%4) + (s%4) >= 4（只看 L[1:0] 与 s[1:0]）。
+    // B1 与 B2 互斥（B2 只有 1 个块，B1 至少 2 个块）。test/sim/bas_tlp_rules 的 check_plan.py 对 A 0..4095 × L 0..4096 穷举核对过
+    // 这里的判定与下面各 burst 的拍数 / 地址。
+    wire [13:0] write_end_offset   = {7'd0, dma_write_request_address[6:0]} + {1'b0, dma_write_request_length};
+    wire        write_end_low_1to3 = (write_end_in_page[6:2] == 5'd0) && (write_end_in_page[1:0] != 2'd0);
+    wire        write_last_multi   = write_crosses_page ? (write_end_in_page > 14'd4224)
+                                   : (write_end_offset > ((dma_write_request_address[6:0] != 7'd0) ? 14'd256 : 14'd128));
+    wire        write_tail_split   = write_end_low_1to3 && write_last_multi;                                  // B1
+    wire [1:0]  write_len_m1_low   = 2'(dma_write_request_length[1:0] - 2'd1);
+    wire        write_dw_split     = (write_end_offset <= 14'd128) && (dma_write_request_length != 13'd0) &&
+                                     (({1'b0, write_len_m1_low} + {1'b0, dma_write_request_address[1:0]}) >= 3'd4);   // B2
+
+    // 各 burst 的 AWLEN（拍数 − 1），直接按 B6503 的恒等式算（读侧同款，只吃 addr[6:0] / addr[11:0]）：
+    //   不跨页首页拍数 − 1 = (end_offset − 1) >> 7；跨页首页 = ~addr[11:7]；第二页 = (end_in_page − 4097) >> 7。
+    // 长度 0（B6393）照旧退化成 1 拍：write_nc_first_m1 钳到 0。B1 时最后一个常规 burst 少 1 拍（那拍归第 4 种 burst）。
+    wire [5:0]  write_nc_first_m1 = (dma_write_request_length == 13'd0) ? 6'd0 : 6'(13'(write_end_offset - 14'd1) >> 7);
+    wire [5:0]  write_cross_first_m1 = {1'b0, ~dma_write_request_address[11:7]};   // 显式零扩展，见读侧 read_first_blocks_m1 的注释
+    wire [5:0]  write_len0 = write_head_split   ? 6'd0
+                           : write_crosses_page ? write_cross_first_m1
+                           : 6'(write_nc_first_m1 - {5'd0, write_tail_split});
+    wire [5:0]  write_len1 = write_crosses_page ? 6'(write_cross_first_m1 - 6'd1)
+                           : 6'(write_nc_first_m1 - 6'd1 - {5'd0, write_tail_split});
+    wire [5:0]  write_len2 = 6'(6'(13'(write_end_in_page[12:0] - 13'd4097) >> 7) - {5'd0, write_tail_split});
+
+    // ------------------------------------------------------------ 写请求受理与 burst 计划
+    // 请求在受理那拍（dma_write_request_ready = write_request_start）就从上游取走，同拍进 u_wr_align；
+    // 本请求的各个 AW 从下一拍起由寄存的计划（wb_*）逐个推进 AW FIFO，一个请求最多 4 个：
+    //   wb_mask[0] 首个 burst（头拍，或不拆分时的整段首页）；[1] 首页余下（头拍拆分）；[2] 第二页（跨页）；
+    //   [3] 末拍单拍（B1 拆出的末拍，或 B2 拆出的后半段）。按位从低到高发，wb_cur 是最低的待发位（独热）。
+    // 与 B0121 / B0123 的取舍相同：ready 只看 valid 与寄存器（wb_mask、write_align_ready、bresp_space_q），与请求内容无关；
+    // 计划寄存器在空闲时每拍跟着上游装载（使能只看本地的 wb_busy），受理那拍装进来的就是本请求。
+    // 比原来（首个 AW 在受理那拍直接由上游组合算出入队）多 1 拍 AW 延迟，换来的是 AW FIFO 的写数据只来自寄存器
+    // （mux 2 级），B1 / B2 的判定与 −T 都在寄存器的 D 端。W 流不受影响（u_wr_align 仍在受理那拍装载）。
+    // 下一个请求要等本请求的 AW 全部入队（wb_busy 清掉）；u_wr_align 本来就要「装载 1 拍 + 每输出拍 1 拍」，
+    // 只有「burst 数 > 输出拍数」的少数请求（2048 位时如 A=100, L=158：头拍 + 1 拍 + 末拍）会多等 1 拍。
+    reg  [3:0]   wb_mask;
+    reg  [63:12] wb_page0, wb_page1;
+    reg  [4:0]   wb_blk0, wb_blk1, wb_blk3;      // 首个 / 首页余下 / 末拍单拍 burst 的 128 B 块号（页内）
+    reg  [5:0]   wb_len0, wb_len1, wb_len2;      // 首个 / 首页余下 / 第二页的 AWLEN；末拍单拍恒 0
+    reg          wb_tail_page1;                  // 末拍单拍在第二页（跨页 + B1）
+    reg  [1:0]   wb_bursts_m1;                   // 本请求 B 个数 − 1（0..3），受理后一拍进 u_bresp_count_fifo
+    reg          wb_count_push;
+    wire         wb_busy = |wb_mask;
+    wire [3:0]   wb_cur  = wb_mask & ~(wb_mask - 4'd1);
     wire        aw_fifo_ready, write_align_ready, bresp_count_fifo_ready;
     // B6420：AW FIFO 的「可写」改用寄存器（aw_space_q）。B6418 core 时钟最差路径之一（+0.020）：
     // u_aw_fifo 写指针格雷码 → full 比较 → s_axis_tready → write_aw_push → 请求 ready → engine 的 u_write_request_skid。
@@ -380,38 +421,41 @@ module roce_dma #(
         else     bresp_space_q <= bresp_count_fifo_ready &&
                                   (bresp_count_fifo_depth < ($clog2(WRITE_B_FIFO_DEPTH)+1)'(WRITE_B_FIFO_DEPTH - 8));
     end
-    // phase 0 要上游有请求、对齐模块与 B 计数 FIFO 能收；后续 burst 的请求已在本模块里，只等 AW FIFO 有空。
-    wire        write_aw_push = (write_phase != 2'd0) ? aw_space_q
-                                                      : (dma_write_request_valid && aw_space_q && write_align_ready && bresp_space_q);
-    wire        write_request_done    = write_aw_push && write_last_burst;     // 本请求最后一个 burst 入队
-    wire        write_request_start   = write_aw_push && (write_phase == 2'd0);    // 对齐模块与 B 计数在首个 burst 时入队
+    // 受理：上游有请求、计划空、对齐模块与 B 计数 FIFO 能收（AW FIFO 有没有空只卡 AW 入队，不卡受理）。
+    wire        write_request_start   = dma_write_request_valid && !wb_busy && write_align_ready && bresp_space_q;
     assign dma_write_request_ready    = write_request_start;
-    wire [63:0] write_aw_address  = (write_phase == 2'd2) ? {write_rest_page1, 12'd0} :
-                                    (write_phase == 2'd1) ? {write_rest_page0, write_rest_block, 7'd0} :
-                                                            {dma_write_request_address[63:7], 7'd0};
-    wire [5:0]  write_aw_beats = (write_phase == 2'd2) ? write_rest_second :
-                                 (write_phase == 2'd1) ? write_rest_first_m1 :
-                                 write_head_split      ? 6'd1 : write_first_burst_beats;
-
+    wire        write_aw_push         = wb_busy && aw_space_q;
     always @(posedge clk) begin
-        if (rst)                     write_phase <= 2'd0;
-        else if (write_request_done) write_phase <= 2'd0;
-        else if (write_aw_push)      write_phase <= ((write_phase == 2'd0) && write_head_split) ? 2'd1 : 2'd2;
+        if (rst)                      wb_mask <= 4'd0;
+        else if (write_request_start) wb_mask <= {write_tail_split | write_dw_split, write_crosses_page, write_head_split, 1'b1};
+        else if (write_aw_push)       wb_mask <= wb_mask & ~wb_cur;
     end
-    // 后续 burst 的字段：phase 0 时每拍跟着上游请求装载，首个 burst 入队（请求被取走）那拍装进来的就是本请求，
-    // 之后 phase 1 / 2 保持。数据寄存器不挂复位（只在 phase != 0 时被读）。B0123 时序：使能原来是
-    // write_request_start（由 aw_space_q、wr_align / B 计数可收与上游 valid 组合出来，扇出约 120 位），
-    // 现在只看本地的 write_phase，每请求拍数与锁存值都不变。
     always @(posedge clk) begin
-        if (write_phase == 2'd0) begin
-            write_rest_page0    <= dma_write_request_address[63:12];
-            write_rest_block    <= dma_write_request_address[11:7] + 5'd1;
-            write_rest_first_m1 <= write_first_burst_beats - 6'd1;
-            write_rest_page1    <= dma_write_request_page1[63:12];
-            write_rest_second   <= write_second_burst_beats;
-            write_rest_crosses  <= write_crosses_page;
+        if (rst) wb_count_push <= 1'b0;
+        else     wb_count_push <= write_request_start;
+    end
+    // 计划字段：空闲时每拍装载，数据寄存器不挂复位（只在 wb_busy 时被读）。
+    // 头拍拆分要求首页 > 1 拍，addr[11:7] != 31，wb_blk1 = addr[11:7] + 1 不进位出页。
+    // 末拍单拍的块号 = end_in_page[11:7]：B1 时 end%128 ∈ 1..3，末字节就在这一块（跨页时 end_in_page[12] 是页号，去掉即第二页内块号）；
+    // B2 时末字节与首字节同块（end_offset ≤ 128 且 end%128 != 0——end 落在 128 B 边界的单拍不满足 B2）。
+    always @(posedge clk) begin
+        if (!wb_busy) begin
+            wb_page0      <= dma_write_request_address[63:12];
+            wb_page1      <= dma_write_request_page1[63:12];
+            wb_blk0       <= dma_write_request_address[11:7];
+            wb_blk1       <= dma_write_request_address[11:7] + 5'd1;
+            wb_blk3       <= write_end_in_page[11:7];
+            wb_len0       <= write_len0;
+            wb_len1       <= write_len1;
+            wb_len2       <= write_len2;
+            wb_tail_page1 <= write_crosses_page;
+            wb_bursts_m1  <= 2'({1'b0, write_head_split} + {1'b0, write_crosses_page} + {1'b0, write_tail_split | write_dw_split});
         end
     end
+    wire        wb_on_page1      = wb_cur[2] || (wb_cur[3] && wb_tail_page1);
+    wire [4:0]  wb_blk           = wb_cur[0] ? wb_blk0 : wb_cur[1] ? wb_blk1 : wb_cur[2] ? 5'd0 : wb_blk3;
+    wire [5:0]  write_aw_len     = wb_cur[0] ? wb_len0 : wb_cur[1] ? wb_len1 : wb_cur[2] ? wb_len2 : 6'd0;
+    wire [63:0] write_aw_address = {wb_on_page1 ? wb_page1 : wb_page0, wb_blk, 7'd0};
 
     wire [71:0] aw_fifo_data;
     wire        aw_fifo_valid;
@@ -421,7 +465,7 @@ module roce_dma #(
         .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO), .OUTPUT_PIPE(PCIE_FIFO_OUTPUT_PIPE)
     ) u_aw_fifo (
         .s_clk(clk), .s_rst(rst),
-        .s_axis_tdata({2'd0, write_aw_beats - 6'd1, write_aw_address}),
+        .s_axis_tdata({2'd0, write_aw_len, write_aw_address}),
         .s_axis_tkeep('0), .s_axis_tvalid(write_aw_push), .s_axis_tready(aw_fifo_ready),
         .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
         .m_clk(pcie_clk), .m_rst(pcie_rst),
@@ -443,6 +487,7 @@ module roce_dma #(
         .request_valid(write_request_start), .request_ready(write_align_ready), .request_address_low(dma_write_request_address[6:0]), .request_length(dma_write_request_length),
         .request_first_burst_beats(write_crosses_page ? write_first_burst_beats : 6'd0),
         .request_head_split(write_head_split),
+        .request_tail_split(write_tail_split), .request_dw_split(write_dw_split),
         .write_data_in_valid(dma_write_valid), .write_data_in_ready(dma_write_ready), .write_data_in(dma_write_data),
         .write_valid(aligned_write_valid), .write_ready(aligned_write_ready), .write_data(aligned_write_data), .write_strobe(aligned_write_strobe), .write_last(aligned_write_last),
         .write_half_valid(aligned_write_half_valid)
@@ -530,10 +575,10 @@ module roce_dma #(
         .m_status_depth(), .m_status_depth_commit(), .m_status_overflow(),
         .m_status_bad_frame(), .m_status_good_frame()
     );
-    // 每请求期望的 B 个数减 1（0..2 = 头拍拆分 + 跨页），与 AW 同序
+    // 每请求期望的 B 个数减 1（0..3 = 头拍拆分 + 跨页 + 末拍单拍（B1 / B2）），与 AW 同序。
+    // 受理后一拍从计划寄存器推入（B 只可能在本请求首个 AW 入队之后很久才回来）；bresp_space_q 留 8 格裕量，多滞后 1 拍不影响。
     wire       bresp_count_valid;
     wire [1:0] bresp_expect_m1;
-    wire [1:0] write_bursts_m1 = {1'b0, write_head_split} + {1'b0, write_crosses_page};
     reg  [1:0] bresp_seen;
     reg        bresp_error_accumulated;
     wire       bresp_request_last = (bresp_seen == bresp_expect_m1);
@@ -541,7 +586,7 @@ module roce_dma #(
         .DEPTH(WRITE_B_FIFO_DEPTH), .DATA_WIDTH(2), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
     ) u_bresp_count_fifo (
         .s_clk(clk), .s_rst(rst),
-        .s_axis_tdata(write_bursts_m1), .s_axis_tkeep('0), .s_axis_tvalid(write_request_start), .s_axis_tready(bresp_count_fifo_ready),
+        .s_axis_tdata(wb_bursts_m1), .s_axis_tkeep('0), .s_axis_tvalid(wb_count_push), .s_axis_tready(bresp_count_fifo_ready),
         .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
         .m_clk(clk), .m_rst(rst),
         .m_axis_tdata(bresp_expect_m1), .m_axis_tkeep(), .m_axis_tvalid(bresp_count_valid),

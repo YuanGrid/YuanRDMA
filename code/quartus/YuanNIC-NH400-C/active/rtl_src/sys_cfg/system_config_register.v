@@ -44,6 +44,7 @@ module system_config_register #(
   input  [63:0]  debug_rx_rcv_last1_cnt      ,
   input  [63:0]  debug_qdma_d2h_last_cnt     ,
   input  [63:0]  debug_pcie_d2h_last_cnt     ,
+  input  [31:0]  debug_d2h_pad_cnt           , // D2H 帧长 % 512 ∈ 1..4、末尾补了 4 字节的帧数（0x148）
   input  [63:0]  debug_pcie_d2h_sof_cnt     ,
   input  [63:0]  debug_stream_mark0_eop_cnt  ,
   input  [63:0]  debug_stream_mark1_eop_cnt  ,
@@ -298,6 +299,7 @@ module system_config_register #(
         12'h130:reg_dout <= debug_qdma_d2h_last_cnt     ;
 		    12'h140:reg_dout <= debug_pcie_d2h_last_cnt     ;
 		    12'h144:reg_dout <= debug_pcie_d2h_sof_cnt      ;
+		    12'h148:reg_dout <= debug_d2h_pad_cnt           ;
 		    12'h150:reg_dout <= debug_stream_mark0_eop_cnt  ;
 		    12'h160:reg_dout <= debug_stream_mark1_eop_cnt  ;
 		    12'h170:reg_dout <= debug_pcie_h2d_eop_cnt      ;
