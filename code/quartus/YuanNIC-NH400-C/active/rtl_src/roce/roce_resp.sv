@@ -4,6 +4,7 @@
 //   主状态机（每个请求包一次）-> rq 队列 -> 输出状态机（ACK 一包；READ 按 PMTU 拆包、
 //   逐包翻译 rkey）-> TX 任务。
 // v1 简化：重复的 WRITE/SEND 回 ACK(expected_psn-1)；重复 READ 重新执行；超前包回一次 NAK-SEQ；
+// 回过 NAK-SEQ 或 RNR NAK 之后，超前包静默丢弃，直到 ePSN 的包到达（每次出错只回一个 NAK）；
 // ACK 合并：AckReq、Last/Only 或每 ACK_EVERY 包回一次。
 `default_nettype none
 `timescale 1ns/1ps
@@ -1244,6 +1245,20 @@ module roce_resp
                 end
             end
             MAIN_ACK: begin
+                // RNR NAK 之后与 NAK-SEQ 之后同样处理：置 nak_sent，后续超前包（PSN > ePSN）静默丢弃，
+                // 直到 ePSN 的重发包到达（MAIN_CLASSIFY 的 psn_delta == 0 分支清 nak_sent）。
+                // 原来 RNR 分支走「PSN 对上」那一支，nak_sent 被清成 0 写回，于是对端在途的下一包又触发
+                // 一次 NAK-SEQ（PSN 同为 ePSN）：一次 RQ 用空回两个 NAK（板上 TX_NAK = 2 × TX_RNR_NAK）。
+                // 那个多余的 NAK-SEQ 没有新信息，请求方却可能按「丢包」处理。本端 roce_req 作请求方时
+                // （req_retx_recover 场景 R）：RNR 等待中采纳它、扣一次 transport retry 配额（RNR 重试本不该扣），
+                // 重发仍等 RNR 定时器；之后 recovering 已置起，同 PSN 的 NAK-SEQ 按旧 NAK 丢弃，所以每个
+                // RNR 段（两次 ACK 前进之间）只多扣一次、ACK 前进后回满，不逐轮累计；但 retry_cnt = 0 的 QP
+                // 会因它直接报 RETRY_EXC。其他请求方（CX7 等）对它的反应未实测。
+                // 放在这里而不是 MAIN_CLASSIFY 的 RNR 分支：syndrome 是寄存器，只多一个 3 位比较，
+                // 不把 rq_is_empty（32 选 1 + 16 位比较）再接到 nak_sent 上；两条 RNR 路径都必经 MAIN_ACK，
+                // 之后经 MAIN_DRAIN / MAIN_WRITE_BACK 写回 qp_nak_sent。syndrome 每包在 MAIN_CLASSIFY 先置 AETH_ACK，
+                // 只有 RNR 分支会把 [7:5] 置成 001，所以别的路径不受影响；本态停留多拍时重复置 1 是幂等的。
+                if (syndrome[7:5] == 3'b001) nak_sent <= 1'b1;
                 // 入队条件改用 resp_pending：FINISH 快路径会把回包留在 FIFO 入口就回 IDLE，
                 // 那时 response_in_valid 可能仍是上一包的在途条目，用它会误判成本包已入队。
                 if ((need_ack || is_read_request) && !resp_pending && !response_in_valid) begin
