@@ -36,6 +36,13 @@
 //     0x008  lane1 被挡帧数
 //     0x00C  标识 0x52464C01（"RFL" + 版本 1）：读到 0 说明镜像没有这个功能
 //   使能进 mac_clk 前两级同步。system_config 0x0F0/0x0F4 的 eth_fifo_full_err_cnt 随之改为不含被挡帧（FIFO 满 / MAC 错误位）。
+//
+// 2026-12-01：MAC Control 帧（EtherType 0x8808：802.3x PAUSE、PFC 及其它 opcode）也不进 QDMA（判据与实现见 rx_mux_nto1.sv）。
+//   停发 / PFC 控制器用的是 F-tile 的 o_rx_pause / o_rx_pfc（rx_pfc[8:0]），不经过本模块，挡帧不影响它们。
+//     0x000  bit0 RoCE 过滤使能（复位 1）；bit1 MC_PASS（复位 0 = 挡 MAC Control；写 1 放行，eth0 上抓 pause 调试用）。
+//            bit1 取「放行」语义，是为了让只会整字写 0 / 1 的老脚本（roce_rx_filter.sh on/off）不会顺手把 MAC Control 过滤关掉。
+//     0x00C  标识升为 0x52464C02（版本 2 = 有 MAC Control 过滤）；脚本按高 24 位 0x52464C 判断有无过滤、按低 8 位 ≥ 2 判断有无本节功能。
+//     0x010  lane0 被挡的 MAC Control 帧数   0x014  lane1（口径同 0x004 / 0x008，与 RoCE 被挡数分开计）
 //////////////////////////////////////////////////////////////////////////////////  
 
 module rx_pkt_rcv_top#(
@@ -88,14 +95,16 @@ module rx_pkt_rcv_top#(
 );
 
     // ---------------------------------------------------------------- 寄存器文件
-    localparam [31:0]   RX_FILT_ID     = 32'h52464C01;
+    localparam [31:0]   RX_FILT_ID     = 32'h52464C02; // 版本 2（加 MAC Control 过滤）
     wire                reg_en         ;
     wire                reg_we         ;
     wire [27:0]         reg_addr       ;
     wire [31:0]         reg_din        ;
     reg  [31:0]         reg_dout       ;
     reg                 roce_filt_en_cfg;        // axil_aclk 域
+    reg                 mc_pass_cfg; // axil_aclk 域：1 = MAC Control 帧放行（复位 0 = 挡）
     wire [63:0]         roce_filt_cnt  ;         // mac_clk 域，{lane1, lane0}
+    wire [63:0]         mc_filt_cnt    ;         // mac_clk 域，{lane1, lane0}：被挡的 MAC Control 帧数
 
     avm_register #(
         .ADDR_W                     (28                     ),
@@ -120,19 +129,24 @@ module rx_pkt_rcv_top#(
     );
 
     always @(posedge axil_aclk) begin
-        if (!axil_rstn)
+        if (!axil_rstn) begin
             roce_filt_en_cfg <= 1'b1;
-        else if (reg_we && reg_addr[11:0] == 12'h000)
+            mc_pass_cfg      <= 1'b0;
+        end else if (reg_we && reg_addr[11:0] == 12'h000) begin
             roce_filt_en_cfg <= reg_din[0];
+            mc_pass_cfg      <= reg_din[1];
+        end
     end
 
     // 读数据寄存一拍（avm_register 在 reg_en 后第 2 拍取 reg_dout），跨域的计数器只进这一个寄存器
     always @(posedge axil_aclk) begin
         case (reg_addr[11:0])
-            12'h000: reg_dout <= {31'd0, roce_filt_en_cfg};
+            12'h000: reg_dout <= {30'd0, mc_pass_cfg, roce_filt_en_cfg};
             12'h004: reg_dout <= roce_filt_cnt[31:0];
             12'h008: reg_dout <= roce_filt_cnt[63:32];
             12'h00C: reg_dout <= RX_FILT_ID;
+            12'h010: reg_dout <= mc_filt_cnt[31:0];
+            12'h014: reg_dout <= mc_filt_cnt[63:32];
             default: reg_dout <= 32'd0;
         endcase
     end
@@ -140,6 +154,9 @@ module rx_pkt_rcv_top#(
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     reg     [1:0]       roce_filt_en_sync;
     always @(posedge mac_clk) roce_filt_en_sync <= {roce_filt_en_sync[0], roce_filt_en_cfg};
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg     [1:0]       mc_filt_en_sync; // MAC Control 过滤使能 = ~MC_PASS，同样两级同步（准静态）
+    always @(posedge mac_clk) mc_filt_en_sync <= {mc_filt_en_sync[0], ~mc_pass_cfg};
 
     // ---------------------------------------------------------------- 收包合并
     // 唯一的收包通路：两个 MAC 口的 AXIS 合并成一路。
@@ -176,7 +193,9 @@ module rx_pkt_rcv_top#(
         .eth_plen_err_cnt           (eth_plen_err_cnt       ),
         .eth_fifo_full_err_cnt      (eth_fifo_full_err_cnt  ),
         .roce_filt_en               (roce_filt_en_sync[1]   ),
-        .roce_filt_cnt              (roce_filt_cnt          )
+        .roce_filt_cnt              (roce_filt_cnt          ),
+        .mc_filt_en                 (mc_filt_en_sync[1]     ),
+        .mc_filt_cnt                (mc_filt_cnt            )
     );
 
     // timestamp_delay_type 原本由 packet_adapter_register 驱动（测试仪的时间戳延迟补偿）。
