@@ -523,7 +523,8 @@ PFC_CTRL2_BITS = [("GLOBAL", 0, "任何拥塞都整体暂停"),
                   ("MODE8", 1, "升级形式 = 802.3x"),
                   ("ESC8", 2, "升级时叠一路 802.3x"),
                   ("ANY_ALL", 3, "任一优先级被暂停 ⇒ 8 个全停"),
-                  ("RX_WD_EN", 4, "接收看门狗使能")]
+                  ("RX_WD_EN", 4, "接收看门狗使能"),
+                  ("DUAL", 5, "发 PFC XOFF 时同时发 802.3x（复位开）")]
 PFC_CNT_NAMES = ([(f"rx_evt[{p}]", 0 + p, "被暂停段数") for p in range(8)] +
                  [("rx_evt[8]", 8, "被 802.3x 暂停段数")] +
                  [(f"rx_tick[{p}]", 9 + p, "被暂停持续拍") for p in range(8)] +
@@ -961,7 +962,7 @@ def h_pfc_wd_en(card, value):
     on = int(value, 0) != 0
     ctrl2 = card.roce(PFC_CTRL2)
     new = (ctrl2 | (1 << 4)) if on else (ctrl2 & ~(1 << 4))
-    card.roce_write(PFC_CTRL2, new & 0x1F)
+    card.roce_write(PFC_CTRL2, new & 0x3F)
     wd_tx = card.roce(PFC_WD_TX_US)
     if on and wd_tx == 0:                      # 打开但周期是 0 等于没开，补默认 100 ms
         card.roce_write(PFC_WD_TX_US, 100000)
@@ -1535,7 +1536,7 @@ def cmd_pfc_engine_config(card, args):
         card.roce_write(PFC_CTRL, args.ctrl & 0xF)
         changed.append(("CTRL", card.roce(PFC_CTRL)))
     if args.ctrl2 is not None:
-        card.roce_write(PFC_CTRL2, args.ctrl2 & 0x1F)
+        card.roce_write(PFC_CTRL2, args.ctrl2 & 0x3F)
         changed.append(("CTRL2", card.roce(PFC_CTRL2)))
     if args.tx_mask is not None:
         card.roce_write(PFC_TX_MASK, args.tx_mask & 0xFF)
@@ -3483,7 +3484,7 @@ def build_parser():
   ── 只开 802.3x（不分优先级，整体暂停）────────────────────
   yuancli pfc config --tx-mask 0x00 --ctrl2 0x2
       # TX_MASK 清 0 = 没有任何优先级能单独暂停，拥塞全部升级；
-      # CTRL2.MODE8=1 = 升级的形式就是 802.3x PAUSE
+      # CTRL2.MODE8=1 = 升级的形式就是 802.3x PAUSE（MODE8 下 DUAL 不起作用，写 0x2 即可）
       # 判读：pfc status 的「我方发出」里 802.3x=是、per-prio 为空
 
   ── 关掉自动发送，只统计（不干扰对端）────────────────────
@@ -3502,25 +3503,33 @@ def build_parser():
   yuancli pfc config --rx-honor 0x000            # 谁都不理会 = A/B 对照组
 
   ── 调阈值 / 最短保持（单位：1 拍 = 128 B）──────────────
-  yuancli pfc config --xoff-thr 256,256,256,64,256,256,256,256
-      # 只把 prio3 的 XOFF 水位从 256 拍（32 KB）降到 64 拍（8 KB），更早发 XOFF；
+  yuancli pfc config --xoff-thr 128,128,128,64,128,128,128,128
+      # 只把 prio3 的 XOFF 水位从 128 拍（16 KB）降到 64 拍（8 KB），更早发 XOFF；
       # 逗号分隔必须给满 8 个，顺序就是 prio0..prio7
-  yuancli pfc config --xon-thr 128,128,128,32,128,128,128,128
-      # XON 水位跟着降，保持 XOFF/XON 迟滞（复位 256/128）；xon >= xoff 会来回抖
+  yuancli pfc config --xon-thr 64,64,64,32,64,64,64,64
+      # XON 水位跟着降，保持 XOFF/XON 迟滞（复位 128/64）；xon >= xoff 会来回抖
   yuancli pfc config --hold-us 100
       # XOFF 最短保持 100 µs（复位 10）。太小对端来不及停，太大吞吐掉
 
   ── 看门狗 ───────────────────────────────────────────────
   yuancli pfc config --wd-tx-us 100000           # 我方 XOFF 超过 100 ms 强制放开（复位值，0 = 关）
-  yuancli pfc config --wd-rx-us 1000 --ctrl2 0x10
+  yuancli pfc config --wd-rx-us 1000 --ctrl2 0x30
       # 接收看门狗：对端按住超过 1 ms 就自己恢复；必须先置 CTRL2.RX_WD_EN=1
+      # （0x30 = RX_WD_EN + DUAL；CTRL2 整字写，只写 0x10 会把复位开着的 DUAL 关掉）
       # 判读：pfc status 的「RX 看门狗命中」/ tx_wd_trip 计数
 
   ── A/B 对照与收尾 ───────────────────────────────────────
   yuancli pfc counters --diff 2                  # 2 s 内的速率，看 XOFF 是否在抖
   yuancli pfc clear                              # 清基线，然后重跑一次同样工况对比
-  yuancli pfc config --ctrl 0xF --ctrl2 0x0 --tx-mask 0xFF --rx-honor 0x1FF
-      # 恢复复位配置
+  yuancli pfc config --ctrl 0xF --ctrl2 0x20 --tx-mask 0xFF --rx-honor 0x1FF
+      # 恢复复位配置（CTRL2 复位 0x20 = DUAL）
+
+  ── 对端只认 802.3x 还是 PFC（DUAL，CTRL2[5]，复位 1）────────
+  复位时只要有优先级发 PFC XOFF，就同时拉一路 802.3x：对端（CX7 出厂）PFC 全关、全局 pause
+  开时，只发 PFC 会被它当成不认识的控制帧丢掉、照常发，本端 staging 满整帧丢（RX_DROP）。
+  对端开了 PFC 且关了全局 pause 时 802.3x 被它忽略，不影响按优先级暂停；
+  对端两种都开、又要求按优先级精确暂停时写 DUAL=0：
+  yuancli pfc config --ctrl2 0x0
 
   ── 强制 XOFF（只为验证对端是否理会，不是开 PFC）─────────
   yuancli pfc force_xoff -p 0 -s on              # 按住对端 prio0
@@ -3572,17 +3581,17 @@ CTRL / CTRL2 是**整字覆盖**，改一位也会把同一寄存器里其它位
   yuancli pfc config --tx-mask 0x00 --ctrl2 0x2  # 不允许单独暂停，拥塞升级为 802.3x
   yuancli pfc config --ctrl 0xE                  # 关 TX_EN，保留 RX_EN/RESP_GATE/EGRESS_GATE
   yuancli pfc config --ctrl 0xF                  # 四项全开（复位值）
-  yuancli pfc config --xoff-thr 256,256,256,64,256,256,256,256
-  yuancli pfc config --xon-thr  128,128,128,32,128,128,128,128
+  yuancli pfc config --xoff-thr 128,128,128,64,128,128,128,128
+  yuancli pfc config --xon-thr  64,64,64,32,64,64,64,64
       # 阈值单位是拍（1 拍 = 128 B），必须按 prio0..prio7 给满 8 个逗号分隔值
   yuancli pfc config --hold-us 100               # XOFF 最短保持 100 µs（复位 10）
   yuancli pfc config --wd-tx-us 100000           # TX 看门狗 100 ms（复位值；0 = 关）
-  yuancli pfc config --wd-rx-us 1000 --ctrl2 0x10  # RX 看门狗，必须同时置 RX_WD_EN
+  yuancli pfc config --wd-rx-us 1000 --ctrl2 0x30  # RX 看门狗，必须同时置 RX_WD_EN（0x30 保留 DUAL）
   yuancli pfc config --all-thr 448               # 每 lane 总占用升级门限（复位 448 拍）
 
   位定义
     CTRL  [0]TX_EN [1]RX_EN [2]RESP_GATE [3]EGRESS_GATE（复位 0xF）
-    CTRL2 [0]GLOBAL [1]MODE8 [2]ESC8 [3]ANY_ALL [4]RX_WD_EN（复位 0x0）
+    CTRL2 [0]GLOBAL [1]MODE8 [2]ESC8 [3]ANY_ALL [4]RX_WD_EN [5]DUAL（复位 0x20）
     TX_MASK  哪些优先级可以单独发 XOFF（复位 0xFF）
     RX_HONOR 理会哪些优先级的 PFC，bit8 = 理会 802.3x（复位 0x1FF）
 
@@ -3591,17 +3600,17 @@ CTRL / CTRL2 是**整字覆盖**，改一位也会把同一寄存器里其它位
     cfg.add_argument("--ctrl", type=lambda v: int(v, 0),
                      help="CTRL 整字：[0]TX_EN [1]RX_EN [2]RESP_GATE [3]EGRESS_GATE（复位 0xF）")
     cfg.add_argument("--ctrl2", type=lambda v: int(v, 0),
-                     help="CTRL2 整字：[0]GLOBAL [1]MODE8 [2]ESC8 [3]ANY_ALL [4]RX_WD_EN")
+                     help="CTRL2 整字：[0]GLOBAL [1]MODE8 [2]ESC8 [3]ANY_ALL [4]RX_WD_EN [5]DUAL（复位 0x20）")
     cfg.add_argument("--tx-mask", type=lambda v: int(v, 0), help="允许单独暂停的优先级掩码（复位 0xFF）")
     cfg.add_argument("--rx-honor", type=lambda v: int(v, 0), help="理会的优先级掩码 + [8] 理会 802.3x（复位 0x1FF）")
     cfg.add_argument("--all-thr", type=lambda v: int(v, 0), help="每 lane 总占用（拍）≥ 此值升级为整体暂停（复位 448）")
     cfg.add_argument("--hold-us", type=lambda v: int(v, 0), help="XOFF 最短保持 µs（复位 10，B6433 起；之前 100）")
     cfg.add_argument("--wd-tx-us", type=lambda v: int(v, 0), help="TX 看门狗 µs（复位 100000，0 = 关）")
-    cfg.add_argument("--wd-rx-us", type=lambda v: int(v, 0), help="RX 看门狗 µs（复位 0 = 关，需 --ctrl2 0x10）")
+    cfg.add_argument("--wd-rx-us", type=lambda v: int(v, 0), help="RX 看门狗 µs（复位 0 = 关，需 CTRL2.RX_WD_EN，如 --ctrl2 0x30）")
     cfg.add_argument("--wd-warn-us", type=lambda v: int(v, 0),
                      help="WD_WARN_US µs（B6434，复位 0 = 关）：XOFF 持续超此值只置 STATUS2[23:16] 告警，不放开 XOFF")
-    cfg.add_argument("--xoff-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XOFF 阈值（拍，逗号分隔，复位 256）")
-    cfg.add_argument("--xon-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XON 阈值（拍，逗号分隔，复位 128）")
+    cfg.add_argument("--xoff-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XOFF 阈值（拍，逗号分隔，复位 128）")
+    cfg.add_argument("--xon-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XON 阈值（拍，逗号分隔，复位 64）")
     ctr = pfsub.add_parser(
         "counters",
         help="只看引擎 PFC 计数器",

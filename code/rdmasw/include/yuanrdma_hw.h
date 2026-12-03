@@ -392,12 +392,13 @@ struct ynrdma_cqe {
 #define   YNRDMA_PFC_CTRL_EGRESS_GATE  (1u << 3) /* 1 = 每 lane 出口按帧头 TOS 在帧边界挡 */
 #define YNRDMA_PFC_TX_MASK           0x0808u  /* RW，复位 0xFF：[p] 允许单独暂停优先级 p */
 #define YNRDMA_PFC_RX_HONOR          0x080Cu  /* RW，复位 0x1FF：[p] 理会该优先级 pause [8] 理会 802.3x */
-#define YNRDMA_PFC_CTRL2             0x0810u  /* RW，复位 0 */
+#define YNRDMA_PFC_CTRL2             0x0810u  /* RW，复位 0x20（只有 DUAL） */
 #define   YNRDMA_PFC_CTRL2_GLOBAL      (1u << 0) /* 任何拥塞都直接整体暂停 */
 #define   YNRDMA_PFC_CTRL2_MODE8       (1u << 1) /* 升级后的形式：1 = 802.3x（停全部） */
 #define   YNRDMA_PFC_CTRL2_ESC8        (1u << 2) /* 升级时另外再叠一路 802.3x */
 #define   YNRDMA_PFC_CTRL2_ANY_ALL     (1u << 3) /* 任一优先级被暂停 ⇒ 8 个优先级全停 */
 #define   YNRDMA_PFC_CTRL2_RX_WD_EN    (1u << 4) /* 打开接收侧看门狗（需 WD_RX_US != 0） */
+#define   YNRDMA_PFC_CTRL2_DUAL        (1u << 5) /* 发 PFC XOFF 时同时发 802.3x（复位 1；对端只认 802.3x 时靠它挡住） */
 #define YNRDMA_PFC_ALL_THR           0x0814u  /* RW，复位 448：每 lane 总占用（拍）≥ 此值升级为整体暂停 */
 #define YNRDMA_PFC_HOLD_US           0x0818u  /* RW，复位 10（B6433 起；之前 100）：XOFF 最短保持 µs */
 #define YNRDMA_PFC_WD_TX_US          0x081Cu  /* RW，复位 100000：XOFF 连续保持超此值强制放开（0 = 关） */
@@ -405,8 +406,8 @@ struct ynrdma_cqe {
 #define YNRDMA_PFC_WD_WARN_US        0x082Cu  /* RW，复位 0（B6434）：XOFF 持续超此值只置告警位、不放开 XOFF */
 #define YNRDMA_PFC_STATUS            0x0824u  /* RO [8:0]生效 pause [24:16]我方 tx_pfc [25]升级中 [26]出口挡帧中 */
 #define YNRDMA_PFC_STATUS2           0x0828u  /* RO [7:0]RX 看门狗命中 [15:8]TX 看门狗强制放开 */
-#define YNRDMA_PFC_XOFF_THR(p)       (0x0840u + 4u * (p))  /* RW，复位 256 拍（128 B/拍） */
-#define YNRDMA_PFC_XON_THR(p)        (0x0860u + 4u * (p))  /* RW，复位 128 拍 */
+#define YNRDMA_PFC_XOFF_THR(p)       (0x0840u + 4u * (p))  /* RW，复位 128 拍（128 B/拍；之前 256） */
+#define YNRDMA_PFC_XON_THR(p)        (0x0860u + 4u * (p))  /* RW，复位 64 拍（之前 128） */
 #define YNRDMA_PFC_OCC(lane, p)      (0x0880u + 4u * ((lane) * 8u + (p)))  /* RO 当前占用（拍） */
 #define YNRDMA_PFC_CNT(k)            (0x0900u + 4u * (k))  /* RO 48 个计数器 */
 enum ynrdma_pfc_cnt {

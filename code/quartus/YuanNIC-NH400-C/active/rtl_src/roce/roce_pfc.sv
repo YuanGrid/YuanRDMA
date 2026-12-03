@@ -35,6 +35,12 @@
 //                   CTRL2.MODE8=0 → TX_MASK 里的优先级全部拉高（PFC 全停），
 //                   CTRL2.ESC8=1 时另外再叠一路 802.3x。
 //     升级同样带最短保持（esc_hold），不会随占用抖动逐拍开关。
+//   CTRL2.DUAL=1（复位值）：只要有优先级在发 PFC XOFF（xoff_out 非 0），就同时拉 802.3x。
+//     为什么：对端只认 802.3x、不认 PFC 时（ConnectX 出厂配置就是 PFC 全关、全局 pause 开），
+//     只发 PFC 等于没发——对端把 PFC 帧记成 rx_unsupported_op_phy 丢掉、照常发，staging 满整帧丢，
+//     RC 靠 go-back-N 恢复、UD 直接丢。对端开了 PFC 时一般关着全局 pause，802.3x 被它忽略，
+//     不影响按优先级暂停；两者都开的对端会整口停，要按优先级精确暂停就写 DUAL=0。
+//     802.3x 取自上一拍的 xoff_out（晚 1 拍 ≈ 2.6 ns），不加深 pause_out8 的输入锥。
 //   TX 看门狗：某优先级 XOFF 连续保持超过 WD_TX_US（默认 100 ms）时强制放开并计数 —— 本端 RX
 //     一旦卡死（PCIe/驱动挂住），不放开会把对端永远按死。源电平回落后重新武装。
 //
@@ -104,12 +110,13 @@ module roce_pfc #(
     localparam int C_RX_EN       = 1;   // 按收到的 pause 停发
     localparam int C_RESP_GATE   = 2;   // ACK / READ RESP 也按 pause 挡
     localparam int C_EGRESS_GATE = 3;   // 每 lane 出口按帧头优先级挡
-    // CTRL2 位（复位 0）
+    // CTRL2 位（复位 0x20 = 只有 DUAL）
     localparam int C2_GLOBAL  = 0;
     localparam int C2_MODE8   = 1;
     localparam int C2_ESC8    = 2;
     localparam int C2_ANY_ALL = 3;
     localparam int C2_RX_WD   = 4;
+    localparam int C2_DUAL    = 5; // 发 PFC XOFF 时同时发 802.3x
 
     // ================================================================ core 域配置
     reg  [7:0]  cfg_tx_mask;
@@ -121,15 +128,20 @@ module roce_pfc #(
     reg  [23:0] cfg_wd_rx_us;
     reg  [23:0] cfg_wd_warn_us;         // B6434：只告警的阈值（0 = 关）
     reg  [3:0]  cfg_ctrl;
-    reg  [4:0]  cfg_ctrl2;
+    reg  [5:0]  cfg_ctrl2;
     reg  [9:0]  cfg_xoff_thr [0:7];
     reg  [9:0]  cfg_xon_thr  [0:7];
 
-    // 复位默认：收发都开、8 个优先级都允许暂停/都理会。阈值按 staging（每 lane 512 拍 = 64 KB）
-    // 的一半 / 四分之一：XOFF 后还剩 256 拍 = 32 KB 余量，400G 单 lane ~200 Gb/s 下约 1.3 µs，
-    // 覆盖对端反应（802.3bs 规定 400G 最长 905 quanta ≈ 1.16 µs）与在途帧；总占用 448 拍
-    // 升级为整体暂停。最短保持 10 µs：staging 64 KB 在 ~80 Gb/s 下约 6.5 µs 排空，100 µs（B6432 及以前）把对端
-    // 按停太久，无损但 client read 77→41 Gb/s；10 µs 无损且 78.75，2 µs 带宽相同但 pause 帧翻倍（§56.3）。
+    // 复位默认：收发都开、8 个优先级都允许暂停/都理会。总占用 448 拍升级为整体暂停。
+    // XOFF / XON = 128 / 64 拍（原 256 / 128）。staging 每 lane 512 拍，SOP 判「放得下整帧」，
+    // 1 KB 帧实际可用到 495 拍；XOFF 以后能吸收的只有 495 − XOFF。frame FIFO（512 拍）在 staging
+    // 下游、不计入水位：单 lane 排空慢时它先满，XOFF 触发时它已是满的，所以把 XOFF 压低不会饿死下游。
+    // rx_pfc_headroom 台子（对端 400G 突发、单 QP 全进一个 lane、排空 ≈ 101 Gb/s）：可承受的对端响应
+    // 延迟 256 → 约 1.6 µs、160 → 约 2.2 µs、128 → 约 2.3 µs、64 → 约 2.8 µs（64 在延迟 ≥ 3 µs 时排空见底掉吞吐）；
+    // 400G 下「我们拉高 → F-tile 等当前帧发完再发 XOFF → 线上 → 对端 905 quanta（1.16 µs）内停发 → 在途帧」
+    // 整段在 1.5～2.5 µs，取 128。代价：4 QP 400G 线速、每 lane 排空只比线速高 1.7% 的台子工况下暂停更频繁，
+    // 出口 365 → 350 Gb/s（300 µs）。最短保持 10 µs：100 µs（B6432 及以前）把对端按停太久，无损但
+    // client read 77→41 Gb/s；10 µs 无损且 78.75，2 µs 带宽相同但 pause 帧翻倍。
     integer i;
     always @(posedge clk) begin
         if (rst) begin
@@ -142,17 +154,17 @@ module roce_pfc #(
             cfg_wd_rx_us <= 24'd0;
             cfg_wd_warn_us <= 24'd0;    // B6434：默认关（只在显式配置时告警）
             cfg_ctrl     <= 4'b1111;
-            cfg_ctrl2    <= 5'b00000;
+            cfg_ctrl2    <= 6'b100000; // DUAL=1，见文件头
             for (i = 0; i < 8; i = i + 1) begin
-                cfg_xoff_thr[i] <= 10'd256;
-                cfg_xon_thr[i]  <= 10'd128;
+                cfg_xoff_thr[i] <= 10'd128;
+                cfg_xon_thr[i]  <= 10'd64;
             end
         end else if (reg_write) begin
             case (reg_write_offset)
                 A_CTRL:     cfg_ctrl     <= reg_write_data[3:0];
                 A_TX_MASK:  cfg_tx_mask  <= reg_write_data[7:0];
                 A_RX_HONOR: begin cfg_rx_honor <= reg_write_data[7:0]; cfg_honor8 <= reg_write_data[8]; end
-                A_CTRL2:    cfg_ctrl2    <= reg_write_data[4:0];
+                A_CTRL2:    cfg_ctrl2    <= reg_write_data[5:0];
                 A_ALL_THR:  cfg_all_thr  <= reg_write_data[11:0];
                 A_HOLD_US:  cfg_hold_us  <= reg_write_data[15:0];
                 A_WD_TX_US: cfg_wd_tx_us <= reg_write_data[23:0];
@@ -180,7 +192,7 @@ module roce_pfc #(
             assign xon_thr_flat [gx*10 +: 10] = cfg_xon_thr [gx];
         end
     endgenerate
-    localparam int CFG_W = 80 + 80 + 8 + 8 + 1 + 12 + 16 + 24 + 24 + 24 + 4 + 5;   // 286（B6434 加 WD_WARN）
+    localparam int CFG_W = 80 + 80 + 8 + 8 + 1 + 12 + 16 + 24 + 24 + 24 + 4 + 6; // 287（B6434 加 WD_WARN，CTRL2 加 DUAL）
     wire [CFG_W-1:0] cfg_bundle = {cfg_ctrl2, cfg_ctrl, cfg_wd_warn_us, cfg_wd_rx_us, cfg_wd_tx_us, cfg_hold_us,
                                    cfg_all_thr, cfg_honor8, cfg_rx_honor, cfg_tx_mask,
                                    xoff_thr_flat, xon_thr_flat};
@@ -190,7 +202,7 @@ module roce_pfc #(
         cfg_sync1 <= cfg_bundle;
         cfg_sync2 <= cfg_sync1;
     end
-    wire [4:0]  m_ctrl2     = cfg_sync2[285:281];
+    wire [5:0]  m_ctrl2     = cfg_sync2[286:281];
     wire [3:0]  m_ctrl      = cfg_sync2[280:277];
     wire [23:0] m_wd_warn_us= cfg_sync2[276:253];
     wire [23:0] m_wd_rx_us  = cfg_sync2[252:229];
@@ -403,7 +415,10 @@ module roce_pfc #(
                 pause_out8 <= m_tx_en && ((|(xoff_src & ~tx_wd_force)) ||
                                           (esc_src && (|(cong & ~tx_wd_force))));
             end else begin
-                pause_out8 <= m_tx_en && m_ctrl2[C2_ESC8] && esc_src && !(&tx_wd_force);
+                // DUAL 项取上一拍的 xoff_out（已含 TX_EN 与看门狗强制放开），只多 9 个输入，
+                // 比 MODE8 分支的输入锥浅；看门狗放开全部优先级后 xoff_out 归 0，802.3x 下一拍跟着放。
+                pause_out8 <= m_tx_en && ((m_ctrl2[C2_ESC8] && esc_src && !(&tx_wd_force)) ||
+                                          (m_ctrl2[C2_DUAL] && (|xoff_out)));
                 // B6435：GLOBAL=1 是「任何拥塞都整体暂停」，不能因为 TX_MASK=0 而什么都不发
                 for (tp = 0; tp < 8; tp = tp + 1)
                     xoff_out[tp] <= m_tx_en && !tx_wd_force[tp] &&
@@ -514,7 +529,7 @@ module roce_pfc #(
             A_CTRL:     reg_read_data = {28'd0, cfg_ctrl};
             A_TX_MASK:  reg_read_data = {24'd0, cfg_tx_mask};
             A_RX_HONOR: reg_read_data = {23'd0, cfg_honor8, cfg_rx_honor};
-            A_CTRL2:    reg_read_data = {27'd0, cfg_ctrl2};
+            A_CTRL2:    reg_read_data = {26'd0, cfg_ctrl2};
             A_ALL_THR:  reg_read_data = {20'd0, cfg_all_thr};
             A_HOLD_US:  reg_read_data = {16'd0, cfg_hold_us};
             A_WD_TX_US: reg_read_data = {8'd0, cfg_wd_tx_us};
