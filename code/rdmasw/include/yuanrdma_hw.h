@@ -89,7 +89,19 @@
  * 驱动必须把 0xdeadbeef 当作 0——它的 bit0 恰好是 1。 */
 #define YNRDMA_REG_CAPS2         0x0024
 #define   YNRDMA_CAPS2_SQ_DBR      (1u << 0) /* SQ doorbell record + 空闲 epoch（QPC dw13[0]，见下方） */
+#define   YNRDMA_CAPS2_ADP         (1u << 1) /* 请求方 ADP 自适应短超时：REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO */
 #define   YNRDMA_CAPS2_ABSENT      0xdeadbeefu
+/* RW 请求方 ADP 自适应短超时（CAPS2[1] = 1 时存在；没有的镜像读回 0xdeadbeef、写无效）。
+ * 每 QP 一个超时档 lvl：重传定时器按 min(lvl, QP ack_timeout) 到期（4.096 us × 2^lvl）；进展（ACK 推进 / READ 响应 /
+ * WQE 退休）回到 MIN_EXP，连续超时每次升 STEP 档、封顶 ack_timeout。短超时不扣 retry，升到 ack_timeout 的那一次扣 1，
+ * 对端永不应答时报 RETRY_EXC 的时刻在 [retry_cnt × Ttr, (retry_cnt+1) × Ttr) 内。复位值 0x00010601（开、MIN 6、STEP 1）。 */
+#define YNRDMA_REG_ADP           0x0028
+#define   YNRDMA_ADP_EN            (1u << 0)            /* 复位 1；0 = 只按 QP ack_timeout 超时（IBTA C9-141） */
+#define   YNRDMA_ADP_MIN_SHIFT     8                    /* [12:8] 最小档指数，复位 6（258～262 us，大于 128 QP
+                                                 * 全线速、MTU 1024 时每 QP 的 ACK 间隔约 195 us），0 当 1 */
+#define   YNRDMA_ADP_MIN_MASK      (0x1fu << 8)
+#define   YNRDMA_ADP_STEP_SHIFT    16                   /* [17:16] 连续超时每次升几档，复位 1，0 当 1 */
+#define   YNRDMA_ADP_STEP_MASK     (0x3u << 16)
 
 /* 表写口：先写 CMD_DATA[0..15]，再写 CMD；读回时 CMD_DATA 返回表项 */
 #define YNRDMA_REG_CMD_DATA(i)   (0x0100 + 4 * (i))  /* i = 0..15，共 64 B */
@@ -116,6 +128,10 @@ enum ynrdma_cnt {
 	 * 有 valid 无握手 = MCDMA 不接收；有握手无响应 = 主机侧/completion 丢失。 */
 	YNRDMA_CNT_BAS_AW_HS, YNRDMA_CNT_BAS_W_LAST_HS, YNRDMA_CNT_BAS_B,
 	YNRDMA_CNT_BAS_AR_HS, YNRDMA_CNT_BAS_R_LAST,
+	YNRDMA_CNT_RESP_CYCLES, YNRDMA_CNT_PAGE_HIT, YNRDMA_CNT_PAGE_MISS,    /* 23..25：RX 开销分解与页缓存（roce_pkg 同号） */
+	/* 26..27（CAPS2[1]）：ADP 短超时触发的重发（对应 CX7 roce_adp_retrans）；ADP 连续超时升到 QP ack_timeout
+	 * （对应 roce_adp_retrans_to，每次扣一个 retry）。标准超时仍计 RETX_TIMEOUT。老镜像读这两个编号回 0。 */
+	YNRDMA_CNT_ADP_RETX, YNRDMA_CNT_ADP_RETX_TO,
 	YNRDMA_CNT_NUM
 };
 

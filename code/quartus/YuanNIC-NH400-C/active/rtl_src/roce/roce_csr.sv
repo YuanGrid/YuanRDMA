@@ -28,6 +28,10 @@ module roce_csr
     // REG_CTRL[3] = LB_DIS（写 1 关本机环回，复位 0 = 环回开）。同 PFC_GATE_DIS 做成「关」位，
     // 驱动写 CTRL=ENABLE 时环回保持打开。
     output reg                  loopback_enable, // = ~REG_CTRL[3]，送 roce_loopback（mac 域内再同步）
+    // REG_ADP（请求方 ADP 自适应短超时，位定义见 roce_pkg）：存储位再打一拍的副本，送每个 lane 的 roce_req
+    output reg                  adp_enable,
+    output reg   [4:0]          adp_min_exp,
+    output reg   [1:0]          adp_step,
     output reg                  soft_rst,       // 单拍
     output reg   [47:0]         local_mac,      // [7:0] 为线上第 0 字节
     output reg   [31:0]         local_ip,       // [7:0] 为线上第 0 字节
@@ -123,12 +127,20 @@ module roce_csr
     // 准静态配置，多一级普通寄存器让 Fitter 把源放到 4 个引擎附近、也给 Hyper-Retimer 留出可推的寄存器。
     // 写 CTRL 后晚一拍生效，读回仍读存储位，软件不可见。
     reg         pfc_gate_cfg;
-    reg         lb_dis_cfg; // REG_CTRL[3] 的存储位
+    reg         lb_dis_cfg;                  // REG_CTRL[3] 的存储位
+    // REG_ADP 的存储位（复位 EN=1、MIN_EXP=6、STEP=1，对齐 CX7 默认开 ADP；MIN 取值见 roce_pkg）。对外副本同 pfc_gate_enable 再打一拍：
+    // 准静态配置，roce_req 里还会再寄存一拍，写后晚两拍生效，读回读存储位。
+    reg         adp_en_cfg;
+    reg  [4:0]  adp_min_cfg;
+    reg  [1:0]  adp_step_cfg;
     always @(posedge clk) begin
         if (!rst_n) pfc_gate_enable <= 1'b1;
         else        pfc_gate_enable <= pfc_gate_cfg;
         if (!rst_n) loopback_enable <= 1'b1;
         else        loopback_enable <= !lb_dis_cfg;
+        adp_enable  <= adp_en_cfg;
+        adp_min_exp <= adp_min_cfg;
+        adp_step    <= adp_step_cfg;
     end
 
     // synopsys translate_off
@@ -183,6 +195,9 @@ module roce_csr
             ctrl_enable <= 1'b0;
             pfc_gate_cfg <= 1'b1;
             lb_dis_cfg  <= 1'b0;
+            adp_en_cfg   <= 1'b1;
+            adp_min_cfg  <= 5'd6;
+            adp_step_cfg <= 2'd1;
             local_mac   <= 48'd0;
             local_ip    <= 32'd0;
             dma_test_length      <= 13'd64;
@@ -191,6 +206,8 @@ module roce_csr
             case (register_offset)
                 REG_CTRL:      begin ctrl_enable <= register_write_value[0]; soft_rst <= register_write_value[1];
                                     pfc_gate_cfg <= !register_write_value[2]; lb_dis_cfg <= register_write_value[3]; end
+                REG_ADP:       begin adp_en_cfg <= register_write_value[0]; adp_min_cfg <= register_write_value[12:8];
+                                    adp_step_cfg <= register_write_value[17:16]; end
                 REG_MAC_LO:    local_mac[31:0]  <= register_write_value;
                 REG_MAC_HI:    local_mac[47:32] <= register_write_value[15:0];
                 REG_IPV4:      local_ip         <= register_write_value;
@@ -315,6 +332,7 @@ module roce_csr
                 REG_STATUS:     register_read_value <= {31'd0, link_up};
                 REG_CORE_CLOCK: register_read_value <= 32'(CORE_CLOCK_MHZ);
                 REG_CAPS2:      register_read_value <= CAPS2_VALUE;
+                REG_ADP:        register_read_value <= {14'd0, adp_step_cfg, 3'd0, adp_min_cfg, 7'd0, adp_en_cfg};
                 REG_MAC_LO:     register_read_value <= local_mac[31:0];
                 REG_MAC_HI:     register_read_value <= {16'd0, local_mac[47:32]};
                 REG_IPV4:       register_read_value <= local_ip;

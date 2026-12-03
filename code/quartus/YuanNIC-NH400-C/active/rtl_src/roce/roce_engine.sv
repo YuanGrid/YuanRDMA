@@ -161,6 +161,12 @@ module roce_engine
     output wire                   event_rnr_nak,
     output wire                   event_retransmit_timeout,
     output wire                   event_retransmit_nak,
+    // ADP（请求方自适应短超时）：REG_ADP 配置（core 域准静态，roce_csr 已打一拍）与两个事件，直通 u_req
+    input  wire                   adp_enable,
+    input  wire  [4:0]            adp_min_exp,
+    input  wire  [1:0]            adp_step,
+    output wire                   event_adp_retx,
+    output wire                   event_adp_retx_to,
     output wire                   event_access_error,
     output wire                   event_bad,
     output wire  [8*32-1:0]       dbg_access_snapshot,
@@ -823,6 +829,8 @@ module roce_engine
         .event_rx_rnr(event_rx_rnr),
         .event_retransmit_timeout(event_retransmit_timeout),
         .event_retransmit_nak(event_retransmit_nak),
+        .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
+        .event_adp_retx(event_adp_retx), .event_adp_retx_to(event_adp_retx_to),
         .event_rx_cnp(event_cnp_handled_lane),
         .event_rx_cnp_qp(event_rx_cnp_qp_lane),
         .debug_state(req_debug_state)

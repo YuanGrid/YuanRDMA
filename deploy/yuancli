@@ -124,6 +124,10 @@ REG_MAC_LO = 0x0014
 REG_MAC_HI = 0x0018
 REG_IPV4 = 0x001C
 REG_CORE_CLOCK = 0x0020
+REG_CAPS2 = 0x0024               # RO 扩展能力位；老镜像读回 0xdeadbeef（按 0 处理）
+CAPS2_ABSENT = 0xDEADBEEF
+CAPS2_ADP = 1 << 1               # REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO 存在
+REG_ADP = 0x0028                 # RW [0] EN（复位 1）[12:8] MIN_EXP（复位 6）[17:16] STEP（复位 1）
 REG_CMD_DATA = 0x0100            # 16 x 32 bit
 REG_CMD = 0x0140
 REG_CMD_STATUS = 0x0144
@@ -394,9 +398,13 @@ COUNTERS = [
     # B6390 起 24/25 号换成页缓存命中/未命中（原来的 DISP_BUSY 已证否：纯 WRITE 流量下
     #   它与 RESP_CYCLES 逐拍相等，因为 disp busy 窗口正好等于 resp 非 IDLE 窗口）。
     "RESP_CYCLES", "PAGE_HIT", "PAGE_MISS",
+    # 请求方 ADP 自适应短超时（CAPS2[1]；老镜像读回 0）：ADP 短超时触发的重发、ADP 连续超时升到 QP ack_timeout 的次数
+    "ADP_RETX", "ADP_RETX_TO",
 ]
 
 DIAG_HINTS = {
+    "ADP_RETX": "ADP 短超时重发：重发首包又丢或 ACK 晚于最小档（REG_ADP.MIN_EXP）；无丢包时应为 0",
+    "ADP_RETX_TO": "ADP 连续超时升到 QP ack_timeout（每次扣一个 retry）：对端长时间无进展",
     "RX_DROP": "RX 前端暂存满整帧丢弃（roce_rx_front.sv drop_event）：收端过载或下游卡死",
     "RX_DUP": "重复 PSN：对端超时重传，说明我方 ACK 没回去或回去太晚",
     "RX_SEQ_ERR": "PSN 不连续：丢包或包乱序",
@@ -898,6 +906,12 @@ ROCE_ACCL_PARAMS = [
     Param("--ack_aggregation_rsp_timeout", "<1-1000>", None, "微秒"),
     Param("--rto_ack_timeout", "<0-22>", None,
           "超时来自 QPC dw7[4:0] timeout，不是全局寄存器"),
+    Param("--adp_retrans_en", "<0|1>", "adp_en",
+          "ADP 自适应短超时（REG_ADP[0]，复位 1）：重传定时器按每 QP 超时档到期，封顶 QP ack_timeout"),
+    Param("--adp_retrans_min_exp", "<1-20>", "adp_min",
+          "ADP 最小档 4.096 us × 2^N（REG_ADP[12:8]，复位 6 = 262 us；要大于每 QP 的 ACK 间隔，QP 少时可调小）"),
+    Param("--adp_retrans_step", "<1-3>", "adp_step",
+          "ADP 连续超时每次升几档（REG_ADP[17:16]，复位 1）"),
     Param("--veroce_enable", "<0|1>", None, "本引擎无 veRoCE"),
     Param("--veroce_dst_port", "<1-65535>", None, ""),
     Param("--veroce_bth_rsv7", "<0|1>", None, ""),
@@ -1246,7 +1260,53 @@ def h_dcqcn_max_hai(card, value):
     return 0
 
 
+def adp_state(card):
+    """返回 (有无 ADP, REG_ADP 原值, EN, MIN_EXP, STEP)；老镜像（CAPS2[1] = 0）返回 (False, None, ...)。"""
+    caps2 = card.roce(REG_CAPS2)
+    caps2 = 0 if caps2 == CAPS2_ABSENT else caps2
+    if not caps2 & CAPS2_ADP:
+        return False, None, None, None, None
+    raw = card.roce(REG_ADP)
+    return True, raw, raw & 1, (raw >> 8) & 0x1F, (raw >> 16) & 0x3
+
+
+def _adp_update(card, opt, mask, value):
+    has, raw, *_ = adp_state(card)
+    if not has:
+        print(f"  {opt}: 当前镜像没有 ADP（CAPS2[1] = 0）——需要带 ADP 的镜像。")
+        return 4
+    card.roce_write(REG_ADP, (raw & ~mask) | value)
+    _, raw, en, mn, st = adp_state(card)
+    print(f"  ADP: {'on' if en else 'off'}  MIN_EXP={mn}（{4.096 * (1 << max(mn, 1)):.1f} us）  STEP={max(st, 1)}"
+          f"  （REG_ADP=0x{raw:08x}）")
+    return 0
+
+
+def h_adp_en(card, value):
+    on = int(value, 0)
+    if on not in (0, 1):
+        raise SystemExit(f"--adp_retrans_en 要是 0 或 1：{value}")
+    return _adp_update(card, "--adp_retrans_en", 0x1, on)
+
+
+def h_adp_min(card, value):
+    v = int(value, 0)
+    if not 1 <= v <= 20:
+        raise SystemExit(f"--adp_retrans_min_exp 要在 1..20（4.096 us × 2^N）：{value}")
+    return _adp_update(card, "--adp_retrans_min_exp", 0x1F << 8, v << 8)
+
+
+def h_adp_step(card, value):
+    v = int(value, 0)
+    if not 1 <= v <= 3:
+        raise SystemExit(f"--adp_retrans_step 要在 1..3：{value}")
+    return _adp_update(card, "--adp_retrans_step", 0x3 << 16, v << 16)
+
+
 PARAM_HANDLERS = {
+    "adp_en": h_adp_en,
+    "adp_min": h_adp_min,
+    "adp_step": h_adp_step,
     "pfc_wd_en": h_pfc_wd_en,
     "pfc_wd_period": h_pfc_wd_period,
     "pfc_wd_warn": h_pfc_wd_warn,
@@ -2028,8 +2088,14 @@ def show_roce_accl(card):
     print(f"  RoCE UDP 端口: 4791（硬编码，roce_rx_front.sv:86 / roce_tx.sv:125）")
     print(f"  本端 MAC/IP  : {fmt_mac(card.roce(REG_MAC_LO), card.roce(REG_MAC_HI))}"
           f" / {fmt_ip(card.roce(REG_IPV4))}")
+    has, raw, en, mn, st = adp_state(card)
+    if has:
+        print(f"  ADP 短超时   : {'on' if en else 'off'}  MIN_EXP={mn}（{4.096 * (1 << max(mn, 1)):.1f} us）"
+              f"  STEP={max(st, 1)}  （REG_ADP=0x{raw:08x}；封顶 QP ack_timeout）")
+    else:
+        print("  ADP 短超时   : 当前镜像没有（CAPS2[1] = 0），只按 QP ack_timeout 超时")
     print()
-    print("  未实现：veRoCE、NDP、ACK 聚合、RTO 参数、可配目的端口、SACK。")
+    print("  未实现：veRoCE、NDP、ACK 聚合、可配目的端口、SACK；RTO 基准仍来自 QPC ack_timeout。")
     return 0
 
 
@@ -4126,7 +4192,9 @@ CTRL 位
 `yuancli dcqcn`、`yuancli ecn`、`yuancli pfc`。""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""示例
-  yuancli roce_acceleration --show                       # 引擎/链路/资源/MAC/IP
+  yuancli roce_acceleration --show                       # 引擎/链路/资源/MAC/IP/ADP
+  yuancli roce_acceleration --adp_retrans_en 0           # 关 ADP 自适应短超时（只按 QP ack_timeout）
+  yuancli roce_acceleration --adp_retrans_min_exp 4      # ADP 最小档 4.096 us × 2^4 = 65.5 us（QP ≤ 约 38 时）
   yuancli roce_acceleration --roce_dst_port 4791         # 返回码 4：端口硬编码
   yuancli roce_acceleration --rto_ack_timeout 14         # 返回码 4：来自 QPC，不是全局寄存器
   yuancli roce_acceleration --ndp_enable 1               # 返回码 4：无 NDP

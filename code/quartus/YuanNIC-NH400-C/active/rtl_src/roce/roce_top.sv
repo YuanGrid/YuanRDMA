@@ -236,7 +236,10 @@ module roce_top
 
     wire         ctrl_enable;
     wire         pfc_gate_enable;   // 来自 roce_csr，= ~REG_CTRL[2]（PFC_GATE_DIS），复位后为 1
-    wire         loopback_enable; // 来自 roce_csr，= ~REG_CTRL[3]（LB_DIS），复位后为 1（本机环回）
+    wire         loopback_enable;   // 来自 roce_csr，= ~REG_CTRL[3]（LB_DIS），复位后为 1（本机环回）
+    wire         adp_enable;        // 来自 roce_csr REG_ADP，广播给每个 lane 的 roce_req
+    wire [4:0]   adp_min_exp;
+    wire [1:0]   adp_step;
     wire [47:0]  local_mac;
     wire [31:0]  local_ip;
     wire         table_request, table_write_enable, table_ack, table_error;
@@ -311,6 +314,7 @@ module roce_top
         .upstream_wait(csr_wait), .upstream_read_data(csr_read_data), .upstream_read_valid(csr_read_valid), .upstream_response(),
         .upstream_write_response(csr_write_response),
         .ctrl_enable(ctrl_enable), .pfc_gate_enable(pfc_gate_enable), .loopback_enable(loopback_enable), .soft_rst(soft_rst), .local_mac(local_mac), .local_ip(local_ip),
+        .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
         .link_up(link_up_sync[1]),
         .table_request(table_request), .table_write_enable(table_write_enable), .table_select(table_select), .table_index(table_index),
         .table_write_data(table_write_data), .table_ack(table_ack), .table_error(table_error), .table_read_data(table_read_data),
@@ -633,7 +637,9 @@ module roce_top
     // 但仍然走 lane_event 这一张表，所以 NEV 要覆盖到它们；gen_event_merge 只对前 16 个
     // 有意义的索引生成合并器（见下面的 EVENT_MERGE_NUM），其余直接读原始位。
     localparam int EV_ECN_MARK  = 16, EV_CNP_SENT  = 17, EV_CNP_HANDLED = 18, EV_CNP_IGNORED = 19;
-    localparam int NEV          = 20;
+    // ADP：进 0x0200 计数器（CNT_ADP_RETX / CNT_ADP_RETX_TO），合并器在 gen_event_merge_adp。
+    localparam int EV_ADP_RETX  = 20, EV_ADP_RETX_TO = 21;
+    localparam int NEV          = 22;
     localparam int EVENT_MERGE_NUM = 16;
     wire [NEV-1:0][LANES-1:0] lane_event;
     wire [LANES*QP_NUM-1:0]   lane_rx_cnp_qp;       // 每个 lane 收到 CNP 的 QP（one-hot）
@@ -719,6 +725,8 @@ module roce_top
                 .event_rx_ack(lane_event[EV_RX_ACK][lane]), .event_rx_nak(lane_event[EV_RX_NAK][lane]),
                 .event_rx_rnr(lane_event[EV_RX_RNR][lane]), .event_rnr_nak(lane_event[EV_RNR_NAK][lane]),
                 .event_retransmit_timeout(lane_event[EV_RETX_TO][lane]), .event_retransmit_nak(lane_event[EV_RETX_NAK][lane]),
+                .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
+                .event_adp_retx(lane_event[EV_ADP_RETX][lane]), .event_adp_retx_to(lane_event[EV_ADP_RETX_TO][lane]),
                 .event_access_error(lane_event[EV_ACCESS][lane]), .event_bad(lane_event[EV_BAD][lane]),
                 .event_page_hit(lane_event[EV_PAGE_HIT][lane]), .event_page_miss(lane_event[EV_PAGE_MISS][lane]),
                 .dbg_access_snapshot(acc_snapshot[lane*8*32 +: 8*32]),
@@ -1191,6 +1199,24 @@ module roce_top
                 else             pending <= pending + {2'd0, arrive} - {4'd0, (pending != 5'd0)};
         end
     endgenerate
+    // ADP 两个事件同样逐 lane 相加、每拍放一个脉冲（不同 lane 的 QP 可能在同一个 4.096 us tick 上同时到期）。
+    wire [NEV-1:EV_ADP_RETX] merged_adp;
+    generate
+        for (ev = EV_ADP_RETX; ev < NEV; ev = ev + 1) begin : gen_event_merge_adp
+            reg  [4:0] pending;
+            reg  [2:0] arrive;
+            always @* begin
+                arrive = 3'd0;
+                for (int l = 0; l < LANES; l++) arrive = arrive + {2'd0, lane_event[ev][l]};
+            end
+            assign merged_adp[ev] = (pending != 5'd0);
+            always @(posedge core_clk)
+                if (dp_rst_misc) pending <= 5'd0;
+                else             pending <= pending + {2'd0, arrive} - {4'd0, (pending != 5'd0)};
+        end
+    endgenerate
+    assign counter_increment[CNT_ADP_RETX]      = merged_adp[EV_ADP_RETX];
+    assign counter_increment[CNT_ADP_RETX_TO]   = merged_adp[EV_ADP_RETX_TO];
 
     assign counter_increment[CNT_TX_PKTS]       = merged_event[EV_TX_PACKET];
     assign counter_increment[CNT_RX_PKTS]       = merged_event[EV_RX_PACKET];

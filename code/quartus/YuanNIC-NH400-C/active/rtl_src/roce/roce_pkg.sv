@@ -68,8 +68,16 @@ package roce_pkg;
     // RO 扩展能力位（REG_CAPS 四个字节已占满）。改前的镜像读这个地址回 0xdeadbeef，
     // 内核必须把 0xdeadbeef 当作 0（yuanrdma_hw.h YNRDMA_REG_CAPS2）。
     //   [0] SQ doorbell record + 空闲 epoch（roce_req 的 sqd_*，QPC dw13[0] 打开）
+    //   [1] ADP 自适应短超时（REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO 存在）
     localparam logic [19:0] REG_CAPS2      = 20'h00024;
-    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_0001;
+    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_0003;
+    // RW 请求方 ADP 自适应短超时（roce_req）。CAPS2[1] = 0 的镜像读这里回 0xdeadbeef。
+    //   [0]     EN       复位 1：开（对齐 CX7 roce_adp_retrans_en 默认 1）；0 = 只按 QP ack_timeout 超时（IBTA C9-141）
+    //   [12:8]  MIN_EXP  复位 6：最小档指数，超时 = 4.096 us × 2^MIN_EXP（6 → 258～262 us）；0 当 1。
+    //                    取值：CX7 只在 AckReq（本端每 64 包）回 ACK，128 QP 全线速、MTU 1024 时每 QP ACK 间隔约 195 us，
+    //                    最小档下沿 (2^MIN−1)×4.096 us 要大于它才不空发（4 → 61 us 约 38 QP、5 → 127 us 约 82 QP、6 → 258 us）
+    //   [17:16] STEP     复位 1：连续超时每次升几档（封顶 QP ack_timeout）；0 当 1
+    localparam logic [19:0] REG_ADP        = 20'h00028;
     localparam logic [19:0] REG_CMD_DATA   = 20'h00100; // 16 x 32 bit
     localparam logic [19:0] REG_CMD        = 20'h00140;
     localparam logic [19:0] REG_CMD_STATUS = 20'h00144;
@@ -156,7 +164,11 @@ package roce_pkg;
     // resp 非 IDLE 窗口，差值恒 0，测不到任何东西。换成命中计数后可直接验收"首包也走页缓存"。
     localparam int CNT_PAGE_HIT         = 24; // roce_resp 页缓存命中次数（WRITE 包；B0125 起含 RC SEND 续包）
     localparam int CNT_PAGE_MISS        = 25; // roce_resp 页缓存未命中（走真翻译）次数，计 WRITE 与 RC SEND 续包
-    localparam int CNT_NUM              = 26;
+    // ADP：ADP 短超时触发的重发次数（对齐 CX7 roce_adp_retrans）；ADP 连续超时升到 QP ack_timeout 的次数
+    // （对齐 CX7 roce_adp_retrans_to，每次扣一个 retry）。标准超时（ADP 关或已在 ack_timeout 档）仍计 RETX_TIMEOUT。
+    localparam int CNT_ADP_RETX         = 26;
+    localparam int CNT_ADP_RETX_TO      = 27;
+    localparam int CNT_NUM              = 28;
 
     // QP 状态
     localparam logic [2:0] QPS_RESET = 3'd0;
