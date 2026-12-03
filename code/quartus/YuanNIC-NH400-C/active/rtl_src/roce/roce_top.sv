@@ -159,8 +159,10 @@ module roce_top
     always @(posedge mac_clk) dp_mac_rst_s1 <= dp_mac_rst;
     (* dont_merge *) reg [LANES-1:0] dp_mac_rst_lane;
     (* dont_merge *) reg dp_mac_rst_demux, dp_mac_rst_mux01, dp_mac_rst_mux23, dp_mac_rst_lmux, dp_mac_rst_mux, dp_mac_rst_dbg;
+    (* dont_merge *) reg dp_mac_rst_lb; // 本机环回（与 demux / lane mux 同一级、同拍释放）
     always @(posedge mac_clk) begin
         dp_mac_rst_lane  <= {LANES{dp_mac_rst_s1}};
+        dp_mac_rst_lb    <= dp_mac_rst_s1;
         dp_mac_rst_demux <= dp_mac_rst_s1;
         dp_mac_rst_mux01 <= dp_mac_rst_s1;
         dp_mac_rst_mux23 <= dp_mac_rst_s1;
@@ -217,6 +219,7 @@ module roce_top
 
     wire         ctrl_enable;
     wire         pfc_gate_enable;   // 来自 roce_csr，= ~REG_CTRL[2]（PFC_GATE_DIS），复位后为 1
+    wire         loopback_enable; // 来自 roce_csr，= ~REG_CTRL[3]（LB_DIS），复位后为 1（本机环回）
     wire [47:0]  local_mac;
     wire [31:0]  local_ip;
     wire         table_request, table_write_enable, table_ack, table_error;
@@ -290,7 +293,7 @@ module roce_top
         .upstream_address(csr_address), .upstream_read(csr_read), .upstream_write(csr_write), .upstream_write_data(csr_write_data),
         .upstream_wait(csr_wait), .upstream_read_data(csr_read_data), .upstream_read_valid(csr_read_valid), .upstream_response(),
         .upstream_write_response(csr_write_response),
-        .ctrl_enable(ctrl_enable), .pfc_gate_enable(pfc_gate_enable), .soft_rst(soft_rst), .local_mac(local_mac), .local_ip(local_ip),
+        .ctrl_enable(ctrl_enable), .pfc_gate_enable(pfc_gate_enable), .loopback_enable(loopback_enable), .soft_rst(soft_rst), .local_mac(local_mac), .local_ip(local_ip),
         .link_up(link_up_sync[1]),
         .table_request(table_request), .table_write_enable(table_write_enable), .table_select(table_select), .table_index(table_index),
         .table_write_data(table_write_data), .table_ack(table_ack), .table_error(table_error), .table_read_data(table_read_data),
@@ -463,10 +466,14 @@ module roce_top
 
     // B6421 的 rx_front → rx_demux skid 已回退（B6423 基线取 B6420）：只多 1 拍延迟、0 违例但 core 余量没改善，
     // 未上板验证，按「以 B6420 为基线」的决定丢掉。（那是 mac 域的切口；core 域的切口见下面 gen_rx_parse。）
+    // 本机环回：rx_front 的线路帧与环回帧在 u_loopback 里按帧轮询合流后再进 demux（见下方 u_loopback）。
+    wire          rxm_valid, rxm_ready, rxm_last;
+    wire [1023:0] rxm_data;
+    wire [127:0]  rxm_keep;
     roce_rx_demux #(.LANES(LANES), .DEPTH(64), .OUT_DW(RX_DW)) u_rx_demux (
         .mac_clk(mac_clk), .mac_rst(dp_mac_rst_demux),
-        .in_valid(rx_frame_valid), .in_ready(rx_frame_ready),
-        .in_data(rx_frame_data), .in_keep(rx_frame_keep), .in_last(rx_frame_last),
+        .in_valid(rxm_valid), .in_ready(rxm_ready),
+        .in_data(rxm_data), .in_keep(rxm_keep), .in_last(rxm_last),
         .clk(core_clk), .rst(dp_rst_front),
         .lane_valid(lane_frame_valid), .lane_ready(lane_frame_ready),
         .lane_data(lane_frame_data), .lane_keep(lane_frame_keep), .lane_last(lane_frame_last),
@@ -772,13 +779,35 @@ module roce_top
         .aborted_packets(lane_mux_aborts)
     );
 
+    // ------------------------------------------------------------ 本机环回
+    // 4 lane 汇成一路之后、与 QDMA 合流之前分流：DMAC/DIP 是本机的 RoCE 帧进环回整帧 FIFO，
+    // 在 rx_front 与 demux 之间按帧轮询合流；其余帧照常去 u_tx_mux。判断与合流都打拍，详见 roce_loopback.sv。
+    wire               wire_tx_valid, wire_tx_ready, wire_tx_last;
+    wire [DATA_W-1:0]  wire_tx_data;
+    wire [USERF_W-1:0] wire_tx_last_bytes;
+    wire [31:0]        counter_lb_frames, counter_lb_drop, counter_lb_rx;
+    roce_loopback #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_loopback (
+        .mac_clk(mac_clk), .mac_rst(dp_mac_rst_lb), .core_clk(core_clk),
+        .config_enable(ctrl_enable), .config_lb_enable(loopback_enable),
+        .config_ip(local_ip), .config_mac(local_mac),
+        .tx_in_valid(lanes_tx_valid), .tx_in_ready(lanes_tx_ready), .tx_in_data(lanes_tx_data),
+        .tx_in_last_bytes(lanes_tx_last_bytes), .tx_in_last(lanes_tx_last),
+        .tx_out_valid(wire_tx_valid), .tx_out_ready(wire_tx_ready), .tx_out_data(wire_tx_data),
+        .tx_out_last_bytes(wire_tx_last_bytes), .tx_out_last(wire_tx_last),
+        .rx_in_valid(rx_frame_valid), .rx_in_ready(rx_frame_ready), .rx_in_data(rx_frame_data),
+        .rx_in_keep(rx_frame_keep), .rx_in_last(rx_frame_last),
+        .rx_out_valid(rxm_valid), .rx_out_ready(rxm_ready), .rx_out_data(rxm_data),
+        .rx_out_keep(rxm_keep), .rx_out_last(rxm_last),
+        .counter_lb_frames(counter_lb_frames), .counter_lb_drop(counter_lb_drop), .counter_lb_rx(counter_lb_rx)
+    );
+
     roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_tx_mux (
         .clk(mac_clk), .rst_n(~dp_mac_rst_mux),
-        .in_valid({lanes_tx_valid, qdma_tvalid}),
-        .in_data({lanes_tx_data, qdma_tdata}),
-        .in_last_bytes({lanes_tx_last_bytes, qdma_tusef}),
-        .in_last({lanes_tx_last, qdma_tlast}),
-        .in_ready({lanes_tx_ready, qdma_tready}),
+        .in_valid({wire_tx_valid, qdma_tvalid}),
+        .in_data({wire_tx_data, qdma_tdata}),
+        .in_last_bytes({wire_tx_last_bytes, qdma_tusef}),
+        .in_last({wire_tx_last, qdma_tlast}),
+        .in_ready({wire_tx_ready, qdma_tready}),
         .out_valid(tx_tvalid), .out_data(tx_tdata), .out_last_bytes(tx_tusef), .out_last(tx_tlast),
         .out_ready(tx_tready),
         .debug_state(qdma_merge_debug),
@@ -933,6 +962,7 @@ module roce_top
         .tx_merge_qdma_aborts(qdma_merge_aborts),
         .tx_merge_lane_state(lane_mux_debug_state),
         .tx_merge_lane_aborts(lane_merge_aborts),
+        .lb_frames(counter_lb_frames), .lb_drop(counter_lb_drop), .lb_rx(counter_lb_rx),
         .pcie_clk(pcie_clk), .pcie_rst(dp_pcie_rst),
         .pcie_ar_address(pcie_debug[63:0]),
         .pcie_ar_len(pcie_debug[71:64]),

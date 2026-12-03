@@ -189,6 +189,10 @@ module roce_debug
     input  wire  [15:0] tx_merge_qdma_aborts,
     input  wire  [2:0]  tx_merge_lane_state,     // 同上：lane0 与 lane1 汇合
     input  wire  [15:0] tx_merge_lane_aborts,
+    // 本机环回计数（core 域，roce_loopback 里已用格雷码跨过来）
+    input  wire  [31:0] lb_frames,               // 分流进环回的帧数
+    input  wire  [31:0] lb_drop,                 // 环回 FIFO 满整帧丢弃数
+    input  wire  [31:0] lb_rx,                   // 合流进 RX 的环回帧数
 
     // ---------------- PCIE 域（BAS 打包总线）观测
     input  wire         pcie_clk,
@@ -319,10 +323,14 @@ module roce_debug
     localparam logic [19:0] A_TX_MERGE_LANE_STATE      = 20'h008;  // 两棵子树再 2:1（第三级）
     localparam logic [19:0] A_TX_MERGE_LANE_ABORTS     = 20'h00C;
     localparam logic [19:0] A_RX_SPLIT_STATE           = 20'h010;  // QPN 分流器 {payload_busy, owner}
+    // 本机环回（与 TX 汇合同一窗口：环回的分流点就在第三级 lane 汇合之后）
+    localparam logic [19:0] A_TX_MERGE_LB_FRAMES       = 20'h014;  // 0x07D4 分流进环回的帧数
+    localparam logic [19:0] A_TX_MERGE_LB_DROP         = 20'h018;  // 0x07D8 环回 FIFO 满整帧丢弃数（正常 0）
+    localparam logic [19:0] A_TX_MERGE_LB_RX           = 20'h01C;  // 0x07DC 合流进 RX 的环回帧数
 
 
     localparam logic [31:0] DEBUG_ID        = 32'h5244_4247;   // "RDBG"
-    localparam logic [31:0] DEBUG_VERSION   = {8'd2, 8'd0, 16'(SNAP_WORDS)};
+    localparam logic [31:0] DEBUG_VERSION   = {8'd2, 8'd1, 16'(SNAP_WORDS)}; // [23:16] 0→1：加 0x07D4..0x07DC 环回计数
     localparam logic [7:0]  SNAP_TAG        = 8'h5A;
 
     // 通道号
@@ -944,6 +952,9 @@ module roce_debug
                         A_TX_MERGE_LANE_STATE:  reg_read_value = {29'd0, tx_merge_lane_state};
                         A_TX_MERGE_LANE_ABORTS: reg_read_value = {16'd0, tx_merge_lane_aborts};
                         A_RX_SPLIT_STATE:       reg_read_value = {28'd0, core_rx_split_state};
+                        A_TX_MERGE_LB_FRAMES:   reg_read_value = lb_frames;
+                        A_TX_MERGE_LB_DROP:     reg_read_value = lb_drop;
+                        A_TX_MERGE_LB_RX:       reg_read_value = lb_rx;
                         default:                reg_read_value = 32'hdeadbeef;
                     endcase
                 /* ---- 组 D：RX demux（0x640 + 0x10*i，按 RDMA core lane）---- */

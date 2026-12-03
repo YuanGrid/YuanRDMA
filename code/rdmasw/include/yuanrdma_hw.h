@@ -78,6 +78,8 @@
 #define   YNRDMA_CTRL_ENABLE       (1u << 0) /* 引擎收发使能；0 时 RoCE 报文不进引擎 */
 #define   YNRDMA_CTRL_SOFT_RST     (1u << 1) /* 写 1 复位引擎内部状态（自清） */
 #define   YNRDMA_CTRL_PFC_GATE_DIS (1u << 2) /* 写 1 关 RoCE 发送侧 PFC/PAUSE 准入（复位 0 = 门控开）；B6420 及以前读回恒 0、写无效 */
+#define   YNRDMA_CTRL_LB_DIS       (1u << 3) /* 写 1 关本机环回（复位 0 = 开：发往本机 MAC+IP 的 RoCE 帧不出 MAC、直接转回 RX）；
+                                              * 驱动写 CTRL=ENABLE 时保持打开。2026-11-29 之前的镜像读回恒 0、写无效 */
 #define YNRDMA_REG_STATUS        0x0010  /* RO [0] MAC link up */
 #define YNRDMA_REG_MAC_LO        0x0014  /* RW 本端 MAC，网络序字节 0..3 放在 [7:0]..[31:24] */
 #define YNRDMA_REG_MAC_HI        0x0018  /* RW 字节 4..5 放在 [7:0]..[15:8] */

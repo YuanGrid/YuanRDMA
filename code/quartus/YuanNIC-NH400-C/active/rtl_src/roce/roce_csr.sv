@@ -25,6 +25,9 @@ module roce_csr
     // REG_CTRL[2] = PFC_GATE_DIS（写 1 关门控，复位 0）。故意做成「关」位：驱动/yuancli 都只写
     // CTRL=ENABLE，若做成 enable 位，每次写 CTRL 都会把门控清掉。
     output reg                  pfc_gate_enable, // 收到 PFC/PAUSE 时 RoCE 停止派发新 WQE；= ~REG_CTRL[2]
+    // REG_CTRL[3] = LB_DIS（写 1 关本机环回，复位 0 = 环回开）。同 PFC_GATE_DIS 做成「关」位，
+    // 驱动写 CTRL=ENABLE 时环回保持打开。
+    output reg                  loopback_enable, // = ~REG_CTRL[3]，送 roce_loopback（mac 域内再同步）
     output reg                  soft_rst,       // 单拍
     output reg   [47:0]         local_mac,      // [7:0] 为线上第 0 字节
     output reg   [31:0]         local_ip,       // [7:0] 为线上第 0 字节
@@ -120,9 +123,12 @@ module roce_csr
     // 准静态配置，多一级普通寄存器让 Fitter 把源放到 4 个引擎附近、也给 Hyper-Retimer 留出可推的寄存器。
     // 写 CTRL 后晚一拍生效，读回仍读存储位，软件不可见。
     reg         pfc_gate_cfg;
+    reg         lb_dis_cfg; // REG_CTRL[3] 的存储位
     always @(posedge clk) begin
         if (!rst_n) pfc_gate_enable <= 1'b1;
         else        pfc_gate_enable <= pfc_gate_cfg;
+        if (!rst_n) loopback_enable <= 1'b1;
+        else        loopback_enable <= !lb_dis_cfg;
     end
 
     // synopsys translate_off
@@ -176,6 +182,7 @@ module roce_csr
         if (!rst_n) begin
             ctrl_enable <= 1'b0;
             pfc_gate_cfg <= 1'b1;
+            lb_dis_cfg  <= 1'b0;
             local_mac   <= 48'd0;
             local_ip    <= 32'd0;
             dma_test_length      <= 13'd64;
@@ -183,7 +190,7 @@ module roce_csr
         end else if (register_write) begin
             case (register_offset)
                 REG_CTRL:      begin ctrl_enable <= register_write_value[0]; soft_rst <= register_write_value[1];
-                                    pfc_gate_cfg <= !register_write_value[2]; end
+                                    pfc_gate_cfg <= !register_write_value[2]; lb_dis_cfg <= register_write_value[3]; end
                 REG_MAC_LO:    local_mac[31:0]  <= register_write_value;
                 REG_MAC_HI:    local_mac[47:32] <= register_write_value[15:0];
                 REG_IPV4:      local_ip         <= register_write_value;
@@ -304,7 +311,7 @@ module roce_csr
                 REG_VERSION:    register_read_value <= HW_VERSION;
                 REG_CAPS:       register_read_value <= {8'($clog2(MTT_NUM)), 8'($clog2(MR_NUM)),
                                              8'($clog2(CQ_NUM)), 8'($clog2(QP_NUM))};
-                REG_CTRL:       register_read_value <= {29'd0, !pfc_gate_cfg, 1'b0, ctrl_enable};
+                REG_CTRL:       register_read_value <= {28'd0, lb_dis_cfg, !pfc_gate_cfg, 1'b0, ctrl_enable};
                 REG_STATUS:     register_read_value <= {31'd0, link_up};
                 REG_CORE_CLOCK: register_read_value <= 32'(CORE_CLOCK_MHZ);
                 REG_CAPS2:      register_read_value <= CAPS2_VALUE;

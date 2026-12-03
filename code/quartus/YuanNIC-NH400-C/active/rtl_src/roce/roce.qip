@@ -49,6 +49,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) r
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_engine.sv]
 # B6407 方案 A：CDC 之前的按 dest_qpn 分流（取代单份 parse + qpn_split 的 HOL 阻塞结构）
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_rx_demux.sv]
+set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_loopback.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_top.sv]
 # roce.sdc 不在这里登记：qip 中的 SDC 先于 IP 的 SDC 读取，那时 PLL/PCIe/ETH 派生时钟还不存在，
 # set_clock_groups 会全部被忽略。roce.sdc 在 YuanRDMA.qsf 中紧跟 YuanRDMA.sdc 之后登记。

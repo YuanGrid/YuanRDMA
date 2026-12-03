@@ -227,6 +227,9 @@ DBG_TX_MERGE_QDMA_ABORTS = 0x04  # 因包内空洞超时被放弃的残包数（
 DBG_TX_MERGE_LANE_STATE  = 0x08  # 第三级 2:1（两棵子树汇合），同上
 DBG_TX_MERGE_LANE_ABORTS = 0x0C  # 三级 mux 的残包总数（饱和）
 DBG_RX_SPLIT_STATE       = 0x10  # QPN 分流器 {payload_busy, payload_owner}
+DBG_LB_FRAMES            = 0x14  # 本机环回：分流进环回的帧数（2026-11-29 起的镜像；老镜像读回 deadbeef）
+DBG_LB_DROP              = 0x18  # 本机环回：环回 FIFO 满整帧丢弃数（正常 0）
+DBG_LB_RX                = 0x1C  # 本机环回：合流进 RX 的环回帧数
 
 # ---- 组 D：RX demux（B6408 加，RTL 见 roce_rx_demux.sv 的每 lane 统计）
 # 与组 A 的区别：组 A 统计两路 MAC 物理输入（链路上收了多少），
@@ -3114,7 +3117,8 @@ def cmd_tx_merge(card, as_json, diff=0.0):
     base = DBG_TX_MERGE_BASE
     names = [("qdma_state", DBG_TX_MERGE_QDMA_STATE), ("qdma_aborts", DBG_TX_MERGE_QDMA_ABORTS),
              ("lane_state", DBG_TX_MERGE_LANE_STATE), ("lane_aborts", DBG_TX_MERGE_LANE_ABORTS),
-             ("rx_split", DBG_RX_SPLIT_STATE)]
+             ("rx_split", DBG_RX_SPLIT_STATE),
+             ("lb_frames", DBG_LB_FRAMES), ("lb_drop", DBG_LB_DROP), ("lb_rx", DBG_LB_RX)]
     now = {name: card.roce(base + off) for name, off in names}
     if no_reg(now["qdma_state"]):
         print("读回 deadbeef：镜像早于 B6396，没有 TX 汇合分组寄存器。")
@@ -3144,6 +3148,18 @@ def cmd_tx_merge(card, as_json, diff=0.0):
     split = now["rx_split"]
     print(f"RX 分流      payload_busy={split & 1} owner={(split >> 1) & 1}"
           + ("   <- 正在搬运某个 lane 的 payload" if split & 1 else ""))
+    # 本机环回（发往本机 MAC + IP 的 RoCE 帧不出 MAC，转回 RX；REG_CTRL[3]=LB_DIS 写 1 关闭）
+    if no_reg(now["lb_frames"]):
+        print("本机环回    镜像没有本机环回（读回 deadbeef）")
+    else:
+        line = f"本机环回    分流 {now['lb_frames']} 帧 / 合流 {now['lb_rx']} 帧 / 丢弃 {now['lb_drop']} 帧"
+        if prev is not None and not no_reg(prev["lb_frames"]):
+            line += (f"（{diff:g} 秒内 +{(now['lb_frames'] - prev['lb_frames']) & 0xffffffff}"
+                     f" / +{(now['lb_rx'] - prev['lb_rx']) & 0xffffffff}"
+                     f" / +{(now['lb_drop'] - prev['lb_drop']) & 0xffffffff}）")
+        if now["lb_drop"]:
+            line += "   <- 环回 FIFO 满过（RX 方向长时间被堵），靠 RC 重传恢复"
+        print(line)
     return 0
 
 
