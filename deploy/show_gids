@@ -1,0 +1,59 @@
+#!/bin/bash
+# show_gids：列出 RDMA 设备的 GID 表，用来挑 perftest 的 -x、NCCL 的 NCCL_IB_GID_INDEX。
+#
+# 用法：
+#   show_gids                 # 列出全部 RDMA 设备（yuanrdma0、mlx5_* 等）
+#   show_gids yuanrdma0       # 只看指定设备，可以给多个
+#
+# 每行一个有效 GID：设备、端口、索引、GID、IPv4（IPv4 映射地址才有）、RoCE 版本（v1 / v2）、所属网口。
+# 全 0 的空槽和接口号为 0 的 fe80 槽不列。RoCE v2 且 IPv4 是数据面地址的那一行，INDEX 就是要填的 GID 索引；
+# 同一个 IP 还有一条 v1，用它建 QP 会在 RTR 阶段失败。
+# 只读 /sys/class/infiniband，不依赖用户态库，加载驱动后就能用；列的顺序与常见的 show_gids 工具一致，可按列解析。
+set -u
+SYS=${SHOW_GIDS_SYSFS:-/sys/class/infiniband}
+
+case "${1:-}" in
+    -h|--help) awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$0"; exit 0 ;;
+esac
+
+devs=("$@")
+if [ ${#devs[@]} -eq 0 ]; then
+    for d in "$SYS"/*; do
+        [ -e "$d" ] && devs+=("${d##*/}")
+    done
+fi
+if [ ${#devs[@]} -eq 0 ]; then
+    echo "没有 RDMA 设备（$SYS 下为空）：驱动加载了吗？" >&2
+    exit 1
+fi
+
+fmt='%-12s %-5s %-6s %-40s %-16s %-4s %s\n'
+printf "$fmt" DEV PORT INDEX GID IPv4 VER DEV
+printf "$fmt" --- ---- ----- --- ---- --- ---
+n=0; rc=0
+for d in "${devs[@]}"; do
+    if [ ! -d "$SYS/$d/ports" ]; then
+        echo "找不到设备 $d" >&2; rc=1; continue
+    fi
+    for pdir in "$SYS/$d/ports"/*; do
+        p=${pdir##*/}
+        for i in $(ls "$pdir/gids" 2>/dev/null | sort -n); do
+            gid=$(cat "$pdir/gids/$i" 2>/dev/null) || continue
+            case "$gid" in
+                ""|0000:0000:0000:0000:0000:0000:0000:0000|fe80:0000:0000:0000:0000:0000:0000:0000) continue ;;
+            esac
+            # 类型文件内容是 "RoCE v2" / "IB/RoCE v1"，取最后一个词
+            ver=$(cat "$pdir/gid_attrs/types/$i" 2>/dev/null); ver=${ver##* }
+            ndev=$(cat "$pdir/gid_attrs/ndevs/$i" 2>/dev/null)
+            ipv4=""
+            case "$gid" in
+                0000:0000:0000:0000:0000:ffff:*)
+                    ipv4=$(printf '%d.%d.%d.%d' "0x${gid:30:2}" "0x${gid:32:2}" "0x${gid:35:2}" "0x${gid:37:2}") ;;
+            esac
+            printf "$fmt" "$d" "$p" "$i" "$gid" "$ipv4" "$ver" "$ndev"
+            n=$((n + 1))
+        done
+    done
+done
+echo "n_gids_found=$n"
+exit $rc

@@ -114,6 +114,7 @@ usage()
   4. 编 code/ynictrl 下的 ynictrl（FPGA 网卡固件更新工具）。
   5. 把程序、库、头文件、ko、yuancli、手册全部收集到 YuanNIC_User_Package/；
      deploy/ 下的 flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh 放进 tools/，
+     deploy/show_gids 放进 bin/，
      仓库根 INSTALL.md 放在包根目录。
   6. 生成 VERSION / README.md / doc/ 两份 markdown 指南，并拷入 docs/manual/ 下的手册（.pdf / .docx / .xlsx）。
   7. 打包成 YuanNIC_User_Package-V<版本>-B<Build>-<YYYYMMDD>.tgz（--no-tgz 可跳过），
@@ -123,7 +124,7 @@ usage()
   YuanNIC_User_Package/env.sh      运行前 source 本文件
   YuanNIC_User_Package/INSTALL.md  环境安装指南（仓库根 INSTALL.md 原样拷入）
   YuanNIC_User_Package/tools/      flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh（环境体检与安装）
-  YuanNIC_User_Package/bin/        perftest 6.31 + ibv_* 工具 + yuancli + ynictrl
+  YuanNIC_User_Package/bin/        perftest 6.31 + ibv_* 工具 + rdma_cm 工具 + ibstat / ibstatus + show_gids + yuancli + ynictrl
   YuanNIC_User_Package/lib/        libibverbs(PABI 65) / librdmacm / libyuanrdma-rdmav65.so ...
   YuanNIC_User_Package/include/    头文件
   YuanNIC_User_Package/ko/         yuanrdma.ko / yuanmcdma.ko / yuannic.ko
@@ -488,9 +489,15 @@ echo "perftest  : 已拷贝 $copied 个程序"
 RDT_BIN="$RC_BUILD/bin"
 # rping / ucmatose / udaddy / rdma_server / rdma_client / cmtime 是 librdmacm 的验收工具：
 # 软件 GSI（QP1）落地后用它们验 rdma_cm 建连（RC 走 rping/ucmatose，UD 走 udaddy）。
+# rdma_xserver / rdma_xclient / rstream / rcopy / riostream / mckey / udpong 是 librdmacm 的其余示例
+# （rstream / riostream 走 rsocket，mckey 测组播，udpong 测 UD 乒乓）。
+# ibstat / ibstatus 看端口状态、速率与 link_layer（只读 sysfs / umad 属性，RoCE 设备可用）；
+# iblinkinfo / perfquery / saquery 等 IB 子网管理工具要 SM 和 MAD，RoCE 上用不了，不带。
 rdma_tools="ibv_devinfo ibv_devices ibv_asyncwatch ibv_rc_pingpong ibv_uc_pingpong
 ibv_ud_pingpong ibv_srq_pingpong ibv_xsrq_pingpong
-rping ucmatose udaddy rdma_server rdma_client cmtime"
+rping ucmatose udaddy rdma_server rdma_client cmtime
+rdma_xserver rdma_xclient rstream rcopy riostream mckey udpong
+ibstat ibstatus"
 tools_copied=0
 for t in $rdma_tools; do
     if [ -x "$RDT_BIN/$t" ]; then
@@ -499,7 +506,7 @@ for t in $rdma_tools; do
     fi
 done
 [ "$tools_copied" -gt 0 ] || die "没有拷到任何 rdma-core 工具（检查 $RDT_BIN）"
-echo "rdma 工具 : 已拷贝 $tools_copied 个（ibv_devinfo / ibv_devices / *pingpong）"
+echo "rdma 工具 : 已拷贝 $tools_copied 个（ibv_* / rdma_cm 工具 / ibstat / ibstatus）"
 
 # 内核模块
 if [ -d "$KO_DIR" ] && [ -n "$(ls -A "$KO_DIR" 2>/dev/null)" ]; then
@@ -600,7 +607,8 @@ YuanNIC_User_Package/
 ├── INSTALL.md         环境安装指南（系统软件包、CUDA 等；配合 tools/yuanrdma_install.sh）
 ├── VERSION            构建信息（版本、时间、内核、git commit）
 ├── env.sh             使用前必须 source
-├── bin/               perftest 工具 + ibv_* + yuancli + ynictrl
+├── bin/               perftest 工具 + ibv_* + rdma_cm 工具（rping / ucmatose / rstream …）
+│                      + ibstat / ibstatus + show_gids + yuancli + ynictrl
 ├── lib/               rdma-core 运行库 + libyuanrdma provider
 ├── include/           头文件（自己编写基于本栈的程序时需要）
 ├── ko/                yuanrdma.ko / yuanmcdma.ko / yuannic.ko
@@ -637,6 +645,7 @@ sudo ip addr add 192.168.50.1/24 dev <netdev>
 # 3) 加载环境并验证
 source ./env.sh
 ibv_devinfo -d yuanrdma0             # 期望 state: PORT_ACTIVE
+show_gids yuanrdma0                  # <gid> = RoCE v2 且 IPv4 为本机地址那一行的 INDEX
 ib_write_bw -d yuanrdma0 -x <gid> -F 192.168.50.2
 ```
 
@@ -732,7 +741,16 @@ ibv_devinfo -d yuanrdma0                       # 期望 state: PORT_ACTIVE
 
 ## 4. 找到 GID 索引
 
-RoCEv2 用 IPv4 GID。索引会随地址增减变化，每次改完 IP 都要重新确认：
+RoCEv2 用 IPv4 GID。索引会随地址增减变化，每次改完 IP 都要重新确认。最简单的是用包内的 `show_gids`：
+
+```bash
+show_gids yuanrdma0
+# DEV          PORT  INDEX  GID                                      IPv4             VER  DEV
+# yuanrdma0    1     3      0000:0000:0000:0000:0000:ffff:c0a8:3201  192.168.50.1     v2   eth0
+```
+
+VER 为 `v2`、IPv4 为本机数据面地址的那一行，INDEX 就是 `-x` 要用的值（同一个 IP 的 `v1` 那条不能用）。
+不用工具时也可以直接读 sysfs：
 
 ```bash
 G=/sys/class/infiniband/yuanrdma0/ports/1
@@ -968,6 +986,15 @@ if [ -f "$ROOT/deploy/yuancli" ]; then
     echo "  yuancli 已放入 bin/（纯 Python，无第三方依赖）"
 else
     echo "  [警告] 找不到 $ROOT/deploy/yuancli，跳过"
+fi
+
+# show_gids：列 GID 表（索引 / IPv4 / RoCE 版本 / 网口），挑 perftest -x 与 NCCL_IB_GID_INDEX 用；纯 bash，只读 sysfs
+if [ -f "$ROOT/deploy/show_gids" ]; then
+    cp "$ROOT/deploy/show_gids" "$OUT/bin/show_gids"
+    chmod +x "$OUT/bin/show_gids"
+    echo "  show_gids 已放入 bin/"
+else
+    echo "  [警告] 找不到 $ROOT/deploy/show_gids，跳过"
 fi
 
 # 运维脚本放 tools/：这几个脚本会自己判断「在包内」还是「在开发目录」，
