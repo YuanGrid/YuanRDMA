@@ -35,7 +35,11 @@
 //                   CTRL2.MODE8=0 → TX_MASK 里的优先级全部拉高（PFC 全停），
 //                   CTRL2.ESC8=1 时另外再叠一路 802.3x。
 //     升级同样带最短保持（esc_hold），不会随占用抖动逐拍开关。
-//   CTRL2.DUAL=1（复位值）：只要有优先级在发 PFC XOFF（xoff_out 非 0），就同时拉 802.3x。
+//   默认发送方式（复位 CTRL2 = MODE8）：与 ConnectX 出厂默认一致——拥塞只发链路级 802.3x，不发 PFC。
+//     CX7 出厂 PFC 8 个优先级全关、全局 pause RX/TX 开，开 PFC（mlnx_qos）后全局 pause 自动失效，两者不同时用。
+//     本端对应：复位 MODE8=1 → 只发 802.3x；部署在开了 PFC 的网络里写 CTRL2.MODE8=0 → 按 TX_MASK 发 PFC、不发 802.3x。
+//     收方向不变：PFC 与 802.3x 都理会（RX_HONOR 复位 0x1FF）——对端不发就没有影响。
+//   CTRL2.DUAL=1（复位 0，可选）：MODE8=0 时只要有优先级在发 PFC XOFF（xoff_out 非 0），就同时拉 802.3x。
 //     为什么：对端只认 802.3x、不认 PFC 时（ConnectX 出厂配置就是 PFC 全关、全局 pause 开），
 //     只发 PFC 等于没发——对端把 PFC 帧记成 rx_unsupported_op_phy 丢掉、照常发，staging 满整帧丢，
 //     RC 靠 go-back-N 恢复、UD 直接丢。对端开了 PFC 时一般关着全局 pause，802.3x 被它忽略，
@@ -63,7 +67,10 @@ module roce_pfc #(
     parameter int CORE_CLOCK_MHZ = 250,
     parameter int MAC_CLOCK_MHZ  = 415,   // eth_mac_clk（F-tile o_clk_pll），只用于 µs tick
     parameter int RX_LANES       = 2,     // MAC 输入 lane 数（= roce_rx_front 的两路）
-    parameter int TX_LANES       = 4      // RoCE 引擎 lane 数（出口挡帧的 lane）
+    parameter int TX_LANES       = 4,     // RoCE 引擎 lane 数（出口挡帧的 lane）
+    // CTRL2 复位值：默认 MODE8 = 链路级 802.3x，与 ConnectX 出厂一致（PFC 全关、全局 pause 开）。
+    // 只给不能写寄存器的模块级台子覆盖成 0（按优先级 PFC）用，顶层不覆盖。
+    parameter logic [5:0] CTRL2_RST = 6'b000010
 )(
     // ---------------------------------------------------------------- core 域
     input  wire                       clk,
@@ -110,7 +117,7 @@ module roce_pfc #(
     localparam int C_RX_EN       = 1;   // 按收到的 pause 停发
     localparam int C_RESP_GATE   = 2;   // ACK / READ RESP 也按 pause 挡
     localparam int C_EGRESS_GATE = 3;   // 每 lane 出口按帧头优先级挡
-    // CTRL2 位（复位 0x20 = 只有 DUAL）
+    // CTRL2 位（复位 CTRL2_RST，默认 0x02 = MODE8）
     localparam int C2_GLOBAL  = 0;
     localparam int C2_MODE8   = 1;
     localparam int C2_ESC8    = 2;
@@ -154,7 +161,7 @@ module roce_pfc #(
             cfg_wd_rx_us <= 24'd0;
             cfg_wd_warn_us <= 24'd0;    // B6434：默认关（只在显式配置时告警）
             cfg_ctrl     <= 4'b1111;
-            cfg_ctrl2    <= 6'b100000; // DUAL=1，见文件头
+            cfg_ctrl2    <= CTRL2_RST; // 默认 MODE8（只发 802.3x，同 ConnectX 出厂），见文件头
             for (i = 0; i < 8; i = i + 1) begin
                 cfg_xoff_thr[i] <= 10'd128;
                 cfg_xon_thr[i]  <= 10'd64;

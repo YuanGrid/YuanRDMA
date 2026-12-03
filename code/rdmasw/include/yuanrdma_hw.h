@@ -392,13 +392,13 @@ struct ynrdma_cqe {
 #define   YNRDMA_PFC_CTRL_EGRESS_GATE  (1u << 3) /* 1 = 每 lane 出口按帧头 TOS 在帧边界挡 */
 #define YNRDMA_PFC_TX_MASK           0x0808u  /* RW，复位 0xFF：[p] 允许单独暂停优先级 p */
 #define YNRDMA_PFC_RX_HONOR          0x080Cu  /* RW，复位 0x1FF：[p] 理会该优先级 pause [8] 理会 802.3x */
-#define YNRDMA_PFC_CTRL2             0x0810u  /* RW，复位 0x20（只有 DUAL） */
+#define YNRDMA_PFC_CTRL2             0x0810u  /* RW，复位 0x02（MODE8：只发 802.3x，同 CX7 出厂；写 0 = 按优先级 PFC） */
 #define   YNRDMA_PFC_CTRL2_GLOBAL      (1u << 0) /* 任何拥塞都直接整体暂停 */
-#define   YNRDMA_PFC_CTRL2_MODE8       (1u << 1) /* 升级后的形式：1 = 802.3x（停全部） */
+#define   YNRDMA_PFC_CTRL2_MODE8       (1u << 1) /* 1 = 只发 802.3x（复位值）；0 = 按优先级 PFC，升级时 TX_MASK 全拉 */
 #define   YNRDMA_PFC_CTRL2_ESC8        (1u << 2) /* 升级时另外再叠一路 802.3x */
 #define   YNRDMA_PFC_CTRL2_ANY_ALL     (1u << 3) /* 任一优先级被暂停 ⇒ 8 个优先级全停 */
 #define   YNRDMA_PFC_CTRL2_RX_WD_EN    (1u << 4) /* 打开接收侧看门狗（需 WD_RX_US != 0） */
-#define   YNRDMA_PFC_CTRL2_DUAL        (1u << 5) /* 发 PFC XOFF 时同时发 802.3x（复位 1；对端只认 802.3x 时靠它挡住） */
+#define   YNRDMA_PFC_CTRL2_DUAL        (1u << 5) /* MODE8=0 时发 PFC XOFF 同时发 802.3x（复位 0，可选） */
 #define YNRDMA_PFC_ALL_THR           0x0814u  /* RW，复位 448：每 lane 总占用（拍）≥ 此值升级为整体暂停 */
 #define YNRDMA_PFC_HOLD_US           0x0818u  /* RW，复位 10（B6433 起；之前 100）：XOFF 最短保持 µs */
 #define YNRDMA_PFC_WD_TX_US          0x081Cu  /* RW，复位 100000：XOFF 连续保持超此值强制放开（0 = 关） */
