@@ -36,6 +36,12 @@
 //   * 深度 2048 拍（256 KB）：M20K 2K×10 模式单块深度的上限，不需要深度级联与读出多路选择；1032 位宽共 104 块。
 //   * 合流按帧轮询：两路都有帧时一帧一换，只有一路时不让。线路帧不会被饿死；环回占 RX 带宽时
 //     rx_front 的暂存照常吸收、照常按水位发 PFC（与线路拥塞同一套机制）。
+//   * 准入：FIFO 占用 ≥ LB_XOFF 时置 lb_xoff，降到 ≤ LB_XON 才清（滞回），两级同步到 core 域交给各 lane 的
+//     roce_req：目的是本机的 QP 停止派发新请求包（与 PFC pause 同一道闸），相当于对自己的环回缓冲做 PFC 式 XOFF / XON。
+//     这不是反压：s_axis_tready 仍恒 1、满则丢的语义不变；ACK / NAK / READ RESP 不受挡（它们由 roce_resp 出，挡了就回到
+//     上面的依赖环）。已派发的包（roce_tx 在途 FIFO 64 个任务 + 包间流水 16 包）照常到达，超出余量的仍按水位 / 真满丢，
+//     由 RC 重传恢复。门限的取法：XOFF 尽量低，给 XOFF 之后到达的在途包留最多的余量（LB_HI − LB_XOFF）；
+//     XON 要盖住「XON → roce_req 重新派发 → DMA 读 → 到达 FIFO」这段（约 2 µs）里 RX 排走的量，否则 FIFO 排空、RX 空转。
 //
 // 计数（mac 域事件，roce_gray_cnt 跨到 core 域，roce_debug 0x07D4 / 0x07D8 / 0x07DC 读）：
 //   counter_lb_frames  分流进环回的帧数（含被丢的）；counter_lb_drop 环回丢帧总数（FIFO 真满 + 水位以上的多拍帧）；
@@ -48,7 +54,13 @@ module roce_loopback #(
     parameter int FIFO_DEPTH = 2048,    // 环回整帧 FIFO 深度（拍）；MTU 4096 帧 33 拍、MTU 1024 帧 9 拍
     // 给单拍帧留的余量（拍）：要盖住水位判定的滞后（≈ 4 拍）+ 水位前刚放进的一个最大多拍帧（33 拍），
     // 剩下的才是单拍帧专用空间（≥ 90 拍）。
-    parameter int SINGLE_RESERVE = 128
+    parameter int SINGLE_RESERVE = 128,
+    // 准入门限（拍）。XOFF 512 拍（64 KB）：之后到达的在途包（每 lane roce_tx 在途 FIFO 64 个任务 + 包间流水 16 包，
+    // 1 KB 包 9 拍，约 720 拍）在 LB_HI − 512 = 1408 拍的余量内，单 lane（单 QP）不丢；XON 384 拍（48 KB）：放行后
+    // 「派发 → DMA 读 → 到 FIFO」约 1～2 µs，其间 FIFO 按落地速率排走的量小于 384 拍，不会排空。LB_XOFF ≥ FIFO_DEPTH 即关掉准入
+    // （lb_xoff 恒 0），台子做阴性对照用。
+    parameter int LB_XOFF = 512,
+    parameter int LB_XON  = 384
 )(
     input  wire                 mac_clk,
     input  wire                 mac_rst,
@@ -82,6 +94,8 @@ module roce_loopback #(
     output wire  [DATA_W-1:0]   rx_out_data,
     output wire  [DATA_W/8-1:0] rx_out_keep,
     output wire                 rx_out_last,
+    // 准入（core 域，两级同步）：环回 FIFO 过 XOFF 水位，未回到 XON 以下
+    output wire                 lb_xoff,
     // 计数（core 域）
     output wire  [31:0]         counter_lb_frames,
     output wire  [31:0]         counter_lb_drop,
@@ -216,8 +230,30 @@ module roce_loopback #(
         else         hw_q <= (lbq_depth >= (LBQ_AW+1)'(LB_HI));
     end
 
+    // 准入水位（滞回）。两个比较先各自寄存（lbq_depth 是 FIFO 写侧寄存器，12 位与常量比较 2 级 LUT），
+    // xoff_q 只是 3 个寄存器 + lb_on 的 1 级 LUT。lbq_depth 只会偏大（读指针同步滞后），XOFF 偏早、XON 偏晚，方向保守。
+    reg xoff_ge_q, xon_gt_q, xoff_q;
+    always @(posedge mac_clk) begin
+        if (mac_rst) begin
+            xoff_ge_q <= 1'b0;
+            xon_gt_q  <= 1'b0;
+            xoff_q    <= 1'b0;
+        end else begin
+            xoff_ge_q <= (LB_XOFF < FIFO_DEPTH) && (lbq_depth >= (LBQ_AW+1)'(LB_XOFF));
+            xon_gt_q  <= (lbq_depth > (LBQ_AW+1)'(LB_XON));
+            xoff_q    <= lb_on && (xoff_ge_q || (xoff_q && xon_gt_q));
+        end
+    end
+    // 单比特电平跨到 core 域（mac / core 是异步时钟组，见 roce.sdc），两级同步；准入只是速率调节，晚几拍无妨。
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg [1:0] xoff_core_sync;
+    always @(posedge core_clk) xoff_core_sync <= {xoff_core_sync[0], xoff_q};
+    assign lb_xoff = xoff_core_sync[1];
+
     // synthesis translate_off
     initial begin
+        if (LB_XON >= LB_XOFF)
+            $fatal(1, "roce_loopback: LB_XON=%0d 必须小于 LB_XOFF=%0d", LB_XON, LB_XOFF);
         if (SINGLE_RESERVE < 48 || SINGLE_RESERVE >= FIFO_DEPTH)
             $fatal(1, "roce_loopback: SINGLE_RESERVE=%0d 不合理（要 ≥ 48 且小于 FIFO_DEPTH=%0d）", SINGLE_RESERVE, FIFO_DEPTH);
     end

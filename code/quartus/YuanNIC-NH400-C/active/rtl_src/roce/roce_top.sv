@@ -642,6 +642,8 @@ module roce_top
     // DCQCN 的每 QP 速率闸门：由下面的 u_dcqcn 驱动，broadcast 给每个 lane 的 roce_req。
     // 声明放在 generate 之前，避免依赖「模块内声明可后置」这一点。
     wire [QP_NUM-1:0]         tx_rate_ready;
+    // 本机环回准入：u_loopback（下方）的 FIFO 过 XOFF 水位，已在 u_loopback 里两级同步到 core 域，广播给每个 lane 的 roce_req。
+    wire                      lb_xoff_core;
 
     wire [LANES-1:0]          lane_tx_valid, lane_tx_ready, lane_tx_last;
     wire [LANES*DATA_W-1:0]   lane_tx_data;
@@ -663,7 +665,7 @@ module roce_top
             ) u_engine (
                 .core_clk(core_clk), .dp_rst(dp_rst_lane[lane]), .pcie_clk(pcie_clk), .dp_pcie_rst(dp_pcie_rst),
                 .mac_clk(mac_clk), .dp_mac_rst(dp_mac_rst_lane[lane]),
-                .rx_pfc(pfc_pause_core), .pfc_gate_enable(pfc_gate_enable),
+                .rx_pfc(pfc_pause_core), .pfc_gate_enable(pfc_gate_enable), .lb_xoff(lb_xoff_core),
                 .resp_gate(pfc_resp_gate), .pause_mac(pfc_pause_mac), .egress_gate(pfc_egress_gate_mac),
                 .egress_hold(lane_egress_hold[lane]),
                 .cnp_grant(cnp_grant[lane]), .cnp_en(cnp_en), .cnp_np_en(cnp_np_en), .cnp_tos(cnp_tos),
@@ -815,6 +817,7 @@ module roce_top
         .rx_in_keep(rx_frame_keep), .rx_in_last(rx_frame_last),
         .rx_out_valid(rxm_valid), .rx_out_ready(rxm_ready), .rx_out_data(rxm_data),
         .rx_out_keep(rxm_keep), .rx_out_last(rxm_last),
+        .lb_xoff(lb_xoff_core),
         .counter_lb_frames(counter_lb_frames), .counter_lb_drop(counter_lb_drop), .counter_lb_rx(counter_lb_rx)
     );
 

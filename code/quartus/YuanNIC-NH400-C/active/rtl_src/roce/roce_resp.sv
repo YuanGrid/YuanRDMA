@@ -5,6 +5,8 @@
 //   逐包翻译 rkey）-> TX 任务。
 // v1 简化：重复的 WRITE/SEND 回 ACK(expected_psn-1)；重复 READ 重新执行；超前包回一次 NAK-SEQ；
 // 回过 NAK-SEQ 或 RNR NAK 之后，超前包静默丢弃，直到 ePSN 的包到达（每次出错只回一个 NAK）；
+//   这是 IBTA 的规定（与 Linux rxe 的 sent_psn_nak、hfi1 的 r_nak_state 同语义），go-back-N 重发首包又丢时
+//   也不在这里补发 NAK。
 // ACK 合并：AckReq、Last/Only 或每 ACK_EVERY 包回一次。
 `default_nettype none
 `timescale 1ns/1ps

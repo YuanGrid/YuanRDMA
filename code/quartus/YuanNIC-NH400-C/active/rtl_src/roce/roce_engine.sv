@@ -86,6 +86,8 @@ module roce_engine
     //   egress_gate    CTRL.EGRESS_GATE（mac 域）
     input  wire  [8:0]            rx_pfc,
     input  wire                   pfc_gate_enable,
+    // 本机环回准入：环回 FIFO 过 XOFF 水位（core 域，roce_loopback 已同步）——只交给 roce_req 挡本机目的 QP 的派发
+    input  wire                   lb_xoff,
     input  wire                   resp_gate,
     input  wire  [8:0]            pause_mac,
     input  wire                   egress_gate,
@@ -757,7 +759,7 @@ module roce_engine
     // 注意：给子模块传它没有声明的 parameter，Verilator 5 报的是 %Error-PINNOTFOUND，-Wno-fatal 拦不住，
     // Quartus 同样报错——只能给已经声明了该参数的模块传参。
     roce_req #(.CORE_CLOCK_MHZ(CORE_CLOCK_MHZ), .LANE_ID(LANE_ID), .RX_DW(RX_DW)) u_req (
-        .clk(core_clk), .rst(rst_req), .local_ip(local_ip),
+        .clk(core_clk), .rst(rst_req), .local_ip(local_ip), .local_mac(local_mac), .lb_xoff(lb_xoff),
         .qpc_rd0_addr(qpc_rdp_addr[0 +: 16]), .qpc_rd0_data(qpc_rdp_data[0 +: 509]),
         .qpc_rd0_addr_q(qpc_rdp_addr_q[0 +: 16]), .qpc_rd0_fresh(qpc_rdp_fresh[0]),
         .qpc_rd1_addr(qpc_rdp_addr[16 +: 16]), .qpc_rd1_data(qpc_rdp_data[509 +: 509]),

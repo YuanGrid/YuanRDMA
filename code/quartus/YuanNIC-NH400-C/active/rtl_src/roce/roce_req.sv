@@ -4,7 +4,11 @@
 //  - 发送：按 PMTU 切分 WRITE/SEND，READ 发一个请求包；lkey 翻译后交 roce_tx；
 //  - 响应：ACK/NAK/READ RESP 按 PSN 依次退休 WQE（写 CQE），READ RESP 数据写回本地 MR；
 //  - 重传：NAK-SEQ / 超时 / 丢失 READ 时 go-back-N（从队头 WQE 内的 PSN 重发，READ 从第一个缺失的响应续读）；
-//    RNR NAK 等 RNR 定时器到期后重发。重试次数耗尽 -> 错误 CQE，QP 置 ERR。
+//    recovering 期间同 PSN 的 NAK-SEQ 是重复 NAK，丢弃（IBTA：应答方每个缺口只 NAK 一次）；READ 续读这一轮的头又丢时
+//    响应 PSN 回落 = implied NAK，再续读一轮（READ_REGRESS），与超时 / NAK 一样扣一次 retry 配额；
+//    RNR NAK 等 RNR 定时器到期后重发。重试次数耗尽 -> 错误 CQE，QP 置 ERR（retry_count 语义同 IBTA / mlx5 QPC）。
+//  - 本机环回准入（LB_ADMIT）：环回 FIFO 过 XOFF 水位时，目的是本机的 QP 不派发新请求包（与 PFC 同一道闸），
+//    XON 后放行；ACK / NAK / READ RESP 由 roce_resp 出，不经这道闸（不会形成依赖环）。
 // 状态划分：取指相关（pi/fi/fd）只由取指逻辑写；定时器只由定时逻辑写；其余由主状态机写。
 `default_nettype none
 `timescale 1ns/1ps
@@ -23,11 +27,22 @@ module roce_req
     parameter int RX_DW = 1024,
     // 提前 record 读的门限（SQ doorbell record）：上一次 record 读带回了新的 producer、
     // 且已知未取的 WQE（producer - issued）少于它时，不等追上就再读一次 record。0 = 关（只在追上时读，即原来的行为）。
-    parameter int SQD_EARLY_TH = 32
+    parameter int SQD_EARLY_TH = 32,
+    // READ_REGRESS：recovering 期间 READ 响应的 PSN 不升反降（≤ 上一个响应），说明续读这一轮的头几个响应丢了
+    // （这一轮的响应已经在到、而期望的那个没到 = implied NAK sequence error），再续读一轮，扣一次 retry 配额
+    // （与超时 / 首个缺口同样计数，进展处回满；连续 retry_count 次都没进展就报 RETRY_EXC，不需要另设额度）。
+    // 旧一轮还在路上的响应 PSN 递增，不触发。0 = 改前行为（recovering 中响应缺口一律等超时），只给台子做阴性对照。
+    parameter bit READ_REGRESS = 1'b1,
+    // LB_ADMIT：本机环回准入。lb_xoff（环回 FIFO 过 XOFF 水位，roce_loopback 已同步到 core 域）为 1 时，
+    // 目的是本机（QPC 的 dmac / dip 等于本机 MAC / IP）的 QP 不派发新请求包，与 PFC 同一道闸（tx_pfc_blocked_q）。
+    // 0 = 改前行为（只靠环回 FIFO 满则丢），只给台子做阴性对照。
+    parameter bit LB_ADMIT = 1'b1
 )(
     input  wire                    clk,
     input  wire                    rst,
     input  wire  [31:0]            local_ip,       // S3：任务里的 IP 校验和静态部分要用
+    input  wire  [47:0]            local_mac, // 判 QP 目的是不是本机（环回准入），与 roce_loopback 的判据相同
+    input  wire                    lb_xoff, // 环回 FIFO 过 XOFF 水位（core 域，roce_loopback 已两级同步）
     // S3：QPC 不再以 QP_NUM×512 位组合总线输入，改读 roce_tbl 的 M20K 寄存读口（每口：给地址，
     // 下一拍出数据 + 产生数据的地址 + 读那一沿是否无写入）。口 0 = 主状态机，口 1 = 取指。
     output wire  [15:0]            qpc_rd0_addr,
@@ -740,6 +755,10 @@ module roce_req
     //   按住期间 unacked_psn/next_psn 不动、定时器不跑，不会空烧重试次数。
     reg  [LANE_QPS-1:0] rto_hold_q;                // lane 局部：本 QP 的重发还没上线
     reg  [23:0] qp_recover_psn [LANE_QPS];         // 本轮 recovery 的起点（判"旧 NAK"用）
+    // 上一个 READ 响应 PSN 的低 13 位（REQ_RX_CLASSIFY 更新、REQ_WRITE_BACK 写回）。请求方 PSN 窗口 < 2048 + 1，
+    // 在途响应两两相差 < 2^12，13 位有符号差就是精确的先后。不复位：recovering 置起之前一定已有一个响应写过它
+    // （READ 的 recovering 由响应缺口或超时起；超时起的那轮，第一个到的旧响应先写它，之后才可能「回落」）。
+    reg  [12:0] qp_rsp_last [LANE_QPS];
     reg  [17:0] qp_rnr_countdown [LANE_QPS];
     reg  [LANE_QPS-1:0] rnr_load;
     reg  [17:0] rnr_load_value;
@@ -817,13 +836,37 @@ module roce_req
     //   qpc_tos 在 dw7[23:16]，即 qpc[7*32+16 +: 8]（roce_pkg::qpc_tos），其 [7:5] 直接位选 qpc[7*32+16+5 +: 3]。
     // 与 tx_eligible_q 同拍寄存，选路逻辑上只多一个 QP_NUM 位的与。
     reg  [LANE_QPS-1:0] tx_pfc_blocked_q;  // S4：lane 局部域（32 位）
+    // 本机环回准入（LB_ADMIT）：环回 FIFO 过 XOFF 水位（lb_xoff）时，目的是本机的 QP 同样被这道闸挡住派发，
+    //   相当于网卡对自己的环回缓冲做 PFC 式的 XOFF / XON（只挡请求包的派发；ACK / NAK / READ RESP 不经这里）。
+    //   和 PFC 一样只挡「从 IDLE 派发」：已派发的包、同一 WQE 内的包间流水（≤ PIPE_BURST 包）照常发完。
+    //   qp_lb_q：每 QP 一位「目的是本机」，判据与 roce_loopback 相同（dmac == 本机 MAC 且 dip == 本机 IP；tx_job 的 dmac / dip
+    //   就是 QPC 原值，roce_tx 组头不换序，与 local_mac / local_ip 同一字节序）。只在主机写 QPC（qp_state_change）时判一次：
+    //   80 位等值先寄存成 lb_match_q（3 级 LUT），下一拍按寄存的 qp_state_change（lb_chg_d）写进 qp_lb_q。
+    //   qpc_last_write 与 qp_state_change 同拍有效（见 qp_state_change 处的说明），lb_match_q 与 lb_chg_d 在同一沿采到，下一拍写入不会错位。
+    //   QP 建好后本机 MAC / IP 又改了（少见）这一位不跟着变：只影响准入，不影响正确性（照旧满则丢 + 重传）。
+    //   时序：tx_pfc_blocked_q 的 D 端只多「lb_xoff_q && qp_lb_q[lq]」两个寄存器输入，进末级 LUT；lb_xoff 在本模块再寄存一拍，
+    //   顶层来的同步信号只扇出到 4 个 lb_xoff_q。
+    reg                 lb_match_q;
+    reg                 lb_xoff_q;
+    reg  [LANE_QPS-1:0] lb_chg_d;
+    reg  [LANE_QPS-1:0] qp_lb_q;
+    always @(posedge clk) begin
+        lb_match_q <= (qpc_dmac(qpc_last_write) == local_mac) && (qpc_dip(qpc_last_write) == local_ip);
+        lb_xoff_q  <= LB_ADMIT && lb_xoff;
+        for (int lq = 0; lq < LANE_QPS; lq++) begin
+            lb_chg_d[lq] <= !rst && qp_state_change[(lq << LANE_BITS) | LANE_ID];
+            if (rst)               qp_lb_q[lq] <= 1'b0;
+            else if (lb_chg_d[lq]) qp_lb_q[lq] <= lb_match_q;
+        end
+    end
     always @(posedge clk) begin
         if (rst) tx_pfc_blocked_q <= '0;
         else
             // S4：lane 局部域（32 项）；rx_pfc / qp_prio_i 是全局展开的总线，用常量号取
             for (int lq = 0; lq < LANE_QPS; lq++)
-                tx_pfc_blocked_q[lq] <= pfc_gate_enable &&
-                                        (rx_pfc[8] || rx_pfc[qp_prio_i[((lq << LANE_BITS) | LANE_ID)*3 +: 3]]);
+                tx_pfc_blocked_q[lq] <= (pfc_gate_enable &&
+                                         (rx_pfc[8] || rx_pfc[qp_prio_i[((lq << LANE_BITS) | LANE_ID)*3 +: 3]])) ||
+                                        (lb_xoff_q && qp_lb_q[lq]);
     end
     always @(posedge clk) begin
         if (rst) tx_eligible_q <= '0;
@@ -900,6 +943,9 @@ module roce_req
     reg          recovering;
     reg          rto_hold;              // 工作副本：本轮 recovery 的重发还没交给 TX
     reg  [23:0]  recover_psn;           // 工作副本：本轮 recovery 的起点
+    reg          old_nak_q;             // REQ_WALK_WAIT2 算好：NAK-SEQ 的 PSN 不比本轮起点新（B6460 的旧 NAK 条件，只在 DECIDE 用）
+    reg  [12:0]  rsp_last; // 工作副本：本 QP 上一个 READ 响应 PSN 的低 13 位
+    reg          rsp_back_q;            // REQ_RX_CLASSIFY 算好：本 READ 响应 PSN ≤ 上一个（只在 DECIDE 用）
     reg  [2:0]   retry_left, rnr_retry_left;
     reg  [4:0]   reads_outstanding;
     reg  [5:0]   ack_counter;
@@ -1034,6 +1080,9 @@ module roce_req
     wire [23:0] rx_dist_psn1     = header.psn + 24'd1 - unacked_psn;
     wire        rx_retire_stale  = (rx_event_kind == EVENT_ACK) ? (rx_dist_psn1 > rx_retire_window)
                                                                 : (rx_dist_psn  > rx_retire_window);
+    // 本 READ 响应 PSN ≤ 上一个响应（rsp_last − psn 的符号位为 0）。两个寄存器的 13 位减法，与 rx_retire_stale 并列，
+    // 只进 rsp_back_q 这一个新寄存器。
+    wire [12:0] rsp_back_diff    = rsp_last - header.psn[12:0];
 
     assign translate_valid = (state == REQ_TX_TRANSLATE) || (state == REQ_RESP_TRANSLATE);
     assign translate_protection_domain    = qpc_pd(qp_context);
@@ -1055,6 +1104,11 @@ module roce_req
         if (!rst && (state == REQ_WALK_DECIDE) && (walk_psn_off_q != 24'(retire_psn - meta_psn_start_q)))
             $fatal(1, "roce_req: walk_psn_off_q=%0h 与 retire_psn - meta_psn_start_q=%0h 不一致",
                    walk_psn_off_q, 24'(retire_psn - meta_psn_start_q));
+        // WAIT2 寄存的 old_nak_q 在 DECIDE 那拍必须等于现算值（WAIT2 → DECIDE 之间 retire_psn / recover_psn 不变）
+        if (!rst && (state == REQ_WALK_DECIDE) &&
+            (old_nak_q != ($signed(retire_psn - recover_psn) <= 0)))
+            $fatal(1, "roce_req: old_nak_q=%0d 与现算值不一致（retire_psn=%0h recover_psn=%0h）",
+                   old_nak_q, retire_psn, recover_psn);
     end
     // synthesis translate_on
     assign dma_write_valid = payload_forward && rx_payload_valid;
@@ -1308,6 +1362,8 @@ module roce_req
                 recovering <= qp_recovering[qp_lidx];
                 rto_hold   <= rto_hold_q[qp_lidx];
                 recover_psn <= qp_recover_psn[qp_lidx];
+                rsp_last    <= qp_rsp_last[qp_lidx];
+                rsp_back_q  <= 1'b0;                     // 只有 REQ_RX_CLASSIFY 的 READ 响应会置它（超时 / RNR 到期不经过那里）
                 handling_rx  <= (dispatch_reason == 2'd1);
                 payload_consumed <= (dispatch_reason != 2'd1) || (header.payload_length == 13'd0);
                 case (dispatch_reason)
@@ -1553,6 +1609,10 @@ module roce_req
                     event_kind <= rx_event_kind;
                     retire_psn    <= rx_retire_psn;
                     nak_syndrome <= header.aeth_syndrome;
+                    // READ 响应 PSN 回落判定（每个收到的包只经过这里一次，所以在这里更新 rsp_last；
+                    // DECIDE 在 WALK 循环里可能走好几遍，不能在那边改）。
+                    rsp_back_q <= READ_REGRESS && (rx_event_kind == EVENT_READ_RESPONSE) && !rsp_back_diff[12];
+                    if (rx_event_kind == EVENT_READ_RESPONSE) rsp_last <= header.psn[12:0];
                     if (rx_event_kind == EVENT_ACK) event_rx_ack <= 1'b1;
                     else if (rx_event_kind == EVENT_RNR_NAK) event_rx_rnr <= 1'b1;
                     else if (rx_event_kind != EVENT_READ_RESPONSE) event_rx_nak <= 1'b1;
@@ -1586,6 +1646,11 @@ module roce_req
                 // path_mtu 移位、再做 64 位加法（retire_psn → translate_virtual_address，8 级、−0.033）。
                 // DECIDE 只能从本状态进入，且本状态不写 retire_psn，所以这里先减好、DECIDE 只做移位与加法。
                 walk_psn_off_q      <= retire_psn - meta_read_data[47:24];
+                // 「旧 NAK」判定挪到这里寄存（retire_psn / recover_psn 在 WAIT2 → DECIDE 之间不变；
+                // DECIDE 只能从本状态进入，WALK 循环每轮都重算）：PSN 不比本轮起点新（B6460 原条件，24 位有符号减法 + 判零）。
+                // 同 PSN 的 NAK-SEQ 也在这里面：IBTA 应答方每个缺口只 NAK 一次，recovering 中再来同 PSN 的 NAK 只能是重复包，丢弃
+                // （同 Linux rxe 的 started_retry）。DECIDE 只看这一个寄存器，比原来在 DECIDE 里现算 24 位比较浅。
+                old_nak_q           <= ($signed(retire_psn - recover_psn) <= 0);
                 state <= REQ_WALK_DECIDE;
             end
             REQ_WALK_DECIDE: begin
@@ -1594,15 +1659,17 @@ module roce_req
                 cqe_wqe_index   <= unacked_index;
                 cqe_signaled   <= wqe_signaled;
                 if ($signed(retire_psn - meta_psn_end_q) >= 0 && (unacked_index != tx_index)) begin   // 整个 WQE 都在门限前
-                    if (wqe_is_read && recovering) begin                    // 已在重发，等进展或超时
+                    if (wqe_is_read && recovering && !rsp_back_q) begin     // 已在重发，等进展或超时
                         state <= handling_rx ? REQ_DRAIN : REQ_WRITE_BACK;
                         payload_drain <= handling_rx;
-                    end else if (wqe_is_read) begin                         // READ 的响应丢了
+                    end else if (wqe_is_read) begin // READ 的响应丢了（或续读这一轮的头又丢了）
                         if (retry_left == 3'd0) begin
                             cqe_status <= WCS_RETRY_EXC; cqe_signaled <= 1'b1; local_error <= 1'b1;
                             qp_set_error_l[qp_lidx] <= 1'b1; cqe_return_state <= REQ_DRAIN; state <= REQ_CQE;
                         end else begin
-                            retry_left <= retry_left - 3'd1; event_retransmit_nak <= 1'b1;
+                            // implied NAK：首个缺口与 PSN 回落后的续读都扣一次 retry 配额（IBTA retry_count 语义，进展处回满）
+                            retry_left <= retry_left - 3'd1;
+                            event_retransmit_nak <= 1'b1;
                             retire_psn   <= meta_psn_start_q;
                             state  <= REQ_RESTART;
                         end
@@ -1630,8 +1697,9 @@ module roce_req
                         // 比起点新的 NAK 是进展信息：对端已经收到起点之后、新洞之前的全部包，
                         // 原来的实现在这里无条件丢弃，于是只能等 RTO 到期、再把整段从
                         // unacked_psn 重发一遍（空烧 + 回退），7 次后报 12。
-                        if (event_kind == EVENT_NAK_SEQUENCE && recovering &&
-                            $signed(retire_psn - recover_psn) <= 0) begin
+                        // 与本轮起点同 PSN 的 NAK-SEQ 同样丢：IBTA 应答方每个缺口只 NAK 一次，recovering 中再来同 PSN 的 NAK
+                        // 只能是重复包（Linux rxe 的 started_retry 同样不为它再起一轮）。判定在 WAIT2 寄存成 old_nak_q。
+                        if (event_kind == EVENT_NAK_SEQUENCE && recovering && old_nak_q) begin
                             state <= REQ_WRITE_BACK;                 // 本轮起点或更早的旧 NAK
                         end else if (retry_left == 3'd0) begin
                             cqe_status <= WCS_RETRY_EXC; cqe_signaled <= 1'b1; local_error <= 1'b1;
@@ -1669,8 +1737,12 @@ module roce_req
                     end
                     default: begin                                   // EVENT_READ_RESPONSE
                         if (!wqe_is_read || retire_psn != unacked_psn) begin
-                            if (wqe_is_read && $signed(retire_psn - unacked_psn) > 0 && retry_left != 3'd0 && !recovering) begin
-                                retry_left <= retry_left - 3'd1; event_retransmit_nak <= 1'b1;
+                            // implied NAK（响应 PSN 超前）：续读、扣一次 retry 配额。recovering 期间原来一律等超时（旧一轮的积压响应
+                            // 也是超前的，不能每个都续读）；PSN 回落（rsp_back_q）说明续读这一轮的头丢了，同样续读、同样扣配额。
+                            // retry_left = 0 时不续读，走下面的丢弃，等超时报 RETRY_EXC。
+                            if (wqe_is_read && $signed(retire_psn - unacked_psn) > 0 && retry_left != 3'd0 && (!recovering || rsp_back_q)) begin
+                                retry_left <= retry_left - 3'd1;
+                                event_retransmit_nak <= 1'b1;
                                 retire_psn   <= meta_psn_start_q;
                                 cqe_return_state <= REQ_DRAIN;
                                 state  <= REQ_RESTART;
@@ -1838,6 +1910,7 @@ module roce_req
                     qp_reads_outstanding[lq]  <= reads_outstanding;  qp_ack_counter[lq] <= ack_counter; qp_local_error[lq] <= local_error; qp_rnr_waiting[lq] <= rnr_waiting;
                     qp_recovering[lq] <= recovering;
                     rto_hold_q[lq] <= rto_hold; qp_recover_psn[lq] <= recover_psn;
+                    qp_rsp_last[lq] <= rsp_last;
                 end
         // 发送页缓存作废（放在最后：与同拍的填缓存冲突时作废优先）。复位同样清空。
         if (rst || xc_inval) begin
