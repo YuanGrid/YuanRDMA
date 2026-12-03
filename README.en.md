@@ -18,7 +18,6 @@
   <img src="https://img.shields.io/badge/RDMA-ROCEv2%20RC%20%7C%20UD-612B9B?style=flat-square&labelColor=B48B2E" alt="RDMA RoCEv2 RC | UD">
   <img src="https://img.shields.io/badge/UBUNTU-22.04-612B9B?style=flat-square&labelColor=B48B2E" alt="UBUNTU 22.04">
   <img src="https://img.shields.io/badge/RDMA--CORE-v66-612B9B?style=flat-square&labelColor=B48B2E" alt="RDMA-CORE v66">
-  <img src="https://img.shields.io/badge/DPDK-25.11.2-612B9B?style=flat-square&labelColor=B48B2E" alt="DPDK 25.11.2">
   <img src="https://img.shields.io/badge/CUDA-12.4-612B9B?style=flat-square&labelColor=B48B2E" alt="CUDA 12.4">
   <img src="https://img.shields.io/badge/NCCL-2.22.3-612B9B?style=flat-square&labelColor=B48B2E" alt="NCCL 2.22.3">
   <img src="https://img.shields.io/badge/QUARTUS%20PRIME-26.1.1-612B9B?style=flat-square&labelColor=B48B2E" alt="QUARTUS PRIME 26.1.1">
@@ -26,11 +25,11 @@
 
 YuanRDMA is the FPGA-based 400G RoCEv2 RDMA SmartNIC from [YuanGrid](http://www.yuangrid.com), shipped as the **YuanNIC** product line. The RDMA transport engine is native to the FPGA, and the card presents itself to the host as a standard Ethernet NIC plus a standard RDMA device: ordinary Ethernet on the wire, standard `libibverbs` / `rdma-core` provider on the RDMA side, unmodified upstream perftest, and bidirectional interoperability with NVIDIA ConnectX-7 NICs on the same network.
 
-The software stack covers two packet paths. On the **kernel path**, `yuannic.ko` registers the ports as Ethernet devices and `yuanrdma.ko` plugs into `ib_core`, so applications reach verbs through rdma-core. On the **user-space path**, `net_mcdma` is a DPDK poll-mode driver that moves packets directly from user space, bypassing the kernel — a better fit for high-throughput forwarding and protocol testing. Both paths share the same hardware queues and DMA channels and can coexist on one card.
+The software stack follows the standard kernel path: `yuannic.ko` registers the ports as Ethernet devices and `yuanrdma.ko` plugs into `ib_core`, so applications reach verbs through rdma-core. Ethernet traffic and RDMA share one card, and the RoCE data plane runs on the card without passing through the host protocol stack.
 
 At the hardware level YuanNIC brings link timing optimization and protocol offload to high-speed interconnect: wire-rate packet processing, ultra-low transport latency, 400G optical ports, programmable offload, PFC lossless networking and DCQCN congestion control. The 400G port can be configured as 1x400G / 1x200G / 1x100G / 1x40G, so one card serves both a full-speed spine and an existing slower network or test bench.
 
-On the host side both **X86_64** and **ARM_64** are supported. RTL, firmware build, kernel drivers, the user-space provider and DPDK PMD, simulation and on-board test tooling form one complete hardware and software stack.
+On the host side both **X86_64** and **ARM_64** are supported. RTL, firmware build, kernel drivers, the user-space provider, simulation and on-board test tooling form one complete hardware and software stack.
 
 > This is the YuanNIC open-source project, releasing RTL, driver and tool sources under Apache-2.0.
 
@@ -43,17 +42,16 @@ On the host side both **X86_64** and **ARM_64** are supported. RTL, firmware bui
   - [3.2 Communication control path](#32-communication-control-path)
 - [4 Key Features](#4-key-features)
   - [4.1 RDMA line-rate transport](#41-rdma-line-rate-transport)
-  - [4.2 DPDK line-rate forwarding](#42-dpdk-line-rate-forwarding)
-  - [4.3 Intelligent acceleration](#43-intelligent-acceleration)
-  - [4.4 Network security](#44-network-security)
-  - [4.5 Continuous evolution](#45-continuous-evolution)
-  - [4.6 Interfaces and software](#46-interfaces-and-software)
+  - [4.2 Intelligent acceleration](#42-intelligent-acceleration)
+  - [4.3 Network security](#43-network-security)
+  - [4.4 Continuous evolution](#44-continuous-evolution)
+  - [4.5 Interfaces and software](#45-interfaces-and-software)
 - [5 Resource Scale](#5-resource-scale)
 - [6 Performance](#6-performance)
 - [7 Supported Hardware](#7-supported-hardware)
 - [8 Software Environment](#8-software-environment)
 - [9 Quick Start](#9-quick-start)
-- [10 Roadmap](#10-roadmap)
+- [10 Key Capabilities and Roadmap](#10-key-capabilities-and-roadmap)
 - [11 Contributing](#11-contributing)
 - [12 License](#12-license)
 
@@ -116,50 +114,42 @@ The full path of one RDMA operation, from application submission to usable data 
 - **Run-time tuning**: PFC priorities, DSCP, ECN thresholds, DCQCN rates and timers readable and writable online, no firmware rebuild.
 - **Multi-rate port**: 1x400G / 1x200G / 1x100G / 1x40G selected by firmware build; the verbs interface and the software stack above it stay unchanged.
 
-### 4.2 DPDK line-rate forwarding
-
-- `net_mcdma` sends and receives straight from user space, cutting interrupts, context switches and memory copies.
-- Queues map onto AXI MCDMA hardware queues with huge-page buffers, so 400GbE line-rate traffic can be taken up and rewritten.
-- Shares the card with the RDMA path; forwarding, mirroring, protocol testing and impairment emulation each keep to their own stack.
-- Built from repository source against DPDK 25.11.2.
-
-### 4.3 Intelligent acceleration
+### 4.2 Intelligent acceleration
 
 - **Offload points**: MAC classification and timestamping, traffic-management shaping, RoCE assembly and retransmission, DMA movement and write-back all move to hardware as needed.
 - **Protocol offload**: TCP / UDP / RoCEv2 assembly and parsing, ICRC checking and checksum in hardware.
 - **Security offload**: crypto runs in the hardware pipeline, packets never land in host memory, keys and algorithms provisioned from the control plane.
-- **Policy steering**: classify on five-tuple, DSCP, VLAN or custom fields and route to the RDMA engine, netdev, a DPDK queue or drop.
+- **Policy steering**: classify on five-tuple, DSCP, VLAN or custom fields and route to the RDMA engine, netdev or drop.
 - **Congestion and reliability offload**: PFC gating, ECN marking, DCQCN rate limiting, loss detection and retransmission, independent of kernel timers.
 - **Programmability**: protocol fields, congestion algorithms, retransmission policy and shaping parameters open at RTL and register level; a policy change is a firmware rebuild.
 - **Visibility**: `yuancli` for PFC / DSCP / ECN / DCQCN configuration, register and counter diagnostics and hang snapshots; `ynictrl` for NIC management.
 
-### 4.4 Network security
+### 4.3 Network security
 
-YuanSec puts FPGA parallelism and DPDK forwarding behind one loop — receive, parse, detect, act — with inspection and cryptography moved off the host.
+YuanSec puts FPGA parallelism behind one loop — receive, parse, detect, act — with inspection and cryptography moved off the host.
 
 - **Line-rate parsing**: multi-field classification, timestamping and flow-table matching in hardware across 1 / 10 / 25 / 100 / 400 GE.
-- **Fast forwarding**: multi-queue, zero-copy and load distribution; inspection and forwarding share one card, and a rule hit can drop, mirror or rewrite in user space.
+- **Fast forwarding**: multi-queue, zero-copy and load distribution; inspection and forwarding share one card, and a rule hit can drop, mirror or rewrite.
 - **Detection and audit**: anomaly detection, rule filtering and bypass analysis, with real-time blocking and a record of every hit.
 - **Crypto and protocol offload**: national cryptographic algorithms, PQC, AES / RSA and dedicated protocol parsing and encapsulation in hardware, without packets returning to host memory.
 - **Configurable policy**: match fields, actions and rule tables trimmed per workload, managed on the same surface as network policy.
 
 Shipping forms include security gateways / firewalls, traffic-audit platforms, DDoS protection and scrubbing, and crypto-acceleration systems, covering government and enterprise, industrial control, data centres and high-speed communications.
 
-### 4.5 Continuous evolution
+### 4.4 Continuous evolution
 
 - **Online firmware upgrade**: images are written to the configuration device over on-board Active Serial x4 (outputs `.sof` / `.rpd` / `.jic`). After the write the link re-enumerates and the drivers reload while the host OS keeps running — one script chains flash → re-enumerate → load drivers → configure network → self-check.
 - **Version rollback**: images are identified by version (card model `YN400GA7B041C`) and multiple versions coexist, so rolling back is flashing the previous image. Upgrades touch only the configuration device and install nothing into the host system.
-- **Layered upgrades**: firmware, kernel drivers (built against `uname -r`), and the user-space provider and PMD evolve separately, so changing one does not disturb the others; with parameters readable and writable at run time, tuning needs no firmware rebuild and upgrading needs no OS reinstall.
+- **Layered upgrades**: firmware, kernel drivers (built against `uname -r`), and the user-space provider evolve separately, so changing one does not disturb the others; with parameters readable and writable at run time, tuning needs no firmware rebuild and upgrading needs no OS reinstall.
 - **Diagnosable**: `yuancli` and `ynictrl` read registers and counters and export hang snapshots; together with perftest, `roce_perf_test.sh` regression runs and hardware-side packet capture, a fault can be traced from symptom to register state instead of guessed at.
 - **Interoperable with upper-layer software**: `rdma_cm`, NCCL and perftest keep their existing paths, while `yuancli` / `ynictrl` and the control plane expose read and drive access upward, so monitoring and policy fit into existing operations tooling.
 - **Verifiable changes**: RTL, drivers, provider and testbenches share one repository; a change to protocol fields, a congestion algorithm, retransmission policy or queue shaping runs the full chain from edit through offline validation (cocotb benches and the pre-build gate) to firmware and on-board regression.
 
-### 4.6 Interfaces and software
+### 4.5 Interfaces and software
 
 - **Host interface**: PCIe Gen5 x16 (R-tile) + AXI MCDMA; doorbell, WQE fetch and CQE write-back are all hardware.
 - **Kernel drivers**: `yuannic.ko` for netdev, `yuanrdma.ko` into `ib_core` for the RDMA device.
 - **Provider**: `libyuanrdma` built from the same rdma-core v66 tree, isolated from the system DOCA stack.
-- **PMD**: `net_mcdma` shares hardware queues with the kernel path, coexisting on one card.
 
 ## 5 Resource Scale
 
@@ -257,10 +247,9 @@ The port mode is chosen at firmware build time and takes effect after link negot
 <table width="100%" style="width:100%">
 <tr><th style="width:22%"><strong>Item</strong></th><th style="width:18%"><strong>Version</strong></th><th style="width:60%"><strong>Notes</strong></th></tr>
 <tr><td style="width:22%">OS</td><td style="width:18%">Ubuntu 22.04, kernel <code>5.15.0-203-generic</code></td><td style="width:60%">X86_64 and ARM_64; on-board validation was done on X86_64, and driver vermagic must match <code>uname -r</code></td></tr>
-<tr><td style="width:22%">Host architecture</td><td style="width:18%">X86_64, ARM_64</td><td style="width:60%">Drivers, provider, DPDK PMD and tooling all have build paths on both</td></tr>
+<tr><td style="width:22%">Host architecture</td><td style="width:18%">X86_64, ARM_64</td><td style="width:60%">Drivers, provider and tooling all have build paths on both</td></tr>
 <tr><td style="width:22%">RDMA user space</td><td style="width:18%">rdma-core v66 (built from this repository, PABI 65)</td><td style="width:60%">Provider is built against the same rdma-core tree; no stable external ABI, so it must be rebuilt per architecture</td></tr>
 <tr><td style="width:22%">System RDMA stack</td><td style="width:18%">DOCA 3.5.0</td><td style="width:60%">Coexists in isolation, no uninstall needed</td></tr>
-<tr><td style="width:22%">DPDK</td><td style="width:18%">25.11.2</td><td style="width:60%">User-space packet path, PMD <code>net_mcdma</code>; built with meson + ninja</td></tr>
 <tr><td style="width:22%">CUDA</td><td style="width:18%">12.4</td><td style="width:60%">Only needed for NCCL / GPUDirect RDMA (T4 = sm_75, <code>NVCC_GENCODE=compute_75,sm_75</code>)</td></tr>
 <tr><td style="width:22%">NCCL</td><td style="width:18%">2.22.3</td><td style="width:60%">Built from source; verified compatible with the 2.19.3–2.22.3 range</td></tr>
 <tr><td style="width:22%">nccl-tests</td><td style="width:18%">v2.21.1</td><td style="width:60%">Test suite matching the NCCL 2.21 / 2.22 API; two-node <code>all_reduce_perf</code></td></tr>
@@ -268,7 +257,7 @@ The port mode is chosen at firmware build time and takes effect after link negot
 <tr><td style="width:22%">Simulation framework</td><td style="width:18%">cocotb 1.9.2 · cocotb-bus 0.3.0 · cocotbext-axi 0.1.28</td><td style="width:60%">Testbenches target the cocotb 1.9 API; do not bump to 2.x casually</td></tr>
 <tr><td style="width:22%">Python</td><td style="width:18%">3.10 (system default on Ubuntu 22.04)</td><td style="width:60%">Testbenches and packet-debug scripts</td></tr>
 <tr><td style="width:22%">Compilers</td><td style="width:18%">gcc 11 / g++ 11</td><td style="width:60%">Ubuntu 22.04 default; the <code>5.15</code> kernel is built with it, so <code>code/kernel</code> builds with a plain <code>make</code></td></tr>
-<tr><td style="width:22%">Build tools</td><td style="width:18%">cmake, meson, ninja, make, autoconf/flex/bison</td><td style="width:60%">cmake for the provider, meson + ninja for DPDK</td></tr>
+<tr><td style="width:22%">Build tools</td><td style="width:18%">cmake, ninja, make, autoconf/flex/bison</td><td style="width:60%">cmake + ninja for rdma-core and the provider, autotools for perftest</td></tr>
 <tr><td style="width:22%">FPGA toolchain</td><td style="width:18%">Quartus Prime Pro 26.1.1</td><td style="width:60%">Used only to produce firmware</td></tr>
 </table>
 
@@ -300,32 +289,63 @@ Step-by-step instructions for JTAG flashing, online firmware upgrade, MAC/SN pro
 [YuanNIC-NH400-C user manual](docs/manual/YuanNIC-NH400网卡使用手册.pdf) (Chinese; also available as [docx](docs/manual/YuanNIC-NH400网卡使用手册.docx)).
 Board overview, FPGA resources, the full pinout and JTAG wiring are in the [YuanNIC-400G-C board resource and pinout manual](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx) (Chinese).
 
-## 10 Roadmap
+## 10 Key Capabilities and Roadmap
 
-Done:
+### 10.1 Key capabilities
 
-- [x] RoCEv2 RC engine, bidirectional perftest interop with ConnectX-7
-- [x] Single QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the RoCE engine stays at 250 MHz with timing fully closed
-- [x] Per-priority PFC gating
-- [x] 128 QPs / 64 CQs / 131072 MTT entries; DCQCN across all 128 QPs
-- [x] UD transport validated on board
-- [x] Lossless on-card loopback for WRITE / SEND: 264 Gb/s for one QP, 375 Gb/s for 4 QPs
-- [x] RC retransmission per the IBTA specification (one NAK-Sequence per PSN gap; NAK-Sequence, implied NAK and timeouts share `retry_count`), verified against ConnectX-7
-- [x] RoCE data frames and PAUSE / PFC frames filtered on the card, kept off the netdev path
-- [x] RoCE CM validated on board: `rping`, `ucmatose` (including multiple connections), `rdma_server` / `rdma_client`, UD `udaddy` and perftest `-R` all pass in both directions
-- [x] NCCL across two nodes: six collective types run over RoCE with all data checks passing
-- [x] 1x400G / 1x200G / 1x100G / 1x40G port modes, and a software stack on both X86_64 and ARM_64
-- [x] GPUDirect RDMA software stack (`dma-buf` MR registration); on-board validation in progress
+`[x]` marks what is done; `[ ]` marks work in progress or planned.
 
-In progress and beyond, along three tracks:
-
-### 10.1 400G performance work and a collective communication library
-
-A single QP now transmits at 353 Gb/s (88% of line rate), on par with 4 QPs and at 95% of the port's payload ceiling with MTU 1024 (about 370 Gb/s); the transmit direction is capped by port bandwidth. Next: DMA read credits are already about 94% utilized and are the next wall; harden the timing margin of the RoCE engine's 250 MHz clock; and extend the single-QP work to RDMA Read and the receive direction; on-card loopback RDMA Read currently runs at about 31 Gb/s and relies on retransmission, so the next step extends loopback admission to read responses. On that basis, consolidate multi-QP dispatch, congestion feedback and retransmission into reusable communication primitives. A collective communication library (AllReduce / AllGather / ReduceScatter) is built on top, so upper layers no longer manage QP parallelism themselves.
+- **RDMA transport (RoCEv2)**
+  - [x] RC: Write / Write with Immediate / Read / Send / Send with Immediate, with PSN, ACK / NAK, retransmission and ICRC all in hardware
+  - [x] UD: Send / Send with Immediate (with DETH), validated on board
+  - [x] Retransmission per the IBTA specification: one NAK-Sequence per PSN gap; NAK-Sequence, implied NAK and timeouts share `retry_count`; verified against ConnectX-7
+  - [x] Lossless on-card loopback for WRITE / SEND: 264 Gb/s for one QP, 375 Gb/s for 4 QPs
+  - [x] Resources: 128 QPs (scalable to 4096) / 64 CQs / 131072 MTT entries / 512 MiB per MR
+  - [ ] Lossless on-card loopback for RDMA Read (about 31 Gb/s today, recovering through retransmission)
+- **Performance**
+  - [x] One QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the transmit direction is capped by port bandwidth
+  - [x] Receive with 4 QPs reaches the port ceiling: 370 Gb/s `ib_write_bw` with YuanNIC as server, 369 Gb/s `ib_read_bw` with YuanNIC as client
+  - [x] Latency (typical): write 2.63–2.73 µs, send 2.91 µs
+  - [x] RoCE engine at 250 MHz with timing fully closed
+  - [ ] Faster single-QP RDMA Read (about 86–93 Gb/s) and single-QP receive (about 205 Gb/s)
+- **perftest**
+  - [x] Unmodified upstream perftest: `ib_write_bw` / `ib_read_bw` / `ib_send_bw` and the matching latency tests, in both directions
+  - [x] Multiple QPs (`-q`), UD (`-c UD`), `rdma_cm` connection setup (`-R`), GPU memory (`--use_cuda_dmabuf`)
+  - [x] One-command test scripts: `roce_perf_test.sh` (six RC tests × both directions, with automatic diagnostics on failure) and `roce_func_test.sh` (multi-QP, UD, CM interop, on-card loopback, NCCL, GPUDirect)
+- **Connection setup and interop**
+  - [x] Standard rdma-core (v66) provider and verbs interface; applications need no changes
+  - [x] RoCE CM: `rping`, `ucmatose` (including multiple connections), `rdma_server` / `rdma_client`, UD `udaddy` and perftest `-R` all pass in both directions
+  - [x] On-card loopback CM: client and server on the same card can connect and exchange data through `rdma_cm`
+  - [x] Bidirectional interop with NVIDIA ConnectX-7
+- **NCCL collectives**
+  - [x] NCCL's built-in IB verbs plugin runs unmodified (`NCCL_IB_HCA=yuanrdma0`)
+  - [x] Six collective types across two nodes (AllReduce / AllGather / ReduceScatter / Broadcast / AllToAll / SendRecv) over RoCE, with all data checks passing
+  - [x] Compatible with NCCL 2.19.3–2.22.3
+  - [ ] A collective communication library: multi-QP dispatch, congestion feedback and retransmission consolidated into reusable primitives, so upper layers no longer manage QP parallelism
+- **GPUDirect RDMA**
+  - [x] `dma-buf` MR registration (`ibv_reg_dmabuf_mr`), kernel 5.12 and later
+  - [x] perftest sends and receives GPU memory directly: write / read / send, in both directions
+  - [x] NCCL with local GDRDMA: the NIC reads and writes GPU memory directly, with all six collective types passing data checks
+- **Cross-node KV-Cache transfer**
+  - [x] The required primitives: RDMA Write / Write with Immediate / Read straight into GPU memory (`dma-buf`), 512 MiB per MR, 128 concurrent QPs
+  - [ ] Integration with KV Cache transfer frameworks for prefill/decode disaggregated inference, validated on board
+- **Lossless networking and congestion control**
+  - [x] Per-priority PFC gating (IEEE 802.1Qbb) and 802.3x PAUSE
+  - [x] RoCE data frames and PAUSE / PFC frames filtered on the card, kept off the netdev path
+  - [x] DCQCN (RP / NP / CNP) across all 128 QPs, every parameter register-tunable at run time
+- **Ports, platforms and operations**
+  - [x] 1x400G / 1x200G / 1x100G / 1x40G port modes
+  - [x] PCIe Gen5 x16; software stack on both X86_64 and ARM_64
+  - [x] `yuancli` (configuration, counters, hang snapshots), `ynictrl` (online firmware upgrade), `show_gids`, `ibstat`
 
 ### 10.2 Broader workload coverage
 
-Building on the RoCE CM and NCCL support now working on board: complete on-board validation of GPUDirect RDMA (`dma-buf`) so NCCL data lands directly in GPU memory; complete on-board validation of PFC and DCQCN congestion control; and cover more real workload shapes: cross-node KV Cache transfer under prefill/decode disaggregation, the communication patterns of hybrid parallelism in training, and an interop matrix spanning multiple NIC and switch vendors.
+Building on what works today — the standard verbs interface, RoCE CM, six NCCL collective types, GPUDirect RDMA (`dma-buf`), 128 QPs and PFC / DCQCN — we will take the card from two-node validation to real AI workloads:
+
+- **AI training**: scale NCCL from two nodes to many nodes and GPUs, covering data / tensor / pipeline parallelism and MoE expert parallelism (AllToAll-heavy); validate PFC and DCQCN at scale on shared Ethernet fabrics to hold collective bandwidth in large clusters.
+- **AI inference**: for prefill/decode disaggregated serving (for example vLLM and SGLang), write the KV Cache produced on prefill nodes straight into decode-node GPU memory over GPUDirect RDMA, with no host-memory staging; integrate with mainstream KV Cache transfer layers (for example Mooncake Transfer Engine and NIXL) so inference frameworks need not care which NIC they run on.
+- **KV-Cache pooling and tiered storage**: long contexts and multi-turn conversations push the KV Cache far beyond one GPU's memory; with RDMA Read / Write and large MRs, offload it to remote CPU memory pools or NVMe-oF storage and pull it back into GPU memory on demand, trading network bandwidth for GPU memory capacity.
+- **NCCL and collectives**: keep up with new NCCL releases, add multiple QPs per connection and GPUDirect on both ends; together with the collective library planned in 10.1, optimize hot collectives such as AllReduce and AllToAll; and broaden the interop matrix across NIC and switch vendors.
 
 ### 10.3 800G (2027 target)
 

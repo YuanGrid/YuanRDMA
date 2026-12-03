@@ -18,7 +18,6 @@
   <img src="https://img.shields.io/badge/RDMA-ROCEv2%20RC%20%7C%20UD-612B9B?style=flat-square&labelColor=B48B2E" alt="RDMA RoCEv2 RC | UD">
   <img src="https://img.shields.io/badge/UBUNTU-22.04-612B9B?style=flat-square&labelColor=B48B2E" alt="UBUNTU 22.04">
   <img src="https://img.shields.io/badge/RDMA--CORE-v66-612B9B?style=flat-square&labelColor=B48B2E" alt="RDMA-CORE v66">
-  <img src="https://img.shields.io/badge/DPDK-25.11.2-612B9B?style=flat-square&labelColor=B48B2E" alt="DPDK 25.11.2">
   <img src="https://img.shields.io/badge/CUDA-12.4-612B9B?style=flat-square&labelColor=B48B2E" alt="CUDA 12.4">
   <img src="https://img.shields.io/badge/NCCL-2.22.3-612B9B?style=flat-square&labelColor=B48B2E" alt="NCCL 2.22.3">
   <img src="https://img.shields.io/badge/QUARTUS%20PRIME-26.1.1-612B9B?style=flat-square&labelColor=B48B2E" alt="QUARTUS PRIME 26.1.1">
@@ -26,11 +25,11 @@
 
 YuanRDMA 是[垣易科技](http://www.yuangrid.com)（[YuanGrid](http://www.yuangrid.com)）研发的基于 FPGA 的 400G RoCEv2 RDMA 智能网卡，产品型号为 **YuanNIC**。RDMA 传输引擎在 FPGA 中原生实现，对主机呈现为标准以太网网卡加标准 RDMA 设备：网口侧走标准以太网协议，RDMA 侧经标准 `libibverbs` / `rdma-core` provider 接入，原版 perftest 不改代码即可运行，并与 NVIDIA ConnectX-7 在同一网络内双向互通。
 
-软件栈同时覆盖两种收包路径。**内核路径**下，`yuannic.ko` 把网口注册为标准以太网设备，`yuanrdma.ko` 接入 `ib_core`，应用经 rdma-core 直接使用 verbs；**用户态路径**下，`net_mcdma` 是 DPDK Poll Mode Driver，报文绕过内核直接在用户态收送，适合高吞吐转发与协议测试。两条路径共用同一套硬件队列与 DMA 通道，可在同一块卡上按业务并存。
+软件栈走标准内核路径：`yuannic.ko` 把网口注册为标准以太网设备，`yuanrdma.ko` 接入 `ib_core`，应用经 rdma-core 直接使用 verbs。以太网收发与 RDMA 共用同一块卡，RoCE 数据面在网卡内完成，不经主机协议栈。
 
 在硬件层，YuanNIC 具备面向高速互联的链路时序优化与协议卸载能力：线速报文处理、超低传输时延、400G 高速光口、可编程协议卸载、PFC 无损网络与 DCQCN 拥塞控制。400G 端口可配置为 1x400G / 1x200G / 1x100G / 1x40G，同一块卡既能插入全速骨干，也能降速接入既有网络或测试环境。
 
-主机侧同时支持 **X86_64** 与 **ARM_64** 两种架构，从 RTL、固件构建、内核驱动、用户态 provider 与 DPDK PMD 到仿真验证与上板测试工具链，构成一套完整的软硬件栈。
+主机侧同时支持 **X86_64** 与 **ARM_64** 两种架构，从 RTL、固件构建、内核驱动、用户态 provider 到仿真验证与上板测试工具链，构成一套完整的软硬件栈。
 
 > 本仓库是 YuanNIC 的开源工程，以 Apache-2.0 协议开放 RTL、驱动与工具源码。
 
@@ -43,17 +42,16 @@ YuanRDMA 是[垣易科技](http://www.yuangrid.com)（[YuanGrid](http://www.yuan
   - [3.2 通信控制路径](#32-通信控制路径)
 - [4 主要特性](#4-主要特性)
   - [4.1 RDMA 线速传输](#41-rdma-线速传输)
-  - [4.2 DPDK 线速转发](#42-dpdk-线速转发)
-  - [4.3 智能加速](#43-智能加速)
-  - [4.4 网络安全](#44-网络安全)
-  - [4.5 持续迭代](#45-持续迭代)
-  - [4.6 接口软件](#46-接口软件)
+  - [4.2 智能加速](#42-智能加速)
+  - [4.3 网络安全](#43-网络安全)
+  - [4.4 持续迭代](#44-持续迭代)
+  - [4.5 接口软件](#45-接口软件)
 - [5 资源规模](#5-资源规模)
 - [6 性能](#6-性能)
 - [7 支持的硬件](#7-支持的硬件)
 - [8 软件环境](#8-软件环境)
 - [9 快速开始](#9-快速开始)
-- [10 路线图](#10-路线图)
+- [10 重点功能与路线图](#10-重点功能与路线图)
 - [11 参与开发](#11-参与开发)
 - [12 许可证](#12-许可证)
 
@@ -116,50 +114,42 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 - **在线可调**：PFC 优先级、DSCP、ECN 门限、DCQCN 速率与计时器在线读写，无需重编固件。
 - **多速率端口**：1x400G / 1x200G / 1x100G / 1x40G 由固件配置选定，上层软件栈与 verbs 接口不变。
 
-### 4.2 DPDK 线速转发
-
-- `net_mcdma` 在用户态直接收送，不进内核协议栈，省掉中断、上下文切换与内存拷贝。
-- 队列直连 AXI MCDMA 硬件队列，大页内存作缓冲，400GbE 线速报文可按需取用与改写。
-- 与 RDMA 路径共用一块卡，转发、镜像、协议测试与损伤仿真各走各的软件栈。
-- 基于 DPDK 25.11.2，随仓库源码构建。
-
-### 4.3 智能加速
+### 4.2 智能加速
 
 - **卸载点**：MAC 分类与时间戳、流量管理整形、RoCE 组包与重传、DMA 搬运与写回，均可下移硬件。
 - **协议卸载**：TCP / UDP / RoCEv2 组包解析、ICRC 校验、checksum 计算由硬件完成。
 - **安全卸载**：加解密在硬件流水线完成，报文不落主机内存，密钥与算法由配置面下发。
-- **策略分流**：按五元组、DSCP、VLAN 或自定义字段分类，送 RDMA 引擎、netdev、DPDK 队列或丢弃。
+- **策略分流**：按五元组、DSCP、VLAN 或自定义字段分类，送 RDMA 引擎、netdev 或丢弃。
 - **拥塞与可靠性卸载**：PFC 门控、ECN 标记、DCQCN 限速、丢包检测与重传，不依赖内核定时器。
 - **可编程**：协议字段、拥塞算法、重传策略、整形参数在 RTL 与寄存器层开放，改策略只重编固件。
 - **可观测**：`yuancli` 管 PFC / DSCP / ECN / DCQCN 参数、寄存器计数器与卡死快照；`ynictrl` 管网卡管理。
 
-### 4.4 网络安全
+### 4.3 网络安全
 
-YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运算搬到硬件，形成「收发 → 解析 → 检测 → 处置」闭环。
+YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件，形成「收发 → 解析 → 检测 → 处置」闭环。
 
 - **线速解析**：多维字段分类、时间戳与流表匹配由硬件完成，覆盖 1 / 10 / 25 / 100 / 400 GE。
-- **快速转发**：多队列、零拷贝与负载分发，检测面与转发面同卡，命中后可在用户态丢弃、镜像或改写。
+- **快速转发**：多队列、零拷贝与负载分发，检测面与转发面同卡，命中后可丢弃、镜像或改写。
 - **检测与审计**：异常识别、规则过滤与旁路分析，实时拦截并留痕。
 - **密码与协议卸载**：国密、PQC、AES / RSA 与专用协议解析封装在硬件完成，报文不回主机内存。
 - **策略可配**：匹配字段、动作与规则表按业务裁剪，与网络策略同配置面管理。
 
 交付形态包括安全网关 / 防火墙、流量审计平台、DDoS 防护清洗与密码加速系统，覆盖政企、工业控制、数据中心与高速通信。
 
-### 4.5 持续迭代
+### 4.4 持续迭代
 
 - **固件在线升级**：镜像经板载 Active Serial x4 写入配置器件（产物 `.sof` / `.rpd` / `.jic`）；升级后 PCIe 重枚举、驱动重新加载，主机操作系统不重启，一条脚本串起烧写 → 重枚举 → 加载驱动 → 配网 → 自检。
 - **版本可回退**：镜像以版本号标识（网卡型号 `YN400GA7B041C`），多版本并存，回退即烧回旧镜像；升级只动配置器件，不向主机系统安装任何文件。
-- **分层独立升级**：固件、内核驱动（随 `uname -r` 编译）、用户态 provider 与 PMD 各自独立演进，改一层不必动另两层；加上参数在线读写，调参不重编固件、升级不重装系统。
+- **分层独立升级**：固件、内核驱动（随 `uname -r` 编译）、用户态 provider 各自独立演进，改一层不必动另两层；加上参数在线读写，调参不重编固件、升级不重装系统。
 - **问题可定位**：`yuancli` 与 `ynictrl` 读取寄存器与计数器、导出卡死现场快照，配合 perftest、`roce_perf_test.sh` 回归与硬件侧镜像抓包，故障可从现象追到寄存器状态，不必靠猜。
 - **与上层软件联动**：对内保持 `rdma_cm`、NCCL 与 perftest 的既有路径；对外经 `yuancli` / `ynictrl` 与配置面开放读写与操控，监控与策略可纳入既有运维体系。
 - **改动可验证**：RTL、驱动、provider、仿真台同仓；协议字段、拥塞算法、重传策略与队列整形的改动，从改代码、离线验证（cocotb 仿真台与编译前门禁）、出固件到上板回归是一条完整链路。
 
-### 4.6 接口软件
+### 4.5 接口软件
 
 - **主机接口**：PCIe Gen5 x16（R-tile）+ AXI MCDMA，doorbell、WQE 取指与 CQE 写回全硬件完成。
 - **内核驱动**：`yuannic.ko` 提供 netdev，`yuanrdma.ko` 接入 `ib_core` 提供 RDMA 设备。
 - **provider**：`libyuanrdma` 与 rdma-core v66 同源编译，与系统 DOCA 栈隔离共存。
-- **PMD**：`net_mcdma` 与内核路径共用硬件队列，可在同一块卡上并存。
 
 ## 5 资源规模
 
@@ -257,10 +247,9 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 <table width="100%" style="width:100%">
 <tr><th style="width:22%"><strong>项</strong></th><th style="width:18%"><strong>版本</strong></th><th style="width:60%"><strong>说明</strong></th></tr>
 <tr><td style="width:22%">操作系统</td><td style="width:18%">Ubuntu 22.04，内核 <code>5.15.0-203-generic</code></td><td style="width:60%">X86_64 / ARM_64 双架构；上板验证环境为 X86_64，驱动 vermagic 须与 <code>uname -r</code> 一致</td></tr>
-<tr><td style="width:22%">主机架构</td><td style="width:18%">X86_64、ARM_64</td><td style="width:60%">驱动、provider、DPDK PMD 与工具链均在两种架构上提供构建路径</td></tr>
+<tr><td style="width:22%">主机架构</td><td style="width:18%">X86_64、ARM_64</td><td style="width:60%">驱动、provider 与工具链均在两种架构上提供构建路径</td></tr>
 <tr><td style="width:22%">RDMA 用户态</td><td style="width:18%">rdma-core v66（随本仓库编译，PABI 65）</td><td style="width:60%">provider 与 rdma-core 同源编译，无稳定外部 ABI，须随架构重编</td></tr>
 <tr><td style="width:22%">系统 RDMA 栈</td><td style="width:18%">DOCA 3.5.0</td><td style="width:60%">与本栈隔离共存，无需卸载</td></tr>
-<tr><td style="width:22%">DPDK</td><td style="width:18%">25.11.2</td><td style="width:60%">用户态收包路径，PMD 为 <code>net_mcdma</code>；meson + ninja 构建</td></tr>
 <tr><td style="width:22%">CUDA</td><td style="width:18%">12.4</td><td style="width:60%">仅 NCCL / GPUDirect RDMA 场景需要（T4 = sm_75，<code>NVCC_GENCODE=compute_75,sm_75</code>）</td></tr>
 <tr><td style="width:22%">NCCL</td><td style="width:18%">2.22.3</td><td style="width:60%">源码编译，已验证兼容 2.19.3–2.22.3 区间</td></tr>
 <tr><td style="width:22%">nccl-tests</td><td style="width:18%">v2.21.1</td><td style="width:60%">NCCL 2.21 / 2.22 API 对应的测试集，<code>all_reduce_perf</code> 双机</td></tr>
@@ -268,7 +257,7 @@ YuanSec 以 FPGA 并行计算加 DPDK 转发为数据面，把检测与密码运
 <tr><td style="width:22%">仿真框架</td><td style="width:18%">cocotb 1.9.2 · cocotb-bus 0.3.0 · cocotbext-axi 0.1.28</td><td style="width:60%">台子按 cocotb 1.9 API 编写，不可随手升 2.x</td></tr>
 <tr><td style="width:22%">Python</td><td style="width:18%">3.10（Ubuntu 22.04 系统自带）</td><td style="width:60%">仿真台子与报文调试脚本</td></tr>
 <tr><td style="width:22%">编译器</td><td style="width:18%">gcc 11 / g++ 11</td><td style="width:60%">Ubuntu 22.04 默认版本，<code>5.15</code> 内核用它编译，<code>code/kernel</code> 直接 <code>make</code></td></tr>
-<tr><td style="width:22%">构建工具</td><td style="width:18%">cmake、meson、ninja、make、autoconf/flex/bison</td><td style="width:60%">provider 用 cmake，DPDK 用 meson + ninja</td></tr>
+<tr><td style="width:22%">构建工具</td><td style="width:18%">cmake、ninja、make、autoconf/flex/bison</td><td style="width:60%">rdma-core 与 provider 用 cmake + ninja，perftest 用 autotools</td></tr>
 <tr><td style="width:22%">FPGA 工具链</td><td style="width:18%">Quartus Prime Pro 26.1.1</td><td style="width:60%">仅出固件时需要</td></tr>
 </table>
 
@@ -299,32 +288,63 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
 [《YuanNIC-NH400-C 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)（另有 [docx 版](docs/manual/YuanNIC-NH400网卡使用手册.docx)）。
 板卡概览、FPGA 资源、全部引脚与 JTAG 接线见 [《YuanNIC-400G-C 板卡资源和引脚手册》](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx)。
 
-## 10 路线图
+## 10 重点功能与路线图
 
-已完成：
+### 10.1 重点功能
 
-- [x] RoCEv2 RC 引擎，与 ConnectX-7 双向 perftest 互通
-- [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平；RoCE 引擎保持 250 MHz，时序全部收敛
-- [x] PFC 按优先级门控
-- [x] QP 128 / CQ 64 / MTT 131072，DCQCN 覆盖 128 QP
-- [x] UD 传输上板功能验证
-- [x] 同卡环回 WRITE / SEND 无损：单 QP 264 Gb/s、4 QP 375 Gb/s
-- [x] RC 重传按 IBTA 规范（每个 PSN 缺口一个 NAK-SEQ，NAK-SEQ / 隐式 NAK / 超时共用 `retry_count`），与 ConnectX-7 互通验证
-- [x] RoCE 数据帧与 PAUSE / PFC 帧在网卡内过滤，不进 netdev
-- [x] RoCE CM 上板验证：`rping`、`ucmatose`（含多连接）、`rdma_server` / `rdma_client`、UD 的 `udaddy`、perftest `-R` 两个方向全部通过
-- [x] NCCL 双机：六类集合通信经 RoCE 传输，数据校验全部正确
-- [x] 1x400G / 1x200G / 1x100G / 1x40G 端口模式，X86_64 与 ARM_64 双架构软件栈
-- [x] GPUDirect RDMA 软件栈（`dma-buf` MR 注册），上板验证进行中
+`[x]` 为已完成，`[ ]` 为进行中或规划中。
 
-进行中与后续，三条主线：
-
-### 10.1 400G 性能优化与集合通信库
-
-单 QP 发送已达 353 Gb/s（线速 88%），与 4 QP 持平，是 MTU 1024 下端口有效载荷理论上限（约 370 Gb/s）的 95%，发送方向已由端口带宽封顶。下一步：DMA 读信用已用到约 94%，是继续提速前的下一道墙；加固 RoCE 引擎 250 MHz 时钟的时序余量；把单 QP 的优化延伸到 RDMA Read 与接收方向；同卡环回的 RDMA Read 目前约 31 Gb/s、靠重传恢复，下一步把环回准入扩展到读响应。在此基础上，把多 QP 下发的调度、拥塞反馈与重传收敛成可复用的通信原语，构建面向集合通信（AllReduce / AllGather / ReduceScatter）的通信库，让上层无需自己管理 QP 并行度。
+- **RDMA 传输（RoCEv2）**
+  - [x] RC：Write / Write with Immediate / Read / Send / Send with Immediate，PSN、ACK / NAK、重传、ICRC 全部硬件完成
+  - [x] UD：Send / Send with Immediate（带 DETH），上板功能验证通过
+  - [x] 重传按 IBTA 规范：每个 PSN 缺口一个 NAK-SEQ，NAK-SEQ / 隐式 NAK / 超时共用 `retry_count`，与 ConnectX-7 互通验证
+  - [x] 同卡环回 WRITE / SEND 无损：单 QP 264 Gb/s、4 QP 375 Gb/s
+  - [x] 资源规格：QP 128（可扩至 4096）/ CQ 64 / MTT 131072 / 单 MR 512 MiB
+  - [ ] 同卡环回 RDMA Read 无损（目前约 31 Gb/s，靠重传恢复）
+- **性能**
+  - [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶
+  - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 369 Gb/s
+  - [x] 时延（typical）：写 2.63–2.73 µs，发送 2.91 µs
+  - [x] RoCE 引擎 250 MHz，时序全部收敛
+  - [ ] 单 QP RDMA Read（约 86–93 Gb/s）与单 QP 接收（约 205 Gb/s）提速
+- **perftest 测试**
+  - [x] 原版 perftest 不改代码运行：`ib_write_bw` / `ib_read_bw` / `ib_send_bw` 及对应时延用例，两个方向
+  - [x] 多 QP（`-q`）、UD（`-c UD`）、rdma_cm 建链（`-R`）、GPU 显存（`--use_cuda_dmabuf`）
+  - [x] 一键测试：`roce_perf_test.sh`（RC 六项 × 两个方向，失败自动诊断）、`roce_func_test.sh`（多 QP、UD、CM 互通、本机环回、NCCL、GPUDirect）
+- **建链与互通**
+  - [x] 标准 rdma-core（v66）provider 与 verbs 接口，应用无需修改
+  - [x] RoCE CM：`rping`、`ucmatose`（含多连接）、`rdma_server` / `rdma_client`、UD 的 `udaddy`、perftest `-R`，两个方向全部通过
+  - [x] 本机环回 CM：客户端与服务端在同一块卡上也能经 `rdma_cm` 建链收发
+  - [x] 与 NVIDIA ConnectX-7 双向互通
+- **NCCL 集合通信**
+  - [x] NCCL 自带的 IB verbs 插件零改造运行（`NCCL_IB_HCA=yuanrdma0`）
+  - [x] 双机六类集合通信（AllReduce / AllGather / ReduceScatter / Broadcast / AllToAll / SendRecv）经 RoCE 传输，数据校验全部正确
+  - [x] 兼容 NCCL 2.19.3–2.22.3
+  - [ ] 面向集合通信的通信库：多 QP 调度、拥塞反馈与重传收敛成可复用原语，上层无需自己管理 QP 并行度
+- **GPUDirect RDMA**
+  - [x] `dma-buf` MR 注册（`ibv_reg_dmabuf_mr`），内核 5.12 及以上
+  - [x] perftest 直接收发 GPU 显存：write / read / send，两个方向
+  - [x] NCCL 本端 GDRDMA：网卡直接读写显存，六类集合通信数据校验正确
+- **KV-Cache 跨节点搬运**
+  - [x] 所需原语：RDMA Write / Write with Immediate / Read 直达 GPU 显存（`dma-buf`），单 MR 512 MiB，128 QP 并发
+  - [ ] P/D 分离推理中 KV Cache 传输框架的适配与上板验证
+- **无损网络与拥塞控制**
+  - [x] PFC 按优先级门控（IEEE 802.1Qbb）与 802.3x PAUSE
+  - [x] RoCE 数据帧与 PAUSE / PFC 帧在网卡内过滤，不进 netdev
+  - [x] DCQCN（RP / NP / CNP）覆盖 128 QP，参数全寄存器在线可调
+- **端口、平台与运维**
+  - [x] 1x400G / 1x200G / 1x100G / 1x40G 端口模式
+  - [x] PCIe Gen5 x16，X86_64 与 ARM_64 双架构软件栈
+  - [x] `yuancli`（参数配置、计数器、卡死快照）、`ynictrl`（固件在线升级）、`show_gids`、`ibstat`
 
 ### 10.2 扩大适配场景
 
-在已打通的 RoCE CM 与 NCCL 基础上：完成 GPUDirect RDMA（`dma-buf`）上板验证，让 NCCL 数据直达显存；完成 PFC 与 DCQCN 拥塞控制的上板验证；并覆盖更多实际负载形态：P/D 分离推理中的 KV Cache 跨节点搬运、训练侧的混合并行通信模式，以及多厂商网卡与交换机的互通矩阵。
+以现有能力为基础——标准 verbs 接口、RoCE CM、NCCL 六类集合通信、GPUDirect RDMA（`dma-buf`）、128 QP 与 PFC / DCQCN——把应用从双机验证扩展到真实的 AI 业务负载：
+
+- **AI 训练**：NCCL 从双机扩展到多机多卡，覆盖数据 / 张量 / 流水线并行与 MoE 专家并行（AllToAll 密集）的通信模式；在共享以太交换网上完成 PFC 与 DCQCN 的规模化上板验证，守住大规模集群的集合通信带宽。
+- **AI 推理**：面向 P/D 分离部署（如 vLLM、SGLang），把 prefill 节点生成的 KV Cache 经 GPUDirect RDMA 直接写入 decode 节点显存，省掉主机内存中转；适配主流 KV Cache 传输层（如 Mooncake Transfer Engine、NIXL），推理框架无需感知网卡差异。
+- **KV-Cache 池化与分层存储**：长上下文与多轮对话让 KV Cache 远超单卡显存，借助 RDMA Read / Write 与大 MR，把 KV Cache 卸载到远端 CPU 内存池或 NVMe-oF 存储、按需拉回显存，用网络带宽换显存容量。
+- **NCCL 与集合通信**：跟进 NCCL 新版本，支持每连接多 QP 与两端 GPUDirect；结合 10.1 中规划的集合通信库，优化 AllReduce / AllToAll 等热点集合；同时完善多厂商网卡与交换机的互通矩阵。
 
 ### 10.3 800G（2027 年目标）
 
