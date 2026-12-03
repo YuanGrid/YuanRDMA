@@ -1104,6 +1104,41 @@ axis_keep_pack #(
         .aresetn                            (mac_clk_rstn[1]            )
     );
 
+    // D2H 出口前再加一级 slice（u_d2h_pre_slice），qdma axis_fifo 输出级（g_rd_pipe.o_word）的装载使能只看它的寄存 ready，
+    // 到 MCDMA 的长线落在两级 slice 之间（寄存器到寄存器 + 本级装载逻辑）。B0133：uxx_gen_to_reg_slice filled →
+    // u9_qdma_top|u1_qdma_function|axis_fifo_u|g_rd_pipe.o_word −0.031（2 级、跨距）。多 1 拍，数据 / 帧边界 / 通道号不变。
+    wire                                    d2h_pre_valid, d2h_pre_eof, d2h_pre_ready;
+    wire [DATA_W-1:0]                       d2h_pre_data;
+    wire [6:0]                              d2h_pre_empty;
+    wire [11:0]                             d2h_pre_channel;
+    axi_stream_register_slice #(
+        .TDATA_W                            (DATA_W                         ),
+        .TKEEP_W                            (1                              ),
+        .TID_W                              (1                              ),
+        .TDEST_W                            (1                              ),
+        .TUSER_W                            (19                             ),
+        .MODE                               ("full"                         )
+    )u_d2h_pre_slice (
+        .s_axis_tvalid                      (d2h_st_valid_0_i               ),
+        .s_axis_tdata                       (d2h_st_data_0_i                ),
+        .s_axis_tkeep                       (1'b1                           ),
+        .s_axis_tlast                       (d2h_st_eof_0_i                 ),
+        .s_axis_tid                         (1'b0                           ),
+        .s_axis_tdest                       (1'b0                           ),
+        .s_axis_tuser                       ({d2h_st_empty_0_i, d2h_st_channel_0_i}),
+        .s_axis_tready                      (d2h_st_ready_0_o               ),
+        .m_axis_tvalid                      (d2h_pre_valid                  ),
+        .m_axis_tdata                       (d2h_pre_data                   ),
+        .m_axis_tkeep                       (                               ),
+        .m_axis_tlast                       (d2h_pre_eof                    ),
+        .m_axis_tid                         (                               ),
+        .m_axis_tdest                       (                               ),
+        .m_axis_tuser                       ({d2h_pre_empty, d2h_pre_channel}),
+        .m_axis_tready                      (d2h_pre_ready                  ),
+        .aclk                               (pcie_app_clk                   ),
+        .aresetn                            (pcie_rstn_d2h                  )
+    );
+
     axi_stream_register_slice #(
         .TDATA_W                            (DATA_W                         ),
         .TID_W                              (0                              ),
@@ -1111,14 +1146,14 @@ axis_keep_pack #(
         .TUSER_W                            (12                        ),
         .MODE                               ("full"                         )
     )uxx_gen_to_reg_slice (
-        .s_axis_tvalid                      (d2h_st_valid_0_i               ),
-        .s_axis_tdata                       (d2h_st_data_0_i  ),
-        .s_axis_tkeep                       (empty2tkeep(d2h_st_empty_0_i)  ),
-        .s_axis_tlast                       (d2h_st_eof_0_i                 ),
+        .s_axis_tvalid                      (d2h_pre_valid                  ),
+        .s_axis_tdata                       (d2h_pre_data                   ),
+        .s_axis_tkeep                       (empty2tkeep(d2h_pre_empty)     ),
+        .s_axis_tlast                       (d2h_pre_eof                    ),
         .s_axis_tid                         (                               ),
         .s_axis_tdest                       (                               ),
-        .s_axis_tuser                       (d2h_st_channel_0_i ),
-        .s_axis_tready                      (d2h_st_ready_0_o               ),
+        .s_axis_tuser                       (d2h_pre_channel                ),
+        .s_axis_tready                      (d2h_pre_ready                  ),
 
         .m_axis_tvalid                      (d2h_axi_st_tvalid                      ),
         .m_axis_tdata                       (d2h_axi_st_tdata                       ),

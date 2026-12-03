@@ -357,16 +357,24 @@ module roce_pcie_hub #(
     assign        w_in_ready = !w_skid_valid;
     wire          w_in_fire  = w_in_valid && w_in_ready;
     wire          w_out_fire = w_out_valid && bas_wready;
+    // w_skid_valid 单独按闭式写：次态 = w_out_valid & !bas_wready & (w_skid_valid | w_in_valid)，与下面分支写法逐状态相同
+    // （输出级空出来时备用级必空；被反压时备用级已满则保持、空则收入口）。本地项 w_skid_hold 先算好（keep），
+    // bas_wready（MCDMA 保留区里 W skid 的寄存器，跨区长线）只进最后一级。B0133：MCDMA aximm_w_skidbuf → w_skid_valid 3 级 −0.086。
+    (* keep *) wire   w_skid_hold = w_out_valid && (w_skid_valid || w_in_valid);
+    always @(posedge pcie_clk) begin
+        if (pcie_rst)
+            w_skid_valid <= 1'b0;
+        else
+            w_skid_valid <= w_skid_hold && !bas_wready;
+    end
     always @(posedge pcie_clk) begin
         if (pcie_rst) begin
             w_out_valid  <= 1'b0;
-            w_skid_valid <= 1'b0;
         end else if (w_out_fire || !w_out_valid) begin
             // 输出级下一拍空出来：优先搬备用级，其次直接收入口
             if (w_skid_valid) begin
                 w_out_data   <= w_skid_data;
                 w_out_valid  <= 1'b1;
-                w_skid_valid <= 1'b0;
             end else if (w_in_fire) begin
                 w_out_data  <= w_in_data;
                 w_out_valid <= 1'b1;
@@ -376,7 +384,6 @@ module roce_pcie_hub #(
         end else if (w_in_fire) begin
             // 输出级被反压，入口这一拍进备用级（w_in_ready=1 保证备用级此时是空的）
             w_skid_data  <= w_in_data;
-            w_skid_valid <= 1'b1;
         end
     end
 

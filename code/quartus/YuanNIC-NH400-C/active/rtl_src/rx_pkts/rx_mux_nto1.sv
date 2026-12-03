@@ -60,10 +60,27 @@ module rx_mux_nto1 #(
     // 共 2000 多位数据寄存器的装载使能，33 个端点 −0.043（1 级逻辑、跨 30 格）。现在模块内的选择 / 装载
     // 只看出口 slice 的寄存 ready（mo_tready，就在本模块旁），qdma 的 ready 只驱动出口 slice 自己，距离分成两段。
     reg                                     mo_tvalid;
-    reg     [DATA_W-1:0]                    mo_tdata;
+    wire    [DATA_W-1:0]                    mo_tdata;
     reg     [KEEP_W-1:0]                    mo_tkeep;
     reg                                     mo_tlast;
     wire                                    mo_tready;
+    // 出口三段（每路 u_out_slice、mo 数据寄存器、u_m_out_slice）按位切成 OSL 片，每片带一份控制寄存器复本，
+    // 宽数据的装载使能只扇出到本片 DATA_W/OSL 位。B0133 pld_clkout 这几组都是「一个控制寄存器 → 上千位装载使能」：
+    //   select → mo_tdata（72 端点 −0.108，3 级）、[*].u_out_slice filled → 本 slice 数据（48 端点 −0.090，1 级，走线 1.86 ns）；
+    //   B0131 同组 −0.126，B0132 能过是布局好签。
+    // 第 0 片就是原来的控制（select、mo_tvalid、u_out_slice[i] / u_m_out_slice 的 filled），状态机只看第 0 片；
+    // 第 k≥1 片的 select / mo_tvalid 复本与第 0 片同拍装同一个次态（dont_merge 防综合合并），各片 slice 的 filled
+    // 输入在数值上逐拍相同，所以各片状态逐拍相同。帧边界、顺序、丢帧、延迟都不变。
+    localparam int                          OSL = 4;
+    localparam int                          OSW = DATA_W / OSL;
+    reg     [RCV_NUM-1:0]                   select_nxt;
+    reg                                     mo_tvalid_nxt;
+    wire    [RCV_NUM-1:0]                   osl_vld  [OSL];     // 第 k 片各路 slice 的 m_valid（与 m_axis_fifo_valid 逐拍相同）
+    wire    [RCV_NUM-1:0]                   osl_rdy  [OSL];     // 第 k 片各路 slice 的 m_ready = 本片 select 复本 & 本片 mo_tready
+    wire    [RCV_NUM*OSW-1:0]               osl_dat  [OSL];     // 第 k 片各路 slice 的数据片
+    wire    [OSL-1:0]                       osl_mo_tready;      // 第 k 片出口 slice 的 s_ready（第 0 片 = mo_tready）
+    wire    [RCV_NUM-1:0]                   osl_sel  [OSL];     // 第 k 片的 select（第 0 片 = select）
+    wire    [OSL-1:0]                       osl_mo_tvalid;      // 第 k 片的 mo_tvalid（第 0 片 = mo_tvalid）
     wire    [RCV_NUM-1:0]                   m_axis_last;
     reg     [7:0]                           reg_wait_cnt;
     reg     [RCV_NUM-1:0]                   s_drop_fifo_wen;
@@ -245,26 +262,28 @@ module rx_mux_nto1 #(
             fir_info_reg <= m_info_fifo_rdata;
     end
 
-    always @(posedge m_clk ) begin
-        if(!m_rst_n)
-            select[0] <= 1'b0;
-        else if(m_info_fifo_ren & m_info_fifo_rdata[0] & ((|m_axis_last) | (select==2'b0)))
-            select[0] <= 1'b1;
+    // select 的次态单独算出（判断次序与改前两个 always 逐字相同），select 与各片复本同拍装入。
+    always @(*) begin
+        select_nxt = select;
+        if(m_info_fifo_ren & m_info_fifo_rdata[0] & ((|m_axis_last) | (select==2'b0)))
+            select_nxt[0] = 1'b1;
         else if(fir_info_reg_vld & (|m_axis_last) & (!sec_info_reg_vld))
-            select[0] <= 1'b1;
+            select_nxt[0] = 1'b1;
         else if(m_axis_last[0])
-            select[0] <= 1'b0;
+            select_nxt[0] = 1'b0;
+        if(m_info_fifo_ren & m_info_fifo_rdata==2'b10 & ((|m_axis_last) | (select==2'b0)))
+            select_nxt[1] = 1'b1;
+        else if(sec_info_reg_vld & (|m_axis_last))
+            select_nxt[1] = 1'b1;
+        else if(m_axis_last[1])
+            select_nxt[1] = 1'b0;
     end
 
     always @(posedge m_clk ) begin
         if(!m_rst_n)
-            select[1] <= 1'b0;
-        else if(m_info_fifo_ren & m_info_fifo_rdata==2'b10 & ((|m_axis_last) | (select==2'b0)))
-            select[1] <= 1'b1;
-        else if(sec_info_reg_vld & (|m_axis_last))
-            select[1] <= 1'b1;
-        else if(m_axis_last[1])
-            select[1] <= 1'b0;
+            select <= {RCV_NUM{1'b0}};
+        else
+            select <= select_nxt;
     end
 
     assign m_axis_fifo_ready[0] = select[0] & mo_tready;
@@ -273,53 +292,106 @@ module rx_mux_nto1 #(
     assign m_axis_last[0]   = m_axis_fifo_ready[0] & m_axis_fifo_valid[0] & m_axis_fifo_last[0];
     assign m_axis_last[1]   = m_axis_fifo_ready[1] & m_axis_fifo_valid[1] & m_axis_fifo_last[1];
 
-    always @(posedge m_clk ) begin
-        if(!m_rst_n)
-            mo_tvalid <= 1'b0;
-        else if((m_axis_fifo_ready[0] & m_axis_fifo_valid[0])||(m_axis_fifo_ready[1] & m_axis_fifo_valid[1]))
-            mo_tvalid <= 1'b1;
+    // mo_tvalid 的次态（判断次序与改前逐字相同），mo_tvalid 与各片复本同拍装入。
+    always @(*) begin
+        mo_tvalid_nxt = mo_tvalid;
+        if((m_axis_fifo_ready[0] & m_axis_fifo_valid[0])||(m_axis_fifo_ready[1] & m_axis_fifo_valid[1]))
+            mo_tvalid_nxt = 1'b1;
         else if(mo_tvalid & mo_tready)
-            mo_tvalid <= 1'b0;
+            mo_tvalid_nxt = 1'b0;
     end
 
     always @(posedge m_clk ) begin
+        if(!m_rst_n)
+            mo_tvalid <= 1'b0;
+        else
+            mo_tvalid <= mo_tvalid_nxt;
+    end
+
+    // 控制字段（keep / last）只在第 0 片，用第 0 片的 ready / valid，与改前相同。
+    always @(posedge m_clk ) begin
         if(m_axis_fifo_ready[0] & m_axis_fifo_valid[0])begin 
-            mo_tdata     <= m_axis_fifo_data[0];
             mo_tkeep     <= m_axis_fifo_keep[0];
             mo_tlast     <= m_axis_fifo_last[0];
         end else if(m_axis_fifo_ready[1] & m_axis_fifo_valid[1])begin 
-            mo_tdata     <= m_axis_fifo_data[1];
             mo_tkeep     <= m_axis_fifo_keep[1];
             mo_tlast     <= m_axis_fifo_last[1];
         end 
     end
-    axi_stream_register_slice #(
-        .TDATA_W                    (DATA_W                 ),
-        .TKEEP_W                    (1                      ),
-        .TID_W                      (1                      ),
-        .TDEST_W                    (1                      ),
-        .TUSER_W                    (KEEP_W                 ),
-        .MODE                       ("full"                 )
-    ) u_m_out_slice (
-        .s_axis_tvalid              (mo_tvalid              ),
-        .s_axis_tdata               (mo_tdata               ),
-        .s_axis_tkeep               (1'b1                   ),
-        .s_axis_tlast               (mo_tlast               ),
-        .s_axis_tid                 (1'b0                   ),
-        .s_axis_tdest               (1'b0                   ),
-        .s_axis_tuser               (mo_tkeep               ),
-        .s_axis_tready              (mo_tready              ),
-        .m_axis_tvalid              (m_axis_rx_tvalid       ),
-        .m_axis_tdata               (m_axis_rx_tdata        ),
-        .m_axis_tkeep               (                       ),
-        .m_axis_tlast               (m_axis_rx_tlast        ),
-        .m_axis_tid                 (                       ),
-        .m_axis_tdest               (                       ),
-        .m_axis_tuser               (m_axis_rx_tkeep        ),
-        .m_axis_tready              (m_axis_rx_tready       ),
-        .aclk                       (m_clk                  ),
-        .aresetn                    (m_rst_n                )
-    );
+
+    assign osl_sel[0]       = select;
+    assign osl_mo_tvalid[0] = mo_tvalid;
+    assign mo_tready        = osl_mo_tready[0];
+
+    generate
+        for (genvar k = 0; k < OSL; k = k + 1) begin : g_osl
+            if (k > 0) begin : g_dup
+                // 控制寄存器复本：与第 0 片同拍装同一个次态；dont_merge 防综合把它们并回一个。
+                (* dont_merge *) reg [RCV_NUM-1:0] sel_c;
+                (* dont_merge *) reg               mo_tvalid_c;
+                always @(posedge m_clk ) begin
+                    if(!m_rst_n) begin
+                        sel_c       <= {RCV_NUM{1'b0}};
+                        mo_tvalid_c <= 1'b0;
+                    end else begin
+                        sel_c       <= select_nxt;
+                        mo_tvalid_c <= mo_tvalid_nxt;
+                    end
+                end
+                assign osl_sel[k]       = sel_c;
+                assign osl_mo_tvalid[k] = mo_tvalid_c;
+            end
+
+            for (genvar i = 0; i < RCV_NUM; i = i + 1) begin : g_rdy
+                assign osl_rdy[k][i] = osl_sel[k][i] & osl_mo_tready[k];
+            end
+
+            // mo 数据片：装载条件与改前相同，只是 ready / valid 取本片的复本。
+            reg [OSW-1:0] mo_d;
+            always @(posedge m_clk ) begin
+                if(osl_rdy[k][0] & osl_vld[k][0])
+                    mo_d <= osl_dat[k][0*OSW +: OSW];
+                else if(osl_rdy[k][1] & osl_vld[k][1])
+                    mo_d <= osl_dat[k][1*OSW +: OSW];
+            end
+            assign mo_tdata[k*OSW +: OSW] = mo_d;
+
+            wire osl_m_tvalid, osl_m_tlast;
+            wire [KEEP_W-1:0] osl_m_tuser;
+            axi_stream_register_slice #(
+                .TDATA_W                    (OSW                    ),
+                .TKEEP_W                    (1                      ),
+                .TID_W                      (1                      ),
+                .TDEST_W                    (1                      ),
+                .TUSER_W                    (KEEP_W                 ),
+                .MODE                       ("full"                 )
+            ) u_m_out_slice (
+                .s_axis_tvalid              (osl_mo_tvalid[k]       ),
+                .s_axis_tdata               (mo_d                   ),
+                .s_axis_tkeep               (1'b1                   ),
+                .s_axis_tlast               ((k == 0) ? mo_tlast : 1'b0),
+                .s_axis_tid                 (1'b0                   ),
+                .s_axis_tdest               (1'b0                   ),
+                .s_axis_tuser               ((k == 0) ? mo_tkeep : {KEEP_W{1'b0}}),
+                .s_axis_tready              (osl_mo_tready[k]       ),
+                .m_axis_tvalid              (osl_m_tvalid           ),
+                .m_axis_tdata               (m_axis_rx_tdata[k*OSW +: OSW]),
+                .m_axis_tkeep               (                       ),
+                .m_axis_tlast               (osl_m_tlast            ),
+                .m_axis_tid                 (                       ),
+                .m_axis_tdest               (                       ),
+                .m_axis_tuser               (osl_m_tuser            ),
+                .m_axis_tready              (m_axis_rx_tready       ),
+                .aclk                       (m_clk                  ),
+                .aresetn                    (m_rst_n                )
+            );
+            if (k == 0) begin : g_ctl
+                assign m_axis_rx_tvalid = osl_m_tvalid;
+                assign m_axis_rx_tlast  = osl_m_tlast;
+                assign m_axis_rx_tkeep  = osl_m_tuser;
+            end
+        end
+    endgenerate
 /**********************************************************************************************/
 
     always @(posedge s_clk ) begin
@@ -393,32 +465,45 @@ module rx_mux_nto1 #(
                 .m_clk                      (m_clk                  )
             );
 
-            axi_stream_register_slice #(
-                .TDATA_W                    (DATA_W                 ),
-                .TID_W                      (1                      ),
-                .TDEST_W                    (1                      ),
-                .TUSER_W                    (KEEP_W                 ),
-                .MODE                       ("full"                 )
-            ) u_out_slice (
-                .s_axis_tvalid              (fifo_q_valid[i]        ),
-                .s_axis_tdata               (fifo_q_data[i]         ),
-                .s_axis_tkeep               (                       ),
-                .s_axis_tlast               (fifo_q_last[i]         ),
-                .s_axis_tid                 (1'b0                   ),
-                .s_axis_tdest               (1'b0                   ),
-                .s_axis_tuser               (fifo_q_keep[i]         ),
-                .s_axis_tready              (fifo_q_ready[i]        ),
-                .m_axis_tvalid              (m_axis_fifo_valid[i]   ),
-                .m_axis_tdata               (m_axis_fifo_data[i]    ),
-                .m_axis_tkeep               (                       ),
-                .m_axis_tlast               (m_axis_fifo_last[i]    ),
-                .m_axis_tid                 (                       ),
-                .m_axis_tdest               (                       ),
-                .m_axis_tuser               (m_axis_fifo_keep[i]    ),
-                .m_axis_tready              (m_axis_fifo_ready[i]   ),
-                .aclk                       (m_clk                  ),
-                .aresetn                    (m_rst_n                )
-            );
+            // 每路出口 slice 按位切 OSL 片；第 0 片的 valid / last / keep / s_ready 作控制（与改前同一个 slice 的口径），
+            // 第 k 片的 m_ready 取本片 select 复本 & 本片 mo_tready，数值与第 0 片逐拍相同，filled 状态逐拍相同。
+            for (genvar k = 0; k < OSL; k = k + 1) begin : g_lane_osl
+                wire                osl_s_ready, osl_m_last;
+                wire [KEEP_W-1:0]   osl_m_user;
+                axi_stream_register_slice #(
+                    .TDATA_W                    (OSW                    ),
+                    .TID_W                      (1                      ),
+                    .TDEST_W                    (1                      ),
+                    .TUSER_W                    (KEEP_W                 ),
+                    .MODE                       ("full"                 )
+                ) u_out_slice (
+                    .s_axis_tvalid              (fifo_q_valid[i]        ),
+                    .s_axis_tdata               (fifo_q_data[i][k*OSW +: OSW]),
+                    .s_axis_tkeep               (                       ),
+                    .s_axis_tlast               ((k == 0) ? fifo_q_last[i] : 1'b0),
+                    .s_axis_tid                 (1'b0                   ),
+                    .s_axis_tdest               (1'b0                   ),
+                    .s_axis_tuser               ((k == 0) ? fifo_q_keep[i] : {KEEP_W{1'b0}}),
+                    .s_axis_tready              (osl_s_ready            ),
+                    .m_axis_tvalid              (osl_vld[k][i]          ),
+                    .m_axis_tdata               (osl_dat[k][i*OSW +: OSW]),
+                    .m_axis_tkeep               (                       ),
+                    .m_axis_tlast               (osl_m_last             ),
+                    .m_axis_tid                 (                       ),
+                    .m_axis_tdest               (                       ),
+                    .m_axis_tuser               (osl_m_user             ),
+                    .m_axis_tready              (osl_rdy[k][i]          ),
+                    .aclk                       (m_clk                  ),
+                    .aresetn                    (m_rst_n                )
+                );
+                assign m_axis_fifo_data[i][k*OSW +: OSW] = osl_dat[k][i*OSW +: OSW];
+                if (k == 0) begin : g_ctl
+                    assign fifo_q_ready[i]      = osl_s_ready;
+                    assign m_axis_fifo_valid[i] = osl_vld[0][i];
+                    assign m_axis_fifo_last[i]  = osl_m_last;
+                    assign m_axis_fifo_keep[i]  = osl_m_user;
+                end
+            end
 
             sfifo  #(
                 .ALMOST_EMPTY               (6                      ),
