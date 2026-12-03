@@ -238,10 +238,22 @@ module roce_loopback #(
         .m_valid(a_valid), .m_ready(a_ready),
         .m_data(a_beat)
     );
+    // 环回出口两级 skid（u_skb 贴 FIFO、u_skb2 贴合流 / rx_demux）。FIFO 加深到 2048 后 103 个 M20K
+    // 铺在 4 列 × 29 行（B0133：X173～X196、Y68～Y96），读出到 rx_demux 入口约 80 格，B0133 一级 skid 被 retimer
+    // 拉回 M20K 旁，剩 2 级 LUT + 长线到 u_rx_demux|skid_data，−0.005。多一级只让环回帧晚 1 拍，线路帧不受影响。
+    wire           b0_valid, b0_ready;
+    wire [RXW-1:0] b0_beat;
     roce_skid #(.WIDTH(RXW)) u_skb (
         .clk(mac_clk), .rst(mac_rst),
         .s_valid(lbq_m_valid), .s_ready(lbq_m_ready),
         .s_data({lbq_m_last, (lbq_m_last ? keep_from_length(lbq_m_last_bytes) : {KEEP_W{1'b1}}), lbq_m_data}),
+        .m_valid(b0_valid), .m_ready(b0_ready),
+        .m_data(b0_beat)
+    );
+    roce_skid #(.WIDTH(RXW)) u_skb2 (
+        .clk(mac_clk), .rst(mac_rst),
+        .s_valid(b0_valid), .s_ready(b0_ready),
+        .s_data(b0_beat),
         .m_valid(b_valid), .m_ready(b_ready),
         .m_data(b_beat)
     );

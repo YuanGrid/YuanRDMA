@@ -44,12 +44,13 @@ module roce_pcie_hub #(
     localparam int S2M_RDATA   = 16, S2M_RRESP  = 1040;
 
     genvar gi;
-    wire [LANES-1:0] lane_awvalid, lane_wvalid, lane_wlast, lane_arvalid;
+    wire [LANES-1:0] lane_awvalid, lane_arvalid;
+    // W 每 lane 入口先过一级 roce_skid（gen_w_in，见下方 W skid buffer 处），hub 内的 W 选择 / 握手
+    // 只看这一级的输出（lw_valid / lw_last / lw_data），lane 的 WREADY 只取这一级的 s_ready（寄存器）。
+    wire [LANES-1:0] lw_valid, lw_last, lw_s_ready;
     generate
         for (gi = 0; gi < LANES; gi = gi + 1) begin : gen_valid
             assign lane_awvalid[gi] = lane_m2s_flat[gi*MW + M2S_AWVALID];
-            assign lane_wvalid[gi]  = lane_m2s_flat[gi*MW + M2S_WVALID];
-            assign lane_wlast[gi]   = lane_m2s_flat[gi*MW + M2S_WLAST];
             assign lane_arvalid[gi] = lane_m2s_flat[gi*MW + M2S_ARVALID];
         end
     endgenerate
@@ -140,9 +141,9 @@ module roce_pcie_hub #(
     // 扇出到两个 lane 的 u_w_fifo 出队逻辑，−0.168 ns。改为 2 深 skid buffer：lane 看到的
     // ready 只来自寄存器（!w_skid_valid），BAS 看到的 WVALID/WDATA 也来自寄存器。
     wire              w_open     = w_cur_valid;
-    wire              w_in_valid = w_open && lane_wvalid[w_sel];
+    wire              w_in_valid = w_open && lw_valid[w_sel];
     wire              w_in_ready;
-    wire              w_last_hs  = w_in_valid && w_in_ready && lane_wlast[w_sel];
+    wire              w_last_hs  = w_in_valid && w_in_ready && lw_last[w_sel];
 
     // 队列 → w_nxt → w_cur 两级预取。wq_deq 与 nxt_to_cur 互斥（前者要求 w_nxt 空，后者要求 w_nxt 满）。
     wire              wq_deq     = !wq_empty && !w_nxt_valid;
@@ -321,14 +322,36 @@ module roce_pcie_hub #(
     end
 
     // ---------------------------------------------------------------- bas_m2s
-    wire [MW-1:0] m2s_w  = lane_m2s_flat[w_sel    * MW +: MW];
     wire [MW-1:0] m2s_ar = lane_m2s_flat[ar_grant * MW +: MW];
 
     // W skid buffer：{WLAST, WSTRB, WDATA} = 1 + 128 + 1024 位，两级（输出级 + 备用级）。
     // w_in_ready 只取寄存器 w_skid_valid，切断 bas_wready → lane FIFO 的组合路径。
     // W 次序不变（FIFO），W 顺序 FIFO 的出队在入口侧 WLAST 握手时发生，与 AW 无关。
     localparam int WB = 1 + 128 + 1024;
-    wire [WB-1:0] w_in_data = {m2s_w[`BAS_M2S_WLAST], m2s_w[`BAS_M2S_WSTRB], m2s_w[`BAS_M2S_WDATA]};
+
+    // W 每 lane 入口 skid。B0133 pld_clkout 的 W 违例（w_cur → w_cur −0.106、w_cur → lane u_dma −0.087、
+    // w_cur → lane u_w_fifo 输出级 −0.030、u_w_fifo → w_cur −0.020）都是同一个环：w_cur 选 4 个 lane 的
+    // u_w_fifo 输出（各在自己 lane 旁，B0133 四个 lane 的 u_dma 散在 X176～X227、Y236～Y304）→ w_last_hs → w_cur，
+    // 同时 w_cur 组合出各 lane 的 WREADY 回到远处的 FIFO 出队。B0131 同组 196 端点 −0.116。
+    // 现在环只在 hub 本地（w_cur ↔ 各 skid 的 main 级），lane 那边只看 skid 的 s_ready（= !skid_valid）。
+    // 代价：W 每拍多 1 拍延迟，吞吐不变（skid 每拍进出各一拍），W 次序 / 归属 / WLAST 语义不变；约 4 × 2 × 1153 个寄存器。
+    wire [LANES*WB-1:0] lw_data_flat;
+    generate
+        for (gi = 0; gi < LANES; gi = gi + 1) begin : gen_w_in
+            wire [MW-1:0] lm = lane_m2s_flat[gi*MW +: MW];
+            wire [WB-1:0] lw_d;
+            roce_skid #(.WIDTH(WB)) u_w_in (
+                .clk(pcie_clk), .rst(pcie_rst),
+                .s_valid(lm[M2S_WVALID]), .s_ready(lw_s_ready[gi]),
+                .s_data({lm[`BAS_M2S_WLAST], lm[`BAS_M2S_WSTRB], lm[`BAS_M2S_WDATA]}),
+                .m_valid(lw_valid[gi]), .m_ready(w_in_ready && w_open && (w_sel == LANE_W'(gi))),
+                .m_data(lw_d)
+            );
+            assign lw_data_flat[gi*WB +: WB] = lw_d;
+            assign lw_last[gi] = lw_d[WB-1];
+        end
+    endgenerate
+    wire [WB-1:0] w_in_data = lw_data_flat[w_sel * WB +: WB];
     reg           w_out_valid, w_skid_valid;
     reg  [WB-1:0] w_out_data, w_skid_data;
     assign        w_in_ready = !w_skid_valid;
@@ -469,7 +492,7 @@ module roce_pcie_hub #(
             end
             // AWREADY 与 ARREADY 一样取 skid 的入口握手（B6418），与 bas_awready 无组合关系。
             assign lane_s2m_flat[B + S2M_AWREADY] = aw_in_fire && (aw_grant == LANE_W'(gi));
-            assign lane_s2m_flat[B + S2M_WREADY]  = w_in_ready  && w_open    && (w_sel  == LANE_W'(gi));
+            assign lane_s2m_flat[B + S2M_WREADY]  = lw_s_ready[gi]; // 只取入口 skid 的 s_ready（寄存器）
             assign lane_s2m_flat[B + S2M_BVALID]  = b_valid_q;
             assign lane_s2m_flat[B + S2M_BID   +: 4]    = b_id_q;
             assign lane_s2m_flat[B + S2M_BRESP +: 2]    = b_resp_q;

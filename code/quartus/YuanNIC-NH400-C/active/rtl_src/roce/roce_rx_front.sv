@@ -190,20 +190,30 @@ module roce_rx_front #(
             // 原实现一律按 MAX_BEATS(64) 预留 72 拍，而 1 KB 帧实际只占 9 拍，白占 55 拍，
             // 使可用深度从 495 掉到 440（门限之外的那 55 拍永远用不上）。
             // 帧长在第 0 拍就能读到：IPv4 total length 在字节 16..17，加 14 字节以太网头即帧长。
-            wire [15:0] sop_ip_total_length = {stage0_data[16*8 +: 8], stage0_data[17*8 +: 8]};
-            wire [16:0] sop_frame_bytes      = {1'b0, sop_ip_total_length} + 17'd14;
+            // 帧长 → 拍数 → 预留量这串算术（两段加法 + 夹取 + 选择）改在 stage0 寄存器**之前**算，
+            // 结果随 stage0_data 同拍寄存（stage0_reserve / stage0_beat_limit），值与改前逐拍相同、不加拍。
+            // B0133 tx_clkout 最差 −0.016 / −0.002 就是这条链：data_concat 输出 → stage0 → 本段算术 → 与占用比较 →
+            // drop_event → 计数器，retimer 报 Insufficient Registers，把 stage0 与 drop_event 都挪进了算术中间。
+            wire [15:0] in_ip_total_length  = {rx_data[lane*1024 + 16*8 +: 8], rx_data[lane*1024 + 17*8 +: 8]};
+            wire [16:0] in_frame_bytes      = {1'b0, in_ip_total_length} + 17'd14;
             // 拍数 = ceil(frame_bytes / 128)，夹在 [1, MAX_BEATS]
-            wire [9:0]  sop_frame_beats_raw  = 10'((sop_frame_bytes + 17'd127) >> 7);
-            wire [9:0]  sop_frame_beats      = (sop_frame_beats_raw == 10'd0)                  ? 10'd1 :
-                                               (sop_frame_beats_raw > 10'(MAX_BEATS))          ? 10'(MAX_BEATS) :
-                                                                                                 sop_frame_beats_raw;
+            wire [9:0]  in_frame_beats_raw  = 10'((in_frame_bytes + 17'd127) >> 7);
+            wire [9:0]  in_frame_beats      = (in_frame_beats_raw == 10'd0)                  ? 10'd1 :
+                                              (in_frame_beats_raw > 10'(MAX_BEATS))          ? 10'(MAX_BEATS) :
+                                                                                               in_frame_beats_raw;
             // 只有帧长 >= 128 B 才用精确值：更短的帧可能被 MAC 补齐到以太网最小帧，
             // 按 IP 长度截断会切掉补齐字节、ICRC 必然失败。短帧继续按 MAX_BEATS 预留。
-            // 注意这两个值是从 stage0_data 组合出来的，只在 SOP 那拍有效（帧中途 stage0_data
-            // 已换成别的拍），所以接受判决用组合值、帧中途的截断判决用 SOP 锁存值（见下）。
-            wire        sop_len_trusted      = (sop_frame_bytes >= 17'd128);
-            wire [9:0]  sop_reserve          = sop_len_trusted ? sop_frame_beats : 10'(MAX_BEATS);
-            wire [6:0]  sop_beat_limit_next  = sop_len_trusted ? sop_frame_beats[6:0] : 7'(MAX_BEATS);
+            wire        in_len_trusted      = (in_frame_bytes >= 17'd128);
+            reg  [9:0]  stage0_reserve;
+            reg  [6:0]  stage0_beat_limit;
+            always @(posedge mac_clk) begin
+                stage0_reserve    <= in_len_trusted ? in_frame_beats : 10'(MAX_BEATS);
+                stage0_beat_limit <= in_len_trusted ? in_frame_beats[6:0] : 7'(MAX_BEATS);
+            end
+            // 注意这两个值与 stage0_data 同拍，只在 SOP 那拍有效（帧中途 stage0_data 已换成别的拍），
+            // 所以接受判决用这一拍的值、帧中途的截断判决用 SOP 锁存值（见下）。
+            wire [9:0]  sop_reserve          = stage0_reserve;
+            wire [6:0]  sop_beat_limit_next  = stage0_beat_limit;
 
             reg  [9:0] staging_occupancy;
             wire       staging_pop;
@@ -444,8 +454,13 @@ module roce_rx_front #(
 
             roce_gray_cnt u_icrc_error_counter (.source_clk(mac_clk), .source_rst(mac_rst_stat),
                 .source_increment(result_valid && result_ready && !result_ok), .dest_clk(clk), .dest_count(lane_icrc_error_count[lane]));
+            // 计数器入口再寄存一拍（drop_event_q）。drop_event → 32 位二进制加一 → 格雷码这一段与上面的接受判决
+            // 同在一条重定时链里，链尾是跨域格雷码（不可挪），多给一个寄存器 retimer 才有得分。
+            // 只是统计计数晚 1 拍加，lane_drop（给 roce_pfc，要与 frame_prio 同拍）仍用 drop_event，不动。
+            reg drop_event_q;
+            always @(posedge mac_clk) drop_event_q <= drop_event;
             roce_gray_cnt u_drop_counter (.source_clk(mac_clk), .source_rst(mac_rst_stat),
-                .source_increment(drop_event), .dest_clk(clk), .dest_count(lane_drop_count[lane]));
+                .source_increment(drop_event_q), .dest_clk(clk), .dest_count(lane_drop_count[lane]));
         end
     endgenerate
 

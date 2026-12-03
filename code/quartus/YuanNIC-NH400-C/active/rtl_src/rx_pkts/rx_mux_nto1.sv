@@ -82,6 +82,19 @@ module rx_mux_nto1 #(
     wire                                    m_info_fifo_empty;
     reg                                     m_info_fifo_pempty;
     wire    [8:0]                           m_info_fifo_rcnt;
+    // u0_data_fifo（1024×2 MLAB showahead DCFIFO）与选择状态机之间加 2 深预取，状态机看到的
+    // 队头 / 空标志全部来自寄存器。改前 rdptr_g → 32 个 MLAB 读口 → 32:1 读 mux（3 级）→ 状态机 → select，
+    // 再由 select 扇出到约 3000 个装载使能；rdptr_g 带 DCFIFO 的 SDC 例外与 aclr、不能重定时，
+    // retimer 只能把 select 往两头挪（B0133 推进 C4 hyper-register，偏斜 −0.47～−0.54 ns），两段都 −0.1～−0.15。
+    // 现在 MLAB 读出只进预取寄存器（一段），状态机 → select 另起一段。
+    wire    [1:0]                           info_raw_q;          // DCFIFO showahead 队头
+    wire                                    info_raw_empty;
+    reg     [1:0]                           info_pf_filled;      // 00 空 / 01 一项 / 11 两项（同 axi_stream_register_slice full 模式）
+    reg     [1:0]                           info_pf_d0, info_pf_d1;
+    reg     [2:0]                           info_pf_rst_sync;    // rst_n（s_clk 域）同步到 m_clk：预取级随 DCFIFO 一起清
+    wire                                    info_pf_rst = info_pf_rst_sync[2];
+    wire                                    info_raw_rd = !info_pf_rst && !info_pf_filled[1] && !info_raw_empty;
+    wire                                    info_pf_pop = m_info_fifo_ren && info_pf_filled[0];
     reg                                     pkt_select_done;
     reg     [1:0]                           fir_info_reg;
     reg                                     fir_info_reg_vld;
@@ -146,8 +159,43 @@ module rx_mux_nto1 #(
     end
 
     /*******************************************m_clk******************************************************/
+    // 预取：语义等同「showahead FIFO 多 1 拍空→非空延迟」，状态机逻辑一字未改。
+    //   * 预取级只在 rst_n（与 DCFIFO 的 aclr 同源）时清，**不随 m_rst_n 清**：改前 m_rst_n 只复位状态机、
+    //     DCFIFO 里的条目保留，与数据 FIFO 对齐；若这里随 m_rst_n 清掉 1～2 条，info 就比数据少，合并级从此错帧。
+    //   * 状态机在空时发 ren（改前 DCFIFO underflow_checking 忽略）这里同样忽略（info_pf_pop 带 filled[0]）。
+    //   * pempty 口径不变：「已知存量 ≥ 7」= DCFIFO rdusedw + 预取级项数（改前只有前者，预取后这 1～2 项要补上）。
     always @(posedge m_clk ) begin
-        if(m_info_fifo_rcnt > 9'd6)
+        info_pf_rst_sync <= {info_pf_rst_sync[1:0], ~rst_n};
+    end
+
+    always @(posedge m_clk ) begin
+        if (info_pf_rst)
+            info_pf_filled <= 2'b00;
+        else begin
+            case (info_pf_filled)
+                2'b00: if (info_raw_rd) info_pf_filled <= 2'b01;
+                2'b01: begin
+                    if (info_raw_rd && !info_pf_pop)      info_pf_filled <= 2'b11;
+                    else if (!info_raw_rd && info_pf_pop) info_pf_filled <= 2'b00;
+                end
+                2'b11: if (info_pf_pop) info_pf_filled <= 2'b01;
+                default: info_pf_filled <= 2'b00;
+            endcase
+        end
+    end
+
+    always @(posedge m_clk ) begin
+        if (!info_pf_filled[0] || info_pf_pop)
+            info_pf_d0 <= info_pf_filled[1] ? info_pf_d1 : info_raw_q;
+        if (!info_pf_filled[1])
+            info_pf_d1 <= info_raw_q;
+    end
+
+    assign m_info_fifo_rdata = info_pf_d0;
+    assign m_info_fifo_empty = !info_pf_filled[0];
+
+    always @(posedge m_clk ) begin
+        if(({1'b0, m_info_fifo_rcnt} + {8'd0, info_pf_filled[1], info_pf_filled[0] & ~info_pf_filled[1]}) > 10'd6)
             m_info_fifo_pempty <= 1'b0;
         else  
             m_info_fifo_pempty <= 1'b1;
@@ -410,9 +458,9 @@ module rx_mux_nto1 #(
         .wrpfull                            (s_info_fifo_afull  ),
         .wrusedw                            (),
         .rdclk                              (m_clk              ),
-        .rdreq                              (m_info_fifo_ren    ),
-        .q                                  (m_info_fifo_rdata  ),
-        .rdempty                            (m_info_fifo_empty  ),
+        .rdreq                              (info_raw_rd        ),
+        .q                                  (info_raw_q         ),
+        .rdempty                            (info_raw_empty     ),
         .rdusedw                            (m_info_fifo_rcnt   )
     );
 
