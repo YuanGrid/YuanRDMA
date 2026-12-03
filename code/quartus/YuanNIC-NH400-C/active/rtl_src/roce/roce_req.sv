@@ -163,11 +163,17 @@ module roce_req
     // 全局总线（qp_state_i / qp_state_change / qp_set_error / event_rx_cnp_qp）仍是 QP_NUM 位。
     reg  [LANE_QPS-1:0] qp_set_error_l;      // 本 lane 的置错 one-hot（S4）
     reg  [LANE_QPS-1:0] event_rx_cnp_qp_l;    // 本 lane 收到 CNP 的 QP one-hot（S4）
+    // 主状态机处理某 QP 期间主机改了它的状态（proc_abort_q，见主状态机前的说明），这次处理的
+    //   结论作废，置错也不能再送给 roce_tbl——否则主机刚写的 RESET 会被下一拍的置错改回 ERR。
+    //   qp_set_error_l 只在判定那拍对当前 QP 置位、下一拍才出端口：proc_abort_q 覆盖到判定那拍为止的
+    //   状态变化，同拍的 qp_state_change[go]（主机前一拍写表）在这里逐位挡。两个都是寄存器，一级与门。
+    reg  proc_abort_q;
     genvar go;
     generate
         for (go = 0; go < QP_NUM; go = go + 1) begin : gen_global_out
             if (go % (1 << LANE_BITS) == LANE_ID) begin : gen_mine
-                assign qp_set_error[go]    = qp_set_error_l[go >> LANE_BITS];
+                assign qp_set_error[go]    = qp_set_error_l[go >> LANE_BITS] && !proc_abort_q &&
+                                             !qp_state_change[go];
                 assign event_rx_cnp_qp[go] = event_rx_cnp_qp_l[go >> LANE_BITS];
             end else begin : gen_other
                 assign qp_set_error[go]    = 1'b0;
@@ -708,8 +714,15 @@ module roce_req
             localparam int GLOBAL_QP = (qp_gen << LANE_BITS) | LANE_ID;
             wire [4:0] timeout_exponent = qp_timeout_i[GLOBAL_QP*5 +: 5];
             wire [4:0] timeout_exponent_clamped = (timeout_exponent > 5'd20) ? 5'd20 : timeout_exponent;
+            // 已出错（local_error）的 QP 不再跑重传定时器。改前重试耗尽那条分支只写错误 CQE、置
+            //   local_error，unacked_psn != next_psn 与 qp_timer 都不动，timer_expired 一直为 1：IDLE 每 9 拍
+            //   派发一次超时 → WALK → retry_left == 0 → 再写一条 status 12 的 CQE 并置错，无流量时以
+            //   250 MHz / 9 ≈ 2780 万条/s 写 CQE（板上 CQ_OVERFLOW 约 2860 万/s），同 lane 的发送与其它 QP
+            //   的超时全被它饿住（IDLE 里超时优先于发送）。定向台子 test/sim/req_err_flush 场景 S1/S2。
+            //   这里只是最后那个与门多一个寄存器输入，不加级。
             assign timer_expired[qp_gen] = (timeout_exponent != 5'd0) && (qp_unacked_psn[qp_gen] != qp_next_psn[qp_gen]) &&
-                              (qp_timer[qp_gen] >= (21'd1 << timeout_exponent_clamped)) && !qp_rnr_waiting[qp_gen];
+                              (qp_timer[qp_gen] >= (21'd1 << timeout_exponent_clamped)) && !qp_rnr_waiting[qp_gen] &&
+                              !qp_local_error[qp_gen];
             assign rnr_expired[qp_gen] = qp_rnr_waiting[qp_gen] && (qp_rnr_countdown[qp_gen] == 18'd0) && !rnr_load[qp_gen];
         end
     endgenerate
@@ -1101,7 +1114,48 @@ module roce_req
     // 填缓存时：同一 WQE 的范围校验结果沿用，换了 WQE 就要重新校验。
     wire             xc_same_wqe = xc_valid && (xc_qp == qp_lidx) && (xc_index == tx_index);
 
+    // ------------------------------------------------------------ 处理中被主机改状态
+    // 主状态机从 REQ_LOAD 读出某 QP 的每 QP 状态到工作副本，到 REQ_WRITE_BACK 再写回。期间主机若改了这个
+    //   QP 的状态（destroy_qp / modify_qp 写 QPC，qp_state_change 打一拍、每 QP 状态清零），改前的写回会把
+    //   清零前的工作副本（local_error / recovering / PSN / retry_left …）原样写回去，QP 带着旧状态「复活」；
+    //   这次处理里产生的 CQE 与置错也会落在主机已经 RESET / ERR 的 QP 上。板上完成风暴「重载驱动停不下来」
+    //   就是这样：风暴期间状态机每 9 拍有 7 拍在处理那个 QP，destroy_qp 的 RESET 几乎必然落在窗口里被写回覆盖。
+    // 做法：proc_abort_q 记「这一轮处理开始后（REQ_LOAD 那拍起）当前 QP 有过状态变化」，回 IDLE 清零。置位后：
+    //   * REQ_WRITE_BACK 不写回每 QP 状态（保留清零后的值）；写回同拍到的变化由清零块排在 case 之后保证清零优先；
+    //   * REQ_CQE 不再拉 cqe_valid、直接走 cqe_return_state（roce_cq 的输入级只在 valid&&ready 时锁存，撤 valid 无副作用）；
+    //   * qp_set_error 端口被挡（见文件开头 gen_global_out）。
+    //   RX 包的 payload 照常排空、done 照常给，READ RESP 的数据写回照常走完，不影响 RX 流水。
+    // 判据只用寄存器：qp_state_change 本 lane 切片（one-hot，主机一次只写一个 QP）编码成 5 位与 qp_lidx 比较，
+    //   结果只进 proc_abort_q 这一个触发器；主状态机与端口只看 proc_abort_q。
+    wire [LANE_QPS-1:0] qsc_lane;
+    genvar qsc_gen;
+    generate
+        for (qsc_gen = 0; qsc_gen < LANE_QPS; qsc_gen = qsc_gen + 1) begin : gen_qsc_lane
+            assign qsc_lane[qsc_gen] = qp_state_change[(qsc_gen << LANE_BITS) | LANE_ID];
+        end
+    endgenerate
+    logic [QP_LW-1:0] qsc_enc;
+    always_comb begin
+        qsc_enc = '0;
+        for (int i = 0; i < LANE_QPS; i++)
+            if (qsc_lane[i]) qsc_enc = qsc_enc | QP_LW'(i);
+    end
     always @(posedge clk) begin
+        if (rst || (state == REQ_IDLE))
+            proc_abort_q <= 1'b0;
+        else if ((|qsc_lane) && (qsc_enc == qp_lidx))
+            proc_abort_q <= 1'b1;
+    end
+
+    // 写回使能（块内阻塞中间量，不是寄存器）：REQ_WRITE_BACK 且本轮没被主机改状态时为 1。
+    // 每 QP 阵列的写回与「主机改状态清零」在主状态机块末尾的同一个循环里按「清零 > 写回」逐项二选一，
+    // 每个元素每拍只有一处非阻塞赋值。不能写成「case 里写回、case 后再清零」靠语句先后定胜负：
+    // 实测 Verilator 5.032 对同一非打包数组元素的两处非阻塞赋值不保证按源码顺序提交，
+    // 三个分支合起来的 roce_req 上实测写回盖掉了清零（retry_left 留成 6）。
+    logic wb_go;
+
+    always @(posedge clk) begin
+        wb_go = 1'b0;
         rx_header_ready         <= 1'b0;
         done            <= 1'b0;
         qp_set_error_l          <= '0;
@@ -1116,21 +1170,6 @@ module roce_req
         event_retransmit_timeout <= 1'b0;
         event_retransmit_nak     <= 1'b0;
         rtx_epoch_valid          <= 1'b0;     // B6461：只在 REQ_RESTART 那拍拉高
-        // S4：只遍历本 lane 的 32 项；全局号 (lq<<LANE_BITS)|LANE_ID 是常量表达式，
-        // 对 qp_state_change / qp_state_i 的访问仍为静态切片。
-        for (int lq = 0; lq < LANE_QPS; lq++)
-            if (qp_state_change[(lq << LANE_BITS) | LANE_ID]) begin
-                if (qp_state_i[((lq << LANE_BITS) | LANE_ID)*3 +: 3] <= QPS_INIT) begin
-                    qp_tx_index[lq] <= 16'd0; qp_unacked_index[lq] <= 16'd0; qp_tx_offset[lq] <= 32'd0; qp_tx_started[lq] <= 1'b0;
-                    qp_reads_outstanding[lq] <= 5'd0; qp_ack_counter[lq] <= 6'd0; qp_local_error[lq] <= 1'b0; qp_rnr_waiting[lq] <= 1'b0; qp_recovering[lq] <= 1'b0;
-                    rto_hold_q[lq] <= 1'b0; qp_recover_psn[lq] <= qpc_sq_psn(qpc_last_write);
-                end
-                // S3：qp_state_change 只由主机写 QPC 产生、一次一个 QP，与 qpc_last_write 同拍有效
-                qp_next_psn[lq] <= qpc_sq_psn(qpc_last_write);
-                qp_unacked_psn[lq] <= qpc_sq_psn(qpc_last_write);
-                qp_retry_left[lq]  <= qpc_retry(qpc_last_write);
-                qp_rnr_retry_left[lq]  <= qpc_rnr_rty(qpc_last_write);
-            end
         tx_writeback_d <= !rst && (state == REQ_WRITE_BACK);
         if (!rst && ctx_pending && ctx_ready) begin
             qp_context[511:3] <= qpc_rd0_data;
@@ -1687,7 +1726,12 @@ module roce_req
                     state <= REQ_WRITE_BACK;
             end
             // ---------------- CQE
-            REQ_CQE: begin
+            REQ_CQE: if (proc_abort_q) begin
+                // 本轮处理期间主机改了这个 QP 的状态，这条 CQE 作废（见「处理中被主机改状态」）。
+                cqe_valid     <= 1'b0;
+                state         <= cqe_return_state;
+                payload_drain <= (cqe_return_state == REQ_DRAIN);
+            end else begin
                 cqe_valid <= 1'b1;
                 cqe_cq_index    <= qpc_scq(qp_context);
                 cqe_data   <= {96'd0,                              // dw5..dw7 = 0（只有 UD 接收带 IPv4 信息）
@@ -1711,17 +1755,40 @@ module roce_req
                     state <= REQ_DRAIN;
                     payload_drain <= 1'b1;
                 end else begin
-                    qp_tx_index[qp_lidx]   <= tx_index;   qp_unacked_index[qp_lidx]  <= unacked_index;  qp_next_psn[qp_lidx] <= next_psn; qp_unacked_psn[qp_lidx] <= unacked_psn;
-                    qp_tx_offset[qp_lidx]  <= tx_offset;  qp_tx_started[qp_lidx] <= tx_started; qp_retry_left[qp_lidx]  <= retry_left;  qp_rnr_retry_left[qp_lidx]  <= rnr_retry_left;
-                    qp_reads_outstanding[qp_lidx]  <= reads_outstanding;  qp_ack_counter[qp_lidx] <= ack_counter; qp_local_error[qp_lidx] <= local_error; qp_rnr_waiting[qp_lidx] <= rnr_waiting;
-                    qp_recovering[qp_lidx] <= recovering;
-                    rto_hold_q[qp_lidx] <= rto_hold; qp_recover_psn[qp_lidx] <= recover_psn;
+                    // 每 QP 状态的写回在块末尾的循环里做（与主机改状态的清零逐项二选一，见 wb_go 的说明）。
+                    // 本轮处理期间主机改过这个 QP 的状态 → 不写回（清零后的值保留）。
+                    wb_go = !proc_abort_q;
                     done <= handling_rx;
                     state   <= REQ_IDLE;
                 end
             end
             default: state <= REQ_IDLE;
         endcase
+        // 每 QP 状态：主机改状态的清零 > REQ_WRITE_BACK 写回，逐项二选一（每个元素每拍只有这一处非阻塞赋值）。
+        // S4：只遍历本 lane 的 32 项；全局号 (lq<<LANE_BITS)|LANE_ID 是常量表达式，对 qp_state_change / qp_state_i
+        // 的访问仍为静态切片；写回的选通 (qp_lidx == lq) 与原来 qp_X[qp_lidx] <= … 推断出的译码相同。
+        // 原来清零在 case 之前、写回在 case 里，同拍写同一 QP 时写回覆盖清零；更早到达的变化由 proc_abort_q
+        // 挡住写回（wb_go = 0）。D 端仍是「清零值 / 写回值 / 保持」三选一，选路级数不变。
+        if (!rst)
+            for (int lq = 0; lq < LANE_QPS; lq++)
+                if (qp_state_change[(lq << LANE_BITS) | LANE_ID]) begin
+                    if (qp_state_i[((lq << LANE_BITS) | LANE_ID)*3 +: 3] <= QPS_INIT) begin
+                        qp_tx_index[lq] <= 16'd0; qp_unacked_index[lq] <= 16'd0; qp_tx_offset[lq] <= 32'd0; qp_tx_started[lq] <= 1'b0;
+                        qp_reads_outstanding[lq] <= 5'd0; qp_ack_counter[lq] <= 6'd0; qp_local_error[lq] <= 1'b0; qp_rnr_waiting[lq] <= 1'b0; qp_recovering[lq] <= 1'b0;
+                        rto_hold_q[lq] <= 1'b0; qp_recover_psn[lq] <= qpc_sq_psn(qpc_last_write);
+                    end
+                    // S3：qp_state_change 只由主机写 QPC 产生、一次一个 QP，与 qpc_last_write 同拍有效
+                    qp_next_psn[lq] <= qpc_sq_psn(qpc_last_write);
+                    qp_unacked_psn[lq] <= qpc_sq_psn(qpc_last_write);
+                    qp_retry_left[lq]  <= qpc_retry(qpc_last_write);
+                    qp_rnr_retry_left[lq]  <= qpc_rnr_rty(qpc_last_write);
+                end else if (wb_go && (qp_lidx == QP_LW'(lq))) begin
+                    qp_tx_index[lq]   <= tx_index;   qp_unacked_index[lq]  <= unacked_index;  qp_next_psn[lq] <= next_psn; qp_unacked_psn[lq] <= unacked_psn;
+                    qp_tx_offset[lq]  <= tx_offset;  qp_tx_started[lq] <= tx_started; qp_retry_left[lq]  <= retry_left;  qp_rnr_retry_left[lq]  <= rnr_retry_left;
+                    qp_reads_outstanding[lq]  <= reads_outstanding;  qp_ack_counter[lq] <= ack_counter; qp_local_error[lq] <= local_error; qp_rnr_waiting[lq] <= rnr_waiting;
+                    qp_recovering[lq] <= recovering;
+                    rto_hold_q[lq] <= rto_hold; qp_recover_psn[lq] <= recover_psn;
+                end
         // 发送页缓存作废（放在最后：与同拍的填缓存冲突时作废优先）。复位同样清空。
         if (rst || xc_inval) begin
             xc_valid    <= 1'b0;
