@@ -285,9 +285,19 @@ module stream_mark_rocev2 #(parameter DATA_WIDTH = 1024,
         end
     end
 
+    // B0131：d2_mark_data 的装载条件同样提前一级寄存（d1_mark_hit_q）。原写法 m_axis_tready（= u82 的 filled）之后
+    // 还要过一级包计数比较（B0127 pld_clkout 2 级逻辑、21 个端点 −0.012）。d1_packet_cnt / d1_mark_pos /
+    // d1_tuser_stamp_en 都是 m_axis_tready 时由 packet_cnt / d0_mark_pos / d0_tuser_stamp_en 装入，与本寄存器锁步，逐拍等价。
+    reg d1_mark_hit_q = 1'b0;   // == (d1_packet_cnt == d1_mark_pos[13:7]) && d1_tuser_stamp_en
     always@(posedge axis_aclk)
     begin
-        if(m_axis_tready == 1'b1 && d1_packet_cnt == d1_mark_pos[13:7] && d1_tuser_stamp_en == 1'b1) begin //128B per beat
+        if(m_axis_tready == 1'b1)
+            d1_mark_hit_q <= (packet_cnt == d0_mark_pos[13:7]) && d0_tuser_stamp_en == 1'b1;
+    end
+
+    always@(posedge axis_aclk)
+    begin
+        if(m_axis_tready == 1'b1 && d1_mark_hit_q) begin //128B per beat
            d2_mark_data <= swap_endian_w96({time_stamp,32'd0});
         end
         if(m_axis_tready == 1'b1)begin
@@ -318,154 +328,44 @@ module stream_mark_rocev2 #(parameter DATA_WIDTH = 1024,
     end
 
 
+    // B0131：d4 级的 128 路位置选择改成两级移位流水。
+    // B0130 pld_clkout：d3_hit_q / m_axis_tready → case(d3_mark_pos[6:0]) 128 选 1 → d4_tdata，3 级逻辑、−0.042。
+    // 原 case 逐条展开后恰好是 d4 = (mark << 8p) | (tdata 的低 8p 位)，截到 1024 位（p = d3_mark_pos[6:0]，
+    // 位置 117~127 的高位截断、溢出到下一拍由 d3 级的 case 处理，不变）。
+    // 拆成两级，各级都在 m_axis_tready 时与 d3_mark_data / d3_mark_pos 锁步装载（输入取 d2 级，与它们同拍前移）：
+    //   d3_ins_fine = {56'd0, mark} << 8*p[2:0]      （152 位，每位 = p[2:0] + 至多 8 个 mark 位，2 级逻辑）
+    //   d3_byte_lt[b] = (b < p)                      （128 位，每位 7 输入比较，2 级逻辑）
+    //   d4 = hit ? ({872'd0, d3_ins_fine} << 64*p[6:3]) | (d3_tdata & 字节掩码) : d3_tdata
+    //        （每位 = hit、p[6:3]、至多 3 个 ins 位、tdata 位、掩码位，2 级逻辑）
+    // 寄存器都无复位、初值 0，与 d3_mark_data / d3_mark_pos 的初值 0 对应（f(0,0) = 0），任何时刻
+    // d3_ins_fine == {56'd0, d3_mark_data} << 8*d3_mark_pos[2:0]、d3_byte_lt[b] == (b < d3_mark_pos[6:0])。
+    // 改前 / 改后逐拍等价由 test/sim/stream_mark_equiv 验证（冻结的改前实现随机激励并排比较）。
+    reg [151:0] d3_ins_fine = 152'd0;
+    reg [127:0] d3_byte_lt  = 128'd0;
+    integer     bi;
     always@(posedge axis_aclk)
     begin
-        if(m_axis_tready == 1'b1 && d3_hit_q) begin
-            case(d3_mark_pos[6:0])
-                7'd0  : d4_tdata <= {512'd0,416'd0, d3_mark_data[95:0]               };
-                7'd1  : d4_tdata <= {512'd0,408'd0, d3_mark_data[95:0],d3_tdata[7:0] };
-                7'd2  : d4_tdata <= {512'd0,400'd0, d3_mark_data[95:0],d3_tdata[15:0]};
-                7'd3  : d4_tdata <= {512'd0,392'd0, d3_mark_data[95:0],d3_tdata[23:0]};
-                7'd4  : d4_tdata <= {512'd0,384'd0, d3_mark_data[95:0],d3_tdata[31:0]};
-                7'd5  : d4_tdata <= {512'd0,376'd0, d3_mark_data[95:0],d3_tdata[39:0]};
-                7'd6  : d4_tdata <= {512'd0,368'd0, d3_mark_data[95:0],d3_tdata[47:0]};
-                7'd7  : d4_tdata <= {512'd0,360'd0, d3_mark_data[95:0],d3_tdata[55:0]};
-                7'd8  : d4_tdata <= {512'd0,352'd0, d3_mark_data[95:0],d3_tdata[63:0]};
-                7'd9  : d4_tdata <= {512'd0,344'd0, d3_mark_data[95:0],d3_tdata[71:0]};
+        if(m_axis_tready == 1'b1) begin
+            d3_ins_fine <= {56'd0, d2_mark_data} << {d2_mark_pos[2:0], 3'b000};
+            for (bi = 0; bi < 128; bi = bi + 1)
+                d3_byte_lt[bi] <= (bi < d2_mark_pos[6:0]);
+        end
+    end
 
-                7'd10 : d4_tdata <= {512'd0,336'd0, d3_mark_data[95:0],d3_tdata[79:0]};
-                7'd11 : d4_tdata <= {512'd0,328'd0, d3_mark_data[95:0],d3_tdata[87:0]};
-                7'd12 : d4_tdata <= {512'd0,320'd0, d3_mark_data[95:0],d3_tdata[95:0]};
-                7'd13 : d4_tdata <= {512'd0,312'd0, d3_mark_data[95:0],d3_tdata[103:0]};
-                7'd14 : d4_tdata <= {512'd0,304'd0, d3_mark_data[95:0],d3_tdata[111:0]};
-                7'd15 : d4_tdata <= {512'd0,296'd0, d3_mark_data[95:0],d3_tdata[119:0]};
-                7'd16 : d4_tdata <= {512'd0,288'd0, d3_mark_data[95:0],d3_tdata[127:0]};
-                7'd17 : d4_tdata <= {512'd0,280'd0, d3_mark_data[95:0],d3_tdata[135:0]};
-                7'd18 : d4_tdata <= {512'd0,272'd0, d3_mark_data[95:0],d3_tdata[143:0]};
-                7'd19 : d4_tdata <= {512'd0,264'd0, d3_mark_data[95:0],d3_tdata[151:0]};
+    wire [1023:0] d3_ins_full = {872'd0, d3_ins_fine} << {d3_mark_pos[6:3], 6'b000000};
+    wire [1023:0] d3_low_mask;
+    genvar gb;
+    generate
+        for (gb = 0; gb < 128; gb = gb + 1) begin : g_low_mask
+            assign d3_low_mask[8*gb +: 8] = {8{d3_byte_lt[gb]}};
+        end
+    endgenerate
 
-                7'd20 : d4_tdata <= {512'd0,256'd0, d3_mark_data[95:0],d3_tdata[159:0]};
-                7'd21 : d4_tdata <= {512'd0,248'd0, d3_mark_data[95:0],d3_tdata[167:0]};
-                7'd22 : d4_tdata <= {512'd0,240'd0, d3_mark_data[95:0],d3_tdata[175:0]};
-                7'd23 : d4_tdata <= {512'd0,232'd0, d3_mark_data[95:0],d3_tdata[183:0]};
-                7'd24 : d4_tdata <= {512'd0,224'd0, d3_mark_data[95:0],d3_tdata[191:0]};
-                7'd25 : d4_tdata <= {512'd0,216'd0, d3_mark_data[95:0],d3_tdata[199:0]};
-                7'd26 : d4_tdata <= {512'd0,208'd0, d3_mark_data[95:0],d3_tdata[207:0]};
-                7'd27 : d4_tdata <= {512'd0,200'd0, d3_mark_data[95:0],d3_tdata[215:0]};
-                7'd28 : d4_tdata <= {512'd0,192'd0, d3_mark_data[95:0],d3_tdata[223:0]};
-                7'd29 : d4_tdata <= {512'd0,184'd0, d3_mark_data[95:0],d3_tdata[231:0]};
-
-                7'd30 : d4_tdata <= {512'd0,176'd0, d3_mark_data[95:0],d3_tdata[239:0]};
-                7'd31 : d4_tdata <= {512'd0,168'd0, d3_mark_data[95:0],d3_tdata[247:0]};
-                7'd32 : d4_tdata <= {512'd0,160'd0, d3_mark_data[95:0],d3_tdata[255:0]};
-                7'd33 : d4_tdata <= {512'd0,152'd0, d3_mark_data[95:0],d3_tdata[263:0]};
-                7'd34 : d4_tdata <= {512'd0,144'd0, d3_mark_data[95:0],d3_tdata[271:0]};
-                7'd35 : d4_tdata <= {512'd0,136'd0, d3_mark_data[95:0],d3_tdata[279:0]};
-                7'd36 : d4_tdata <= {512'd0,128'd0, d3_mark_data[95:0],d3_tdata[287:0]};
-                7'd37 : d4_tdata <= {512'd0,120'd0, d3_mark_data[95:0],d3_tdata[295:0]};
-                7'd38 : d4_tdata <= {512'd0,112'd0, d3_mark_data[95:0],d3_tdata[303:0]};
-                7'd39 : d4_tdata <= {512'd0,104'd0, d3_mark_data[95:0],d3_tdata[311:0]};
-
-                7'd40 : d4_tdata <= {512'd0,96'd0,  d3_mark_data[95:0],d3_tdata[319:0]};
-                7'd41 : d4_tdata <= {512'd0,88'd0,  d3_mark_data[95:0],d3_tdata[327:0]};
-                7'd42 : d4_tdata <= {512'd0,80'd0,  d3_mark_data[95:0],d3_tdata[335:0]};
-                7'd43 : d4_tdata <= {512'd0,72'd0,  d3_mark_data[95:0],d3_tdata[343:0]};
-                7'd44 : d4_tdata <= {512'd0,64'd0,  d3_mark_data[95:0],d3_tdata[351:0]};
-                7'd45 : d4_tdata <= {512'd0,56'd0,  d3_mark_data[95:0],d3_tdata[359:0]};
-                7'd46 : d4_tdata <= {512'd0,48'd0,  d3_mark_data[95:0],d3_tdata[367:0]};
-                7'd47 : d4_tdata <= {512'd0,40'd0,  d3_mark_data[95:0],d3_tdata[375:0]};
-                7'd48 : d4_tdata <= {512'd0,32'd0,  d3_mark_data[95:0],d3_tdata[383:0]};
-                7'd49 : d4_tdata <= {512'd0,24'd0,  d3_mark_data[95:0],d3_tdata[391:0]};
-
-                7'd50 : d4_tdata <= {512'd0,16'd0,  d3_mark_data[95:0],d3_tdata[399:0]};
-                7'd51 : d4_tdata <= {512'd0,8'd0,   d3_mark_data[95:0],d3_tdata[407:0]};
-                7'd52 : d4_tdata <= {512'd0,        d3_mark_data[95:0], d3_tdata[415:0]};
-                7'd53 : d4_tdata <= {504'd0,        d3_mark_data[95:0], d3_tdata[423:0]};
-                7'd54 : d4_tdata <= {496'd0,        d3_mark_data[95:0], d3_tdata[431:0]};
-                7'd55 : d4_tdata <= {488'd0,        d3_mark_data[95:0], d3_tdata[439:0]};
-                7'd56 : d4_tdata <= {480'd0,        d3_mark_data[95:0], d3_tdata[447:0]};
-                7'd57 : d4_tdata <= {472'd0,        d3_mark_data[95:0], d3_tdata[455:0]};
-                7'd58 : d4_tdata <= {464'd0,        d3_mark_data[95:0], d3_tdata[463:0]};
-                7'd59 : d4_tdata <= {456'd0,        d3_mark_data[95:0], d3_tdata[471:0]};
-
-                7'd60 : d4_tdata <= {448'd0,        d3_mark_data[95:0], d3_tdata[479:0]};
-                7'd61 : d4_tdata <= {440'd0,        d3_mark_data[95:0], d3_tdata[487:0]};
-                7'd62 : d4_tdata <= {432'd0,        d3_mark_data[95:0], d3_tdata[495:0]};
-                7'd63 : d4_tdata <= {424'd0,        d3_mark_data[95:0],  d3_tdata[503:0]};
-                7'd64 : d4_tdata <= {416'd0,        d3_mark_data[95:0],  d3_tdata[511:0]};
-                7'd65 : d4_tdata <= {408'd0,        d3_mark_data[95:0],  d3_tdata[519:0]};
-                7'd66 : d4_tdata <= {400'd0,        d3_mark_data[95:0],  d3_tdata[527:0]};
-                7'd67 : d4_tdata <= {392'd0,        d3_mark_data[95:0],  d3_tdata[535:0]};
-                7'd68 : d4_tdata <= {384'd0,        d3_mark_data[95:0],  d3_tdata[543:0]};
-                7'd69 : d4_tdata <= {376'd0,        d3_mark_data[95:0],  d3_tdata[551:0]};
-
-                7'd70 : d4_tdata <= {368'd0,        d3_mark_data[95:0],  d3_tdata[559:0]};
-                7'd71 : d4_tdata <= {360'd0,        d3_mark_data[95:0],  d3_tdata[567:0]};
-                7'd72 : d4_tdata <= {352'd0,        d3_mark_data[95:0],  d3_tdata[575:0]};
-                7'd73 : d4_tdata <= {344'd0,        d3_mark_data[95:0],  d3_tdata[583:0]};
-                7'd74 : d4_tdata <= {336'd0,        d3_mark_data[95:0],  d3_tdata[591:0]};
-                7'd75 : d4_tdata <= {328'd0,        d3_mark_data[95:0],  d3_tdata[599:0]};
-                7'd76 : d4_tdata <= {320'd0,        d3_mark_data[95:0],  d3_tdata[607:0]};
-                7'd77 : d4_tdata <= {312'd0,        d3_mark_data[95:0],  d3_tdata[615:0]};
-                7'd78 : d4_tdata <= {304'd0,        d3_mark_data[95:0],  d3_tdata[623:0]};
-                7'd79 : d4_tdata <= {296'd0,        d3_mark_data[95:0],  d3_tdata[631:0]};
-
-                7'd80 : d4_tdata <= {288'd0,        d3_mark_data[95:0],  d3_tdata[639:0]};
-                7'd81 : d4_tdata <= {280'd0,        d3_mark_data[95:0],  d3_tdata[647:0]};
-                7'd82 : d4_tdata <= {272'd0,        d3_mark_data[95:0],  d3_tdata[655:0]};
-                7'd83 : d4_tdata <= {264'd0,        d3_mark_data[95:0],  d3_tdata[663:0]};
-                7'd84 : d4_tdata <= {256'd0,        d3_mark_data[95:0],  d3_tdata[671:0]};
-                7'd85 : d4_tdata <= {248'd0,        d3_mark_data[95:0],  d3_tdata[679:0]};
-                7'd86 : d4_tdata <= {240'd0,        d3_mark_data[95:0],  d3_tdata[687:0]};
-                7'd87 : d4_tdata <= {232'd0,        d3_mark_data[95:0],  d3_tdata[695:0]};
-                7'd88 : d4_tdata <= {224'd0,        d3_mark_data[95:0],  d3_tdata[703:0]};
-                7'd89 : d4_tdata <= {216'd0,        d3_mark_data[95:0],  d3_tdata[711:0]};
-
-                7'd90 : d4_tdata <= {208'd0,        d3_mark_data[95:0],  d3_tdata[719:0]};
-                7'd91 : d4_tdata <= {200'd0,        d3_mark_data[95:0],  d3_tdata[727:0]};
-                7'd92 : d4_tdata <= {192'd0,        d3_mark_data[95:0],  d3_tdata[735:0]};
-                7'd93 : d4_tdata <= {184'd0,        d3_mark_data[95:0],  d3_tdata[743:0]};
-                7'd94 : d4_tdata <= {176'd0,        d3_mark_data[95:0],  d3_tdata[751:0]};
-                7'd95 : d4_tdata <= {168'd0,        d3_mark_data[95:0],  d3_tdata[759:0]};
-                7'd96 : d4_tdata <= {160'd0,        d3_mark_data[95:0],  d3_tdata[767:0]};
-                7'd97 : d4_tdata <= {152'd0,        d3_mark_data[95:0],  d3_tdata[775:0]};
-                7'd98 : d4_tdata <= {144'd0,        d3_mark_data[95:0],  d3_tdata[783:0]};
-                7'd99 : d4_tdata <= {136'd0,        d3_mark_data[95:0],  d3_tdata[791:0]};
-
-                7'd100: d4_tdata <= {128'd0,        d3_mark_data[95:0],  d3_tdata[799:0]};
-                7'd101 : d4_tdata <= {120'd0,        d3_mark_data[95:0],  d3_tdata[807:0]};
-                7'd102 : d4_tdata <= {112'd0,        d3_mark_data[95:0],  d3_tdata[815:0]};
-                7'd103 : d4_tdata <= {104'd0,        d3_mark_data[95:0],  d3_tdata[823:0]};
-                7'd104 : d4_tdata <= {96'd0,        d3_mark_data[95:0],  d3_tdata[831:0]};
-                7'd105 : d4_tdata <= {88'd0,        d3_mark_data[95:0],  d3_tdata[839:0]};
-                7'd106 : d4_tdata <= {80'd0,        d3_mark_data[95:0],  d3_tdata[847:0]};
-                7'd107 : d4_tdata <= {72'd0,        d3_mark_data[95:0],  d3_tdata[855:0]};
-                7'd108 : d4_tdata <= {64'd0,        d3_mark_data[95:0],  d3_tdata[863:0]};
-                7'd109 : d4_tdata <= {56'd0,        d3_mark_data[95:0],  d3_tdata[871:0]};
-
-                7'd110: d4_tdata <= {48'd0,        d3_mark_data[95:0],  d3_tdata[879:0]};
-                7'd111 : d4_tdata <= {40'd0,        d3_mark_data[95:0],  d3_tdata[887:0]};
-                7'd112 : d4_tdata <= {32'd0,        d3_mark_data[95:0],  d3_tdata[895:0]};
-                7'd113 : d4_tdata <= {24'd0,        d3_mark_data[95:0],  d3_tdata[903:0]};
-                7'd114 : d4_tdata <= {16'd0,        d3_mark_data[95:0],  d3_tdata[911:0]};
-                7'd115 : d4_tdata <= {8'd0,        d3_mark_data[95:0],  d3_tdata[919:0]};
-                7'd116 : d4_tdata <= {             d3_mark_data[95:0],  d3_tdata[927:0]};
-                7'd117 : d4_tdata <= {             d3_mark_data[87:0],  d3_tdata[935:0]};
-                7'd118 : d4_tdata <= {             d3_mark_data[79:0],  d3_tdata[943:0]};
-                7'd119 : d4_tdata <= {             d3_mark_data[71:0],  d3_tdata[951:0]};
-
-                7'd120 : d4_tdata <= {             d3_mark_data[63:0],  d3_tdata[959:0]};
-                7'd121 : d4_tdata <= {             d3_mark_data[55:0],  d3_tdata[967:0]};
-                7'd122 : d4_tdata <= {             d3_mark_data[47:0],  d3_tdata[975:0]};
-                7'd123 : d4_tdata <= {             d3_mark_data[39:0],  d3_tdata[983:0]};
-                7'd124 : d4_tdata <= {             d3_mark_data[31:0],  d3_tdata[991:0]};
-                7'd125 : d4_tdata <= {             d3_mark_data[23:0],  d3_tdata[999:0]};
-                7'd126 : d4_tdata <= {             d3_mark_data[15:0],  d3_tdata[1007:0]};
-                7'd127 : d4_tdata <= {             d3_mark_data[7:0],  d3_tdata[1015:0]};
-
-                default : d4_tdata <= d3_tdata;
-            endcase
-        end else if(m_axis_tready == 1'b1)
+    always@(posedge axis_aclk)
+    begin
+        if(m_axis_tready == 1'b1 && d3_hit_q)
+            d4_tdata <= d3_ins_full | (d3_tdata & d3_low_mask);
+        else if(m_axis_tready == 1'b1)
             d4_tdata <= d3_tdata;
     end
 

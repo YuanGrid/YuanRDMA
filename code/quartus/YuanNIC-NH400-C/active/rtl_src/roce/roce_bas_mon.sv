@@ -48,29 +48,47 @@ module roce_bas_mon (
     // 第二级算握手脉冲，再进计数器。B6417 只有一级（直接 valid && ready），Hyper-Retiming 把这级
     // 寄存器挪到 MCDMA 旁边（i22~C8_X217_Y179），计数器的进位链就挂在跨芯片的走线上，
     // u_cnt_w 29 个端点 −0.117、b_hs −0.068（roce-optimization-log §44.7）。监视通路晚一拍无所谓。
-    reg awvalid_q, awready_q, wvalid_q, wready_q, wlast_q, bvalid_q, bready_q;
-    reg arvalid_q, arready_q, rvalid_q, rready_q, rlast_q;
-    reg [1:0] bresp_q, rresp_q;
+    //
+    // B0131：采样后再打两级（tap_q2 / tap_q3），握手脉冲进计数器前再隔一级（*_hs_d）。
+    // B0130 pld_clkout：本模块被 Fitter 放在 CSR 旁（X276~324），而抽头在 MCDMA 那一侧，
+    // MCDMA → rlast_q 跨 70 格、rlast_q → event_pcie 跨 88~129 格，event_pcie[9]（与 r_last_hs 输入相同被合并）→
+    // u_cnt_r 进位链 −0.018；Hyper-Retimer 的关键链也是这条（retime 报告 Insufficient Registers）。
+    // 新加的级都不复位、不带使能，可被重定时挪到走线上。全是观测量，晚 3 拍不改变任何判据。
+    wire [15:0] tap = {awvalid, awready, wvalid, wready, wlast, bvalid, bready, bresp,
+                       arvalid, arready, rvalid, rready, rlast, rresp};
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [15:0] tap_q1, tap_q2, tap_q3;
     always @(posedge pcie_clk) begin
-        awvalid_q <= awvalid;  awready_q <= awready;
-        wvalid_q  <= wvalid;   wready_q  <= wready;   wlast_q <= wlast;
-        bvalid_q  <= bvalid;   bready_q  <= bready;   bresp_q <= bresp;
-        arvalid_q <= arvalid;  arready_q <= arready;
-        rvalid_q  <= rvalid;   rready_q  <= rready;   rlast_q <= rlast;   rresp_q <= rresp;
+        tap_q1 <= tap;
+        tap_q2 <= tap_q1;
+        tap_q3 <= tap_q2;
     end
+    // 以下名字沿用原第一级（*_q），现在取自第三级
+    wire       awvalid_q = tap_q3[15], awready_q = tap_q3[14];
+    wire       wvalid_q  = tap_q3[13], wready_q  = tap_q3[12], wlast_q = tap_q3[11];
+    wire       bvalid_q  = tap_q3[10], bready_q  = tap_q3[9];
+    wire [1:0] bresp_q   = tap_q3[8:7];
+    wire       arvalid_q = tap_q3[6],  arready_q = tap_q3[5];
+    wire       rvalid_q  = tap_q3[4],  rready_q  = tap_q3[3], rlast_q = tap_q3[2];
+    wire [1:0] rresp_q   = tap_q3[1:0];
     reg aw_hs, w_last_hs, b_hs, ar_hs, r_last_hs;
+    reg aw_hs_d, w_last_hs_d, b_hs_d, ar_hs_d, r_last_hs_d;
     always @(posedge pcie_clk) begin
         aw_hs     <= awvalid_q && awready_q;
         w_last_hs <= wvalid_q && wready_q && wlast_q;
         b_hs      <= bvalid_q && bready_q;
         ar_hs     <= arvalid_q && arready_q;
         r_last_hs <= rvalid_q && rready_q && rlast_q;
+        aw_hs_d     <= aw_hs;
+        w_last_hs_d <= w_last_hs;
+        b_hs_d      <= b_hs;
+        ar_hs_d     <= ar_hs;
+        r_last_hs_d <= r_last_hs;
     end
-    roce_gray_cnt u_cnt_aw (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(aw_hs),     .dest_clk(clk), .dest_count(count_aw));
-    roce_gray_cnt u_cnt_w  (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(w_last_hs), .dest_clk(clk), .dest_count(count_w_last));
-    roce_gray_cnt u_cnt_b  (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(b_hs),      .dest_clk(clk), .dest_count(count_b));
-    roce_gray_cnt u_cnt_ar (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(ar_hs),     .dest_clk(clk), .dest_count(count_ar));
-    roce_gray_cnt u_cnt_r  (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(r_last_hs), .dest_clk(clk), .dest_count(count_r_last));
+    roce_gray_cnt u_cnt_aw (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(aw_hs_d),     .dest_clk(clk), .dest_count(count_aw));
+    roce_gray_cnt u_cnt_w  (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(w_last_hs_d), .dest_clk(clk), .dest_count(count_w_last));
+    roce_gray_cnt u_cnt_b  (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(b_hs_d),      .dest_clk(clk), .dest_count(count_b));
+    roce_gray_cnt u_cnt_ar (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(ar_hs_d),     .dest_clk(clk), .dest_count(count_ar));
+    roce_gray_cnt u_cnt_r  (.source_clk(pcie_clk), .source_rst(pcie_rst), .source_increment(r_last_hs_d), .dest_clk(clk), .dest_count(count_r_last));
 
     // sticky / live 的源在 pcie_clk 域只做寄存，全部电平信号，core 域两级同步后再累积
     reg [10:0] event_pcie;

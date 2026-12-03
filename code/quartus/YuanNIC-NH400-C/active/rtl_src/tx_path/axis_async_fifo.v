@@ -40,6 +40,13 @@ module axis_async_fifo #
     // use output FIFO
     // When set, the RAM read enable and pipeline clock enables are removed
     parameter OUTPUT_FIFO_ENABLE = 0,
+    // B0131：输出 FIFO 两侧的额外流水级数（只在 OUTPUT_FIFO_ENABLE=1 时生效，0 = 原结构逐位不变）。
+    // 前向：RAM 流水出口 → OUTPUT_PIPE 级无使能寄存器（valid 同步复位、数据不复位）→ 输出 FIFO 写口；
+    // 反馈：输出 FIFO 半满 → OUTPUT_PIPE 级寄存器 → 停读（pipe_ready）。
+    // 用途：让输出 FIFO 和消费方（roce_pcie_hub）贴着放、M20K 留在 lane 旁边，中间的距离由寄存器分段承担；
+    // B0130 的 u_ar_fifo out_fifo_half_full → rd_ptr 跨 89 格、−0.068 就是缺这几级。
+    // 输出 FIFO 按在途量加深（见 OUTPUT_FIFO_ADDR_WIDTH），MLAB 本来就是 32 深，不多占块。
+    parameter OUTPUT_PIPE = 0,
     // Frame FIFO mode - operate on frames instead of cycles
     // When set, m_axis_tvalid will not be deasserted within a frame
     // Requires LAST_ENABLE set
@@ -122,7 +129,11 @@ module axis_async_fifo #
 parameter ADDR_WIDTH = (KEEP_ENABLE && KEEP_WIDTH > 1) ? $clog2(DEPTH/KEEP_WIDTH) : $clog2(DEPTH);
 parameter CL_KEEP_WDITH = $clog2(KEEP_WIDTH);
 
-parameter OUTPUT_FIFO_ADDR_WIDTH = RAM_PIPELINE < 2 ? 3 : $clog2(RAM_PIPELINE*2+7);
+// OUTPUT_PIPE=0 时与原版相同。OUTPUT_PIPE>0：半满阈值 H = 2^(AW-1) 要装得下「停读生效前还会写进来的」全部字：
+// 流水里在途 RAM_PIPELINE+1+OUTPUT_PIPE 个 + 半满寄存与反馈延迟期间新发的 1+OUTPUT_PIPE 个 + 1 拍对齐余量，
+// 即 H ≥ RAM_PIPELINE + 2*OUTPUT_PIPE + 3。RAM_PIPELINE=2、OUTPUT_PIPE=2 → H ≥ 9 → 32 深（H=16）。
+parameter OUTPUT_FIFO_ADDR_WIDTH = (OUTPUT_PIPE == 0) ? (RAM_PIPELINE < 2 ? 3 : $clog2(RAM_PIPELINE*2+7))
+                                                      : $clog2(2*(RAM_PIPELINE + 2*OUTPUT_PIPE + 3));
 
 // check configuration
 initial begin
@@ -751,7 +762,72 @@ end else begin : output_fifo
     (* ram_style = "distributed", ramstyle = "no_rw_check, mlab" *)
     reg [USER_WIDTH-1:0] out_fifo_tuser[2**OUTPUT_FIFO_ADDR_WIDTH-1:0];
 
-    assign pipe_ready = !out_fifo_half_full_reg;
+    // ---- B0131：OUTPUT_PIPE（见参数说明）。ofw_* 是输出 FIFO 写口看到的流，hf_fb 是送回停读的半满。
+    wire                  ofw_valid;
+    wire [DATA_WIDTH-1:0] ofw_tdata;
+    wire [KEEP_WIDTH-1:0] ofw_tkeep;
+    wire                  ofw_tlast;
+    wire [ID_WIDTH-1:0]   ofw_tid;
+    wire [DEST_WIDTH-1:0] ofw_tdest;
+    wire [USER_WIDTH-1:0] ofw_tuser;
+    wire                  hf_fb;
+
+    if (OUTPUT_PIPE == 0) begin : op_bypass
+        assign ofw_valid = m_axis_tvalid_pipe;
+        assign ofw_tdata = m_axis_tdata_pipe;
+        assign ofw_tkeep = m_axis_tkeep_pipe;
+        assign ofw_tlast = m_axis_tlast_pipe;
+        assign ofw_tid   = m_axis_tid_pipe;
+        assign ofw_tdest = m_axis_tdest_pipe;
+        assign ofw_tuser = m_axis_tuser_pipe;
+        assign hf_fb     = out_fifo_half_full_reg;
+    end else begin : op_stages
+        // 数据级不复位、不带使能，可被 Hyper-Retiming 挪到走线上；关掉自动移位寄存器识别，
+        // 否则与前面无使能的 RAM 流水连成 4~5 级长链，可能被换成 M20K 实现的移位寄存器。
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [OUTPUT_PIPE-1:0] op_valid = 0;
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [OUTPUT_PIPE-1:0] op_hf    = 0;
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [DATA_WIDTH-1:0] op_tdata [0:OUTPUT_PIPE-1];
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [KEEP_WIDTH-1:0] op_tkeep [0:OUTPUT_PIPE-1];
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg                  op_tlast [0:OUTPUT_PIPE-1];
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [ID_WIDTH-1:0]   op_tid   [0:OUTPUT_PIPE-1];
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [DEST_WIDTH-1:0] op_tdest [0:OUTPUT_PIPE-1];
+        (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [USER_WIDTH-1:0] op_tuser [0:OUTPUT_PIPE-1];
+        integer k;
+        always @(posedge m_clk) begin
+            op_valid[0] <= m_axis_tvalid_pipe;
+            op_hf[0]    <= out_fifo_half_full_reg;
+            op_tdata[0] <= m_axis_tdata_pipe;
+            op_tkeep[0] <= m_axis_tkeep_pipe;
+            op_tlast[0] <= m_axis_tlast_pipe;
+            op_tid[0]   <= m_axis_tid_pipe;
+            op_tdest[0] <= m_axis_tdest_pipe;
+            op_tuser[0] <= m_axis_tuser_pipe;
+            for (k = 1; k < OUTPUT_PIPE; k = k + 1) begin
+                op_valid[k] <= op_valid[k-1];
+                op_hf[k]    <= op_hf[k-1];
+                op_tdata[k] <= op_tdata[k-1];
+                op_tkeep[k] <= op_tkeep[k-1];
+                op_tlast[k] <= op_tlast[k-1];
+                op_tid[k]   <= op_tid[k-1];
+                op_tdest[k] <= op_tdest[k-1];
+                op_tuser[k] <= op_tuser[k-1];
+            end
+            if (m_rst) begin
+                op_valid <= 0;
+                op_hf    <= 0;
+            end
+        end
+        assign ofw_valid = op_valid[OUTPUT_PIPE-1];
+        assign ofw_tdata = op_tdata[OUTPUT_PIPE-1];
+        assign ofw_tkeep = op_tkeep[OUTPUT_PIPE-1];
+        assign ofw_tlast = op_tlast[OUTPUT_PIPE-1];
+        assign ofw_tid   = op_tid[OUTPUT_PIPE-1];
+        assign ofw_tdest = op_tdest[OUTPUT_PIPE-1];
+        assign ofw_tuser = op_tuser[OUTPUT_PIPE-1];
+        assign hf_fb     = op_hf[OUTPUT_PIPE-1];
+    end
+
+    assign pipe_ready = !hf_fb;
 
     assign m_axis_tready_pipe = 1'b1;
 
@@ -768,15 +844,20 @@ end else begin : output_fifo
 
         out_fifo_half_full_reg <= $unsigned(out_fifo_wr_ptr_reg - out_fifo_rd_ptr_reg) >= 2**(OUTPUT_FIFO_ADDR_WIDTH-1);
 
-        if (!out_fifo_full && m_axis_tvalid_pipe) begin
-            out_fifo_tdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= m_axis_tdata_pipe;
-            out_fifo_tkeep[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= m_axis_tkeep_pipe;
-            out_fifo_tlast[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= m_axis_tlast_pipe;
-            out_fifo_tid[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= m_axis_tid_pipe;
-            out_fifo_tdest[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= m_axis_tdest_pipe;
-            out_fifo_tuser[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= m_axis_tuser_pipe;
+        if (!out_fifo_full && ofw_valid) begin
+            out_fifo_tdata[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ofw_tdata;
+            out_fifo_tkeep[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ofw_tkeep;
+            out_fifo_tlast[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ofw_tlast;
+            out_fifo_tid[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ofw_tid;
+            out_fifo_tdest[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ofw_tdest;
+            out_fifo_tuser[out_fifo_wr_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]] <= ofw_tuser;
             out_fifo_wr_ptr_reg <= out_fifo_wr_ptr_reg + 1;
         end
+`ifdef SIMULATION
+        // 输出 FIFO 写口没有反压，满了还来数据就是丢字。按 OUTPUT_FIFO_ADDR_WIDTH 的推算不应发生。
+        if (!m_rst && out_fifo_full && ofw_valid)
+            $error("%m: axis_async_fifo 输出 FIFO 满时仍有写入（丢字），OUTPUT_PIPE=%0d", OUTPUT_PIPE);
+`endif
 
         if (!out_fifo_empty && (!m_axis_tvalid_reg || m_axis_tready_out)) begin
             m_axis_tdata_reg <= out_fifo_tdata[out_fifo_rd_ptr_reg[OUTPUT_FIFO_ADDR_WIDTH-1:0]];

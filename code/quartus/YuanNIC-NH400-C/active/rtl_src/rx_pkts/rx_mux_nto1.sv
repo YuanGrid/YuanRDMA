@@ -13,10 +13,10 @@ module rx_mux_nto1 #(
     input           [RCV_NUM*KEEP_W-1:0]    s_axis_rx_tkeep,
     input           [RCV_NUM-1:0]           s_axis_rx_tlast,
     input           [RCV_NUM*4-1:0]         s_axis_rx_tuser,
-    output  reg                             m_axis_rx_tvalid,
-    output  reg     [DATA_W-1:0]            m_axis_rx_tdata,
-    output  reg     [KEEP_W-1:0]            m_axis_rx_tkeep,
-    output  reg                             m_axis_rx_tlast,
+    output  wire                            m_axis_rx_tvalid,
+    output  wire    [DATA_W-1:0]            m_axis_rx_tdata,
+    output  wire    [KEEP_W-1:0]            m_axis_rx_tkeep,
+    output  wire                            m_axis_rx_tlast,
     input                                   m_axis_rx_tready,
     input   wire                            cnt_clear_en,
     output  wire    [RCV_NUM*32-1:0]        eth_fcs_err_cnt,
@@ -55,6 +55,15 @@ module rx_mux_nto1 #(
     reg                                     eth_plen_err_vld[RCV_NUM-1:0];
     reg                                     eth_fifo_full_err_vld[RCV_NUM-1:0];
     reg     [RCV_NUM-1:0]                   select;
+    // B0131：原输出寄存器改名 mo_*，后面接一级出口 slice（u_m_out_slice）再出模块。
+    // B0130 pld_clkout：qdma 的 u21 slice filled（= 本模块 m_axis_rx_tready）→ select & ready → 两路 u_out_slice
+    // 共 2000 多位数据寄存器的装载使能，33 个端点 −0.043（1 级逻辑、跨 30 格）。现在模块内的选择 / 装载
+    // 只看出口 slice 的寄存 ready（mo_tready，就在本模块旁），qdma 的 ready 只驱动出口 slice 自己，距离分成两段。
+    reg                                     mo_tvalid;
+    reg     [DATA_W-1:0]                    mo_tdata;
+    reg     [KEEP_W-1:0]                    mo_tkeep;
+    reg                                     mo_tlast;
+    wire                                    mo_tready;
     wire    [RCV_NUM-1:0]                   m_axis_last;
     reg     [7:0]                           reg_wait_cnt;
     reg     [RCV_NUM-1:0]                   s_drop_fifo_wen;
@@ -210,32 +219,59 @@ module rx_mux_nto1 #(
             select[1] <= 1'b0;
     end
 
-    assign m_axis_fifo_ready[0] = select[0] & m_axis_rx_tready;
-    assign m_axis_fifo_ready[1] = select[1] & m_axis_rx_tready;
+    assign m_axis_fifo_ready[0] = select[0] & mo_tready;
+    assign m_axis_fifo_ready[1] = select[1] & mo_tready;
 
     assign m_axis_last[0]   = m_axis_fifo_ready[0] & m_axis_fifo_valid[0] & m_axis_fifo_last[0];
     assign m_axis_last[1]   = m_axis_fifo_ready[1] & m_axis_fifo_valid[1] & m_axis_fifo_last[1];
 
     always @(posedge m_clk ) begin
         if(!m_rst_n)
-            m_axis_rx_tvalid <= 1'b0;
+            mo_tvalid <= 1'b0;
         else if((m_axis_fifo_ready[0] & m_axis_fifo_valid[0])||(m_axis_fifo_ready[1] & m_axis_fifo_valid[1]))
-            m_axis_rx_tvalid <= 1'b1;
-        else if(m_axis_rx_tvalid & m_axis_rx_tready)
-            m_axis_rx_tvalid <= 1'b0;
+            mo_tvalid <= 1'b1;
+        else if(mo_tvalid & mo_tready)
+            mo_tvalid <= 1'b0;
     end
 
     always @(posedge m_clk ) begin
         if(m_axis_fifo_ready[0] & m_axis_fifo_valid[0])begin 
-            m_axis_rx_tdata     <= m_axis_fifo_data[0];
-            m_axis_rx_tkeep     <= m_axis_fifo_keep[0];
-            m_axis_rx_tlast     <= m_axis_fifo_last[0];
+            mo_tdata     <= m_axis_fifo_data[0];
+            mo_tkeep     <= m_axis_fifo_keep[0];
+            mo_tlast     <= m_axis_fifo_last[0];
         end else if(m_axis_fifo_ready[1] & m_axis_fifo_valid[1])begin 
-            m_axis_rx_tdata     <= m_axis_fifo_data[1];
-            m_axis_rx_tkeep     <= m_axis_fifo_keep[1];
-            m_axis_rx_tlast     <= m_axis_fifo_last[1];
+            mo_tdata     <= m_axis_fifo_data[1];
+            mo_tkeep     <= m_axis_fifo_keep[1];
+            mo_tlast     <= m_axis_fifo_last[1];
         end 
     end
+    axi_stream_register_slice #(
+        .TDATA_W                    (DATA_W                 ),
+        .TKEEP_W                    (1                      ),
+        .TID_W                      (1                      ),
+        .TDEST_W                    (1                      ),
+        .TUSER_W                    (KEEP_W                 ),
+        .MODE                       ("full"                 )
+    ) u_m_out_slice (
+        .s_axis_tvalid              (mo_tvalid              ),
+        .s_axis_tdata               (mo_tdata               ),
+        .s_axis_tkeep               (1'b1                   ),
+        .s_axis_tlast               (mo_tlast               ),
+        .s_axis_tid                 (1'b0                   ),
+        .s_axis_tdest               (1'b0                   ),
+        .s_axis_tuser               (mo_tkeep               ),
+        .s_axis_tready              (mo_tready              ),
+        .m_axis_tvalid              (m_axis_rx_tvalid       ),
+        .m_axis_tdata               (m_axis_rx_tdata        ),
+        .m_axis_tkeep               (                       ),
+        .m_axis_tlast               (m_axis_rx_tlast        ),
+        .m_axis_tid                 (                       ),
+        .m_axis_tdest               (                       ),
+        .m_axis_tuser               (m_axis_rx_tkeep        ),
+        .m_axis_tready              (m_axis_rx_tready       ),
+        .aclk                       (m_clk                  ),
+        .aresetn                    (m_rst_n                )
+    );
 /**********************************************************************************************/
 
     always @(posedge s_clk ) begin
@@ -278,7 +314,12 @@ module rx_mux_nto1 #(
                 .KEEP_EN                    ("OFF"                  ),//"ON"时 keep有效，off时emty有效
                 // B6419：B6418 pld_clkout 全局最差 −0.350 在这里：RAM 输出的 tlast 位 → eop_pop → u1_eop_fifo
                 // 读指针（M20K 无输出寄存器，uTco 大）。打一拍弹出（配合 axis_fifo 的 eop_hold 防护）。
-                .EOP_POP_DELAY              (1                      )
+                .EOP_POP_DELAY              (1                      ),
+                // B0131：寄存读口。B0130 pld_clkout 289 个违例端点在这两个 FIFO 的 M20K 未寄存输出 →
+                // u_out_slice 数据寄存器：0 级逻辑、距离只有 9 格，数据延迟 1.78 ns 里 M20K uTco 约 1.33 ns，
+                // 再加 M20K 时钟比 LAB 晚到约 0.24 ns 的偏斜，500 MHz 下结构性擦边（B0129 能过只是余量小）。
+                // RD_PIPE=1 后 RAM 输出先进寄存器，m_axis_tready 不再进 RAM 读地址。帧顺序与丢帧不变，多 3 拍延迟。
+                .RD_PIPE                    (1                      )
             )axis_fifo_u(   
                 .s_axis_tvalid              (s_axis_fifo_valid[i]   ),
                 .s_axis_tready              (s_axis_fifo_ready[i]   ),

@@ -27,7 +27,14 @@ module  axis_fifo #(
     parameter   KEEP_EN                         = "ON", //"ON"时 keep有效，off时emty有效
     // eop FIFO 弹出时机：0 = 与数据同拍组合弹出（原行为）；
     // 1 = 寄存一拍再弹出，用于断开 "RAM 输出(tlast) -> eop FIFO 读指针" 的组合路径。
-    parameter   EOP_POP_DELAY                   = 0
+    parameter   EOP_POP_DELAY                   = 0,
+    // 读口结构：0 = 原结构（读地址按 m_axis_tready 组合前瞻，数据直接取 RAM 的未寄存输出）；
+    // 1 = 寄存读口：RAM 输出先进一级无复位无使能的寄存器（可吸进 M20K 输出寄存器），读地址直接来自寄存器，
+    //     按信用预取到 4 深输出 FIFO，m_axis_* 全部来自输出寄存器，m_axis_tready 只碰输出 FIFO。
+    //     只预取「已提交」的数据：DCFIFO 用帧尾提交的写指针（ram_waddr_cdc 本来就只在帧尾更新），
+    //     SCFIFO 包模式用 last_waddr（最后一个完整帧的结尾），所以不需要原结构里的 eop 门控。
+    //     数据流（逐帧、逐拍、丢帧）与 0 相同，只多 3 拍固定延迟。
+    parameter   RD_PIPE                         = 0
 )
 (   
     input   wire                                s_axis_tvalid,
@@ -39,7 +46,7 @@ module  axis_fifo #(
     input   wire    [TUSER_WIDTH-1:0]           s_axis_tuser,
     output  wire                                s_axis_pfull,
     input   wire                                s_axis_drop,
-    output  reg                                 m_axis_tvalid,
+    output  wire                                m_axis_tvalid,
     input   wire                                m_axis_tready,
     output  wire    [TDATA_WIDTH-1:0]           m_axis_tdata,
     output  wire    [$clog2(TDATA_WIDTH/8)-1:0] m_axis_temty,
@@ -133,25 +140,113 @@ module  axis_fifo #(
             ram_raddr_reg <= ram_raddr;
     end
 
+    // RD_PIPE=0 的原读口（逐字未改，只把 m_axis_tvalid / ram_empty 换成内部名，输出在下面按 RD_PIPE 选择）
+    reg                                         tvalid_orig;
+    wire                                        ram_empty_orig;
     always @(posedge m_clk ) begin
         // B6419：补 eop_hold。EOP_POP_DELAY=1 时 eop FIFO 的读请求晚一拍，弹出后那一拍 eop_empty 仍是旧值；
         // 若 FIFO 里只剩正在弹出的这一个包尾，旧写法会在下一拍对一个尚未写完的包拉高 tvalid，
         // 而 DROP_EN 时这个包可能随后因写满被整包回滚 → 读出的是作废数据。
-        m_axis_tvalid <= ram_ren & (!ram_empty) & ((!eop_pempty) || ((!eop_empty) & (!eop_flag) & (!eop_hold)));
+        tvalid_orig <= ram_ren & (!ram_empty_orig) & ((!eop_pempty) || ((!eop_empty) & (!eop_flag) & (!eop_hold)));
     end
+    assign ram_empty_orig = ram_waddr_cdc == ram_raddr ? 1'b1 : 1'b0;
 
-    assign m_axis_tdata = ram_rdata[0+:TDATA_WIDTH];
-    assign m_axis_temty = ram_rdata[TDATA_WIDTH+:REAL_EMTY];
-    assign m_axis_tlast = ram_rdata[(TDATA_WIDTH+REAL_EMTY)+:1];
+    // m_word：送到 m_axis_* 的那一个 RAM 字（RD_PIPE=0 是 RAM 的未寄存输出，1 是输出寄存器）
+    // rd_ptr_x：送 RAM 读地址与写侧满判断的读指针（RD_PIPE=0 是前瞻地址 ram_raddr，1 是预取指针）
+    wire            [REAL_WIDTH-1:0]            m_word;
+    wire            [ADDR_WTH-1:0]              rd_ptr_x;
+    wire            [ADDR_WTH-1:0]              rd_addr_x;
+    localparam      REAL_PACKET                 = (PACKET_FIFO=="TRUE" || PACKET_FIFO=="true");
+    localparam      IS_SCFIFO                   = (CLOCKING_MODE == "SCFIFO" || CLOCKING_MODE == "scfifo");
 
-    assign ram_empty = ram_waddr_cdc == ram_raddr ? 1'b1 : 1'b0;
+    generate
+        if (RD_PIPE == 0) begin : g_rd_orig
+            assign m_axis_tvalid = tvalid_orig;
+            assign m_word        = ram_rdata;
+            assign rd_ptr_x      = ram_raddr;
+            assign rd_addr_x     = ram_raddr;
+            assign ram_empty     = ram_empty_orig;
+        end else begin : g_rd_pipe
+            // ---------------- 寄存读口（RD_PIPE=1）
+            // 时序：第 t 拍 f_fire 取 f_ptr(t) 那个字 → RAM 地址寄存器在 t 拍末采到 → t+1 拍 RAM 输出 →
+            //       t+1 拍末进 q_reg → t+2 拍 f_v2=1 时写进输出 FIFO。
+            // 信用：o_cnt + 在途(f_v1 + f_v2) < OD 才发读。t 拍发出的字在 t+2 拍落地，落地前 FIFO 里最多
+            //       o_cnt(t) + f_v1(t) + f_v2(t) ≤ OD-1 个（期间的出队只会更少），所以输出 FIFO 不会溢出；
+            //       不看同拍出队是有意的保守写法，让 m_axis_tready 不进 RAM 读地址这条路径。
+            //       下游一直 ready 时稳态 o_cnt=1、f_v1=f_v2=1，3 < 4，每拍一读，满吞吐。
+            localparam OD = 4;   // 本文件在 QSF 里按 VERILOG_FILE 编译，只能用 Verilog-2001 写法
+            reg  [ADDR_WTH-1:0]   last_waddr_m;
+            reg  [ADDR_WTH-1:0]   f_ptr;
+            reg                   f_avail;
+            reg                   f_v1, f_v2;
+            reg  [2:0]            o_cnt;
+            reg  [1:0]            o_wp, o_rp;
+            (* ramstyle = "logic" *) reg [REAL_WIDTH-1:0] o_mem [0:OD-1];
+            reg  [REAL_WIDTH-1:0] q_reg;
+            reg  [REAL_WIDTH-1:0] o_word;
+            reg                   o_valid;
+
+            // 预取上限：只读已提交的数据（见参数说明）。两者都只增不减，用上一拍的值是保守的。
+            always @(posedge m_clk) last_waddr_m <= last_waddr;
+            wire [ADDR_WTH-1:0] f_limit = (IS_SCFIFO && REAL_PACKET) ? last_waddr_m : ram_waddr_cdc;
+
+            wire f_fire = f_avail && ({1'b0, o_cnt} + {3'd0, f_v1} + {3'd0, f_v2} < OD);
+            wire o_pop  = (o_cnt != 3'd0) && (!o_valid || m_axis_tready);
+
+            always @(posedge m_clk) begin
+                q_reg <= ram_rdata;                       // 无复位无使能：Quartus 吸进 M20K 输出寄存器
+                if (f_v2)  o_mem[o_wp] <= q_reg;
+                if (o_pop) o_word      <= o_mem[o_rp];
+            end
+
+            always @(posedge m_clk) begin
+                if (!s_aresetn) begin
+                    f_ptr   <= {ADDR_WTH{1'b0}};
+                    f_avail <= 1'b0;
+                    f_v1    <= 1'b0;
+                    f_v2    <= 1'b0;
+                    o_cnt   <= 3'd0;
+                    o_wp    <= 2'd0;
+                    o_rp    <= 2'd0;
+                    o_valid <= 1'b0;
+                end else begin
+                    f_ptr   <= f_ptr + f_fire;
+                    f_avail <= ((f_ptr + f_fire) != f_limit);
+                    f_v1    <= f_fire;
+                    f_v2    <= f_v1;
+                    if (f_v2)  o_wp <= o_wp + 2'd1;
+                    if (o_pop) o_rp <= o_rp + 2'd1;
+                    o_cnt   <= o_cnt + {2'd0, f_v2} - {2'd0, o_pop};
+                    if (o_pop)              o_valid <= 1'b1;
+                    else if (m_axis_tready) o_valid <= 1'b0;
+                end
+            end
+
+`ifdef SIMULATION
+            always @(posedge m_clk) begin
+                if (s_aresetn && f_v2 && o_cnt == OD && !o_pop)
+                    $error("%m: RD_PIPE 输出 FIFO 溢出（o_cnt=%0d）", o_cnt);
+            end
+`endif
+
+            assign m_axis_tvalid = o_valid;
+            assign m_word        = o_word;
+            assign rd_ptr_x      = f_ptr;
+            assign rd_addr_x     = f_ptr;
+            assign ram_empty     = !f_avail && !f_v1 && !f_v2 && (o_cnt == 3'd0);
+        end
+    endgenerate
+
+    assign m_axis_tdata = m_word[0+:TDATA_WIDTH];
+    assign m_axis_temty = m_word[TDATA_WIDTH+:REAL_EMTY];
+    assign m_axis_tlast = m_word[(TDATA_WIDTH+REAL_EMTY)+:1];
 
     generate
         if(TUSER_WIDTH == 0)begin 
             assign ram_wdata    = {s_axis_tlast,s_ram_temty,s_axis_tdata};
         end else begin 
             assign ram_wdata    = {s_axis_tuser,s_axis_tlast,s_ram_temty,s_axis_tdata};
-            assign m_axis_tuser = ram_rdata[(TDATA_WIDTH+REAL_EMTY+1)+:TUSER_WIDTH];
+            assign m_axis_tuser = m_word[(TDATA_WIDTH+REAL_EMTY+1)+:TUSER_WIDTH];
         end 
 
         if(KEEP_EN == "ON")begin 
@@ -163,7 +258,7 @@ module  axis_fifo #(
 
         if(CLOCKING_MODE == "SCFIFO" || CLOCKING_MODE == "scfifo")begin 
             always @(posedge m_clk ) begin
-                ram_raddr_cdc <= ram_raddr;
+                ram_raddr_cdc <= rd_ptr_x;
                 ram_waddr_cdc <= ram_waddr;
             end
         end else begin 
@@ -188,7 +283,7 @@ module  axis_fifo #(
                     ram_raddr_cdc <= r_cdc;
             end
             dfifo #(.FIFO_TYPE("MLAB"),.SHOWAHEAD("OFF"),.PACKET_FIFO("NO"),.FULLTHRESHOLD (24),.EMPTYHRESHOLD (4),.DEPTH(32),.WIDTH(ADDR_WTH))
-                    raddr_cdc_u(.aclr(~s_aresetn),.wrclk(m_clk),.wrreq(r_wen),.data(ram_raddr),.rdclk(s_clk),.rdreq(r_ren),.q(r_cdc),.rdempty(r_empty),.wrpfull(r_full));
+                    raddr_cdc_u(.aclr(~s_aresetn),.wrclk(m_clk),.wrreq(r_wen),.data(rd_ptr_x),.rdclk(s_clk),.rdreq(r_ren),.q(r_cdc),.rdempty(r_empty),.wrpfull(r_full));
             reg                     w_wen;
             wire                    w_full;
             wire                    w_ren;
@@ -220,9 +315,9 @@ module  axis_fifo #(
             assign ram_drop   = 1'b0;
 
             always @(posedge m_clk) begin
-                if(ram_waddr_cdc > ram_raddr & ram_waddr_cdc > ram_raddr + 5)
+                if(ram_waddr_cdc > rd_ptr_x & ram_waddr_cdc > rd_ptr_x + 5)
                     eop_pempty_reg <= 1'b0;
-                else if(ram_waddr_cdc < ram_raddr & ram_waddr_cdc+2**ADDR_WTH > ram_raddr + 5)
+                else if(ram_waddr_cdc < rd_ptr_x & ram_waddr_cdc+2**ADDR_WTH > rd_ptr_x + 5)
                     eop_pempty_reg <= 1'b0;
                 else 
                     eop_pempty_reg <= 1'b1;
@@ -236,7 +331,7 @@ module  axis_fifo #(
             wire            eop_ren;
             wire            data_eop;
             assign eop_wen  = ram_wen & (~ram_full) & s_axis_tlast & (!ram_drop);
-            assign data_eop = ram_rdata[(TDATA_WIDTH+REAL_EMTY)+:1];
+            assign data_eop = m_word[(TDATA_WIDTH+REAL_EMTY)+:1];
             wire            eop_pop;
             assign eop_pop  = m_axis_tvalid & m_axis_tready & data_eop;
 
@@ -342,7 +437,7 @@ module  axis_fifo #(
     ram_inst_u  
     (   
         .data                           (ram_wdata          ),
-        .rdaddress                      (ram_raddr          ),
+        .rdaddress                      (rd_addr_x          ),
         .rdclock                        (m_clk              ),
         .rden                           (ram_ren            ),
         .wraddress                      (ram_waddr          ),

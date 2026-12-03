@@ -182,10 +182,27 @@ module roce_top
     // 顶层 generic_reset，已经同步到 pcie_app_clk（= 本模块 pcie_clk，STA 的 launch/latch
     // 都是 pld_clkout），soft_rst_pcie_sync 也已同步。纯同步打两拍即可，复位晚 2 拍断言
     // 对数据通路无影响。
+    //
+    // B0131：再加第 3 级（dp_pcie_rst_fan），前两级仍 dont_merge 留在原地，第 3 级不加任何属性，
+    // 交给 Fitter 复制 / Hyper-Retiming 挪动去够远端负载。B0130 pld_clkout：sync[0] → sync[1]~Duplicate
+    // 跨 30 格 −0.026、sync[1] → u_w_fifo 5 个端点 −0.008——两级时第二级既要当复制源又要贴负载。
+    // 不做逐 lane 手工复制（B0128 试过更差）。复位释放再晚 1 拍，全部 pcie 域使用方同拍。
     (* dont_merge *) reg [1:0] dp_pcie_rst_sync;
-    always @(posedge pcie_clk)
+    reg                        dp_pcie_rst_fan;
+    always @(posedge pcie_clk) begin
         dp_pcie_rst_sync <= {dp_pcie_rst_sync[0], dp_pcie_rst_raw};
-    wire dp_pcie_rst = dp_pcie_rst_sync[1];
+        dp_pcie_rst_fan  <= dp_pcie_rst_sync[1];
+    end
+    wire dp_pcie_rst = dp_pcie_rst_fan;
+
+    // B0131：u_debug 的 pcie 域抽头（顶层从 BAS 总线上拼的 ARADDR / ARLEN / 握手 / AWADDR）先打两拍。
+    // u_debug 摆在 CSR 旁，抽头在 MCDMA 那一侧；B0130 MCDMA → u_debug|p_ar_hs 跨 93 格、2 级逻辑 −0.025。
+    // 这些只在软件请求快照时被采一次，晚 2 拍没有影响。不复位、不带使能，可被重定时挪到走线上。
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *) reg [107:0] pcie_debug_q1, pcie_debug_q2;
+    always @(posedge pcie_clk) begin
+        pcie_debug_q1 <= pcie_debug;
+        pcie_debug_q2 <= pcie_debug_q1;
+    end
 
     // ------------------------------------------------------------ AVMM 分流 + CSR
     wire [27:0] roce_address;
@@ -964,10 +981,10 @@ module roce_top
         .tx_merge_lane_aborts(lane_merge_aborts),
         .lb_frames(counter_lb_frames), .lb_drop(counter_lb_drop), .lb_rx(counter_lb_rx),
         .pcie_clk(pcie_clk), .pcie_rst(dp_pcie_rst),
-        .pcie_ar_address(pcie_debug[63:0]),
-        .pcie_ar_len(pcie_debug[71:64]),
-        .pcie_ar_hs(pcie_debug[75:72]),
-        .pcie_aw_address_low(pcie_debug[107:76]),
+        .pcie_ar_address(pcie_debug_q2[63:0]),
+        .pcie_ar_len(pcie_debug_q2[71:64]),
+        .pcie_ar_hs(pcie_debug_q2[75:72]),
+        .pcie_aw_address_low(pcie_debug_q2[107:76]),
         .pcie_resp_sticky(debug_resp_sticky),
         .lane_frames(counter_lane_frames),        .lane_icrc_error(counter_lane_icrc_error),
         .lane_drop(counter_lane_drop),
@@ -998,11 +1015,25 @@ module roce_top
 
     wire        cc_pfc_hit = (csr_address[19:0] >= REG_PFC_BASE) && (csr_address[19:0] <= REG_PFC_END);
     wire [31:0] pfc_read_value;
-    assign csr_ext_read_hit   = debug_read_hit | cc_pfc_hit | cc_cnp_hit | cc_dcqcn_hit | cc_acc_hit;
-    assign csr_ext_read_value = cc_pfc_hit ? pfc_read_value :
-                                cc_cnp_hit ? cnp_read_value :
-                                cc_dcqcn_hit ? dcqcn_read_value :
-                                cc_acc_hit ? acc_read_value : debug_read_value;
+    // B0131：外部读（debug / PFC / CNP / DCQCN / access error）的命中位与读值每拍寄存一次再交给 roce_csr。
+    // B0130 core_clk 最差两条：u_resp dbg_access_shot → u_csr|register_read_value（5 级，+0.003）、
+    // u_rx_demux 的 sop_stall 计数 → 同一终点（8 级，+0.005），都是「各模块读 mux → 这里的 4 选 1 → CSR 读寄存器」挤在一拍。
+    // 依据与 roce_csr 的 cnt_value_q 相同：csr_address 就是 roce_csr 的 upstream_address，register_enable 那一拍
+    // 地址至少已保持一拍（roce_csr 里有仿真断言逐拍检查），所以这里寄存的正是本次访问地址选出的值，只是取上一拍的快照。
+    // 唯一的读副作用是 roce_debug 0x0538 的读清零（时钟块里由 csr_read 触发），提前一拍取值返回的是清零前的值，语义不变。
+    wire        csr_ext_read_hit_c   = debug_read_hit | cc_pfc_hit | cc_cnp_hit | cc_dcqcn_hit | cc_acc_hit;
+    wire [31:0] csr_ext_read_value_c = cc_pfc_hit ? pfc_read_value :
+                                       cc_cnp_hit ? cnp_read_value :
+                                       cc_dcqcn_hit ? dcqcn_read_value :
+                                       cc_acc_hit ? acc_read_value : debug_read_value;
+    reg         csr_ext_read_hit_q;
+    reg  [31:0] csr_ext_read_value_q;
+    always @(posedge core_clk) begin
+        csr_ext_read_hit_q   <= csr_ext_read_hit_c;
+        csr_ext_read_value_q <= csr_ext_read_value_c;
+    end
+    assign csr_ext_read_hit   = csr_ext_read_hit_q;
+    assign csr_ext_read_value = csr_ext_read_value_q;
 
     wire [8:0]  pfc_pause_mac;
     wire        pfc_egress_gate_mac;

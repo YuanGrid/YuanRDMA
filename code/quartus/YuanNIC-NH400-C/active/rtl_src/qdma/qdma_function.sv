@@ -199,8 +199,13 @@ module qdma_function# (
         .TUSER_WIDTH                        (0                      ),
         .ALMOST_EMPTY                       (4                      ),
         .ALMOST_AFULL                       (360                    ),
-        .KEEP_EN                            ("OFF"                  )//"ON"时 keep有效，off时emty有效
-    )axis_fifo_u(           
+        .KEEP_EN                            ("OFF"                  ),//"ON"时 keep有效，off时emty有效
+        // B0131：寄存读口（与 rx_mux 同一做法）。B0130 pld_clkout：本 FIFO 的 M20K 未寄存输出 → m_axis_c2h_tdata
+        // 跨 30 格、0 级逻辑 −0.036；m_axis_c2h_tready 也不再进 RAM 读地址。下面的 m_axis_c2h_tvalid 保持到帧尾、
+        // ready 时不看 FIFO valid 就装数据，要求帧内只要 ready 就 valid——RD_PIPE=1 满足（只预取已提交的整帧，
+        // 帧开始 3 拍后输出 FIFO 不会空），由 test/sim/axis_fifo_rdpipe 的帧内气泡断言实证。多 3 拍固定延迟。
+        .RD_PIPE                            (1                      )
+    )axis_fifo_u(
         .s_axis_tvalid                      (s_axis_c2h_tvalid      ),
         .s_axis_tready                      (s_axis_c2h_tready      ),
         .s_axis_tdata                       (s_axis_c2h_tdata       ),

@@ -108,6 +108,13 @@ module roce_dma #(
     // 由 FIFO 内部一个 16 深 MLAB 输出 FIFO 接住，hub 的 ready 只驱动输出 FIFO 的读指针与输出寄存器。
     // 代价：每 lane 多 1~2 拍固定延迟（pcie_clk 500 MHz）+ 约 1.2 K 位 MLAB；握手语义不变。
     localparam int PCIE_FIFO_OUTPUT_FIFO = 1;
+    // B0131：输出 FIFO 两侧各加 2 级流水（axis_async_fifo 的 OUTPUT_PIPE）。
+    // B0130 pld_clkout：u_ar_fifo 的 out_fifo_half_full → rd_ptr 跨 89 格（输出 FIFO 被 hub 拉过去、
+    // 读指针留在 M20K 旁边）23 个端点 −0.068；u_w_fifo / w_half → hub 的 w_cur 30 个端点、hub w_cur →
+    // u_w_fifo 40 个端点（距离 15~58）。原结构里输出 FIFO 既要贴 hub 又要贴 M20K，两头够不着。
+    // 加级后输出 FIFO + 下面的 W 半拍拆分贴着 hub，M20K 留在 lane，中间由寄存器分段；hub 的 ready 只碰输出 FIFO。
+    // 代价：每个 FIFO 多 2 拍固定延迟（pcie_clk 500 MHz，4 ns），输出 FIFO 16 → 32 深（MLAB 本来 32 深）。
+    localparam int PCIE_FIFO_OUTPUT_PIPE = 2;
 
     // ------------------------------------------------------------ 读
     // 页内：起点 128 B 对齐偏移 o0，终点 e = addr[11:0] + transfer_length；e > 4096 则跨页
@@ -214,7 +221,7 @@ module roce_dma #(
 
     axis_async_fifo #(
         .DEPTH(32), .DATA_WIDTH(72), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
-        .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO)
+        .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO), .OUTPUT_PIPE(PCIE_FIFO_OUTPUT_PIPE)
     ) u_ar_fifo (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata({2'd0, read_ar_beats_m1, read_ar_address}),
@@ -411,7 +418,7 @@ module roce_dma #(
     wire        bas_awready = bas_s2m[`BAS_S2M_AWREADY];
     axis_async_fifo #(
         .DEPTH(WRITE_AW_FIFO_DEPTH), .DATA_WIDTH(72), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
-        .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO)
+        .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO), .OUTPUT_PIPE(PCIE_FIFO_OUTPUT_PIPE)
     ) u_aw_fifo (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata({2'd0, write_aw_beats - 6'd1, write_aw_address}),
@@ -452,7 +459,7 @@ module roce_dma #(
     axis_async_fifo #(
         .DEPTH(512*128), .DATA_WIDTH(WR_DW), .KEEP_ENABLE(1), .KEEP_WIDTH(WR_DW/8),   // KEEP 打开时 DEPTH 按字节
         .LAST_ENABLE(1), .USER_ENABLE((WR_H == 2) ? 1 : 0), .USER_WIDTH(W_USER_W),
-        .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO)
+        .RAM_PIPELINE(PCIE_FIFO_RAM_PIPELINE), .OUTPUT_FIFO_ENABLE(PCIE_FIFO_OUTPUT_FIFO), .OUTPUT_PIPE(PCIE_FIFO_OUTPUT_PIPE)
     ) u_w_fifo (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata(aligned_write_data), .s_axis_tkeep(aligned_write_strobe), .s_axis_tvalid(aligned_write_valid),
