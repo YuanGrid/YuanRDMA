@@ -505,6 +505,12 @@ for t in $rdma_tools; do
         tools_copied=$((tools_copied + 1))
     fi
 done
+# build/bin/ibstatus 是 rdma-core 生成的包装（exec 源码树里的脚本），带绝对路径，换台机器就失效；
+# 改拷源码里的原脚本（纯 sh，只读 sysfs）。
+if [ -f "$RC/infiniband-diags/scripts/ibstatus" ]; then
+    cp "$RC/infiniband-diags/scripts/ibstatus" "$OUT/bin/ibstatus"
+    chmod +x "$OUT/bin/ibstatus"
+fi
 [ "$tools_copied" -gt 0 ] || die "没有拷到任何 rdma-core 工具（检查 $RDT_BIN）"
 echo "rdma 工具 : 已拷贝 $tools_copied 个（ibv_* / rdma_cm 工具 / ibstat / ibstatus）"
 
