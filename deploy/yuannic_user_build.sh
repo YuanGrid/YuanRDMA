@@ -11,7 +11,7 @@
 #   YuanNIC_User_Package/ko/        内核模块：yuanrdma.ko / yuanmcdma.ko / yuannic.ko
 #   YuanNIC_User_Package/doc/       用户手册：user-guide.md / perftest-guide.md + 《YuanNIC-NH400网卡使用手册》.pdf/.docx
 #                                   + 《YuanNIC-400G-C板卡资源和引脚手册》.xlsx（都取自 docs/manual/）
-#   YuanNIC_User_Package/tools/     运维脚本（flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh）
+#   YuanNIC_User_Package/tools/     运维脚本（flash_and_init.sh / roce_perf_test.sh / roce_func_test.sh / yuanrdma_install.sh）
 #   YuanNIC_User_Package/INSTALL.md 环境安装指南（取自仓库根 INSTALL.md，配合 tools/yuanrdma_install.sh 用）
 #   YuanNIC_User_Package/firmware/  最新一版烧写镜像（.jic + .rpd + .sof），取自 firmware/
 #   YuanNIC_User_Package-V<版本>-B<Build>-<YYYYMMDD>.tgz
@@ -113,7 +113,7 @@ usage()
   3. （未加 --no-ko 时）编 code/kernel 下的 yuanrdma.ko、yuanmcdma.ko、yuannic.ko。
   4. 编 code/ynictrl 下的 ynictrl（FPGA 网卡固件更新工具）。
   5. 把程序、库、头文件、ko、yuancli、手册全部收集到 YuanNIC_User_Package/；
-     deploy/ 下的 flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh 放进 tools/，
+     deploy/ 下的 flash_and_init.sh / roce_perf_test.sh / roce_func_test.sh / yuanrdma_install.sh 放进 tools/，
      deploy/show_gids 放进 bin/，
      仓库根 INSTALL.md 放在包根目录。
   6. 生成 VERSION / README.md / doc/ 两份 markdown 指南，并拷入 docs/manual/ 下的手册（.pdf / .docx / .xlsx）。
@@ -123,7 +123,7 @@ usage()
 产物：
   YuanNIC_User_Package/env.sh      运行前 source 本文件
   YuanNIC_User_Package/INSTALL.md  环境安装指南（仓库根 INSTALL.md 原样拷入）
-  YuanNIC_User_Package/tools/      flash_and_init.sh / roce_perf_test.sh / yuanrdma_install.sh（环境体检与安装）
+  YuanNIC_User_Package/tools/      flash_and_init.sh / roce_perf_test.sh / roce_func_test.sh / yuanrdma_install.sh（环境体检与安装）
   YuanNIC_User_Package/bin/        perftest 6.31 + ibv_* 工具 + rdma_cm 工具 + ibstat / ibstatus + show_gids + yuancli + ynictrl
   YuanNIC_User_Package/lib/        libibverbs(PABI 65) / librdmacm / libyuanrdma-rdmav65.so ...
   YuanNIC_User_Package/include/    头文件
@@ -614,6 +614,7 @@ YuanNIC_User_Package/
 ├── ko/                yuanrdma.ko / yuanmcdma.ko / yuannic.ko
 ├── etc/libibverbs.d/  provider 配置目录（libibverbs 启动时要读）
 ├── tools/             flash_and_init.sh（烧写 + 环境初始化）/ roce_perf_test.sh（性能测试）
+│                      / roce_func_test.sh（功能测试：CM 互通、本机环回、NCCL、GPUDirect）
 │                      / yuanrdma_install.sh（系统环境体检与安装）
 ├── firmware/          最新一版固件（.jic / .rpd / .sof，见 firmware/README.md）
 └── doc/
@@ -925,6 +926,22 @@ ib_send_lat     # 发送延迟
 
 结果表按方向分两段打印，同一用例在两个方向的数字**不能直接对比**——它们量的是不同的通路。
 每个用例开跑前会先打出两端实际执行的 perftest 命令，照着就能手工复现。
+
+### 5.1 功能测试脚本 roce_func_test.sh
+
+perftest 单 QP 六项之外的基线项目用 `roce_func_test.sh` 一次跑完：4 QP 带宽、UD、RDMA CM 互通 18 项、
+本机环回 CM、NCCL 双机六个集合、GPU 显存 perftest 与 NCCL GPUDirect。每项先打出两端命令，
+再给结果与本卡错误计数增量，最后打印汇总表（OK / WARN / FAIL / SKIP），结果存在 `tools/work/func/` 下。
+
+```bash
+./tools/roce_func_test.sh --check                  # 只做测前检查（两端驱动、占用、GPU、NCCL），不跑流量
+./tools/roce_func_test.sh --label <固件版本>        # 全部组：q4 ud cm loop nccl gdr ncclgdr
+./tools/roce_func_test.sh --only cm,loop           # 只跑指定的组
+./tools/roce_func_test.sh --skip nccl,ncclgdr      # 跳过指定的组
+```
+
+NCCL 两组需要两端都有 GPU、NCCL 与 nccl-tests（路径用 `NCCL_HOME` / `NCCL_TESTS` 指定）和同版本 OpenMPI；
+GPUDirect 两组需要 NVIDIA 开源内核模块（dma-buf）。缺前提的组标 SKIP 并给出原因，不影响其他组。
 PTEOF
 
 # 上面的文档用带引号的 heredoc（正文里有反引号和 $，不能让 shell 展开），
@@ -1001,7 +1018,7 @@ fi
 # 所以放进包里直接跑也行（见脚本头部的路径探测）。
 # yuanrdma_install.sh 在包内默认只做系统软件包 / Quartus / CUDA 三组，仿真依赖跳过。
 mkdir -p "$OUT/tools"
-for t in flash_and_init.sh roce_perf_test.sh yuanrdma_install.sh; do
+for t in flash_and_init.sh roce_perf_test.sh roce_func_test.sh yuanrdma_install.sh; do
     if [ -f "$HERE/$t" ]; then
         cp "$HERE/$t" "$OUT/tools/$t"
         chmod +x "$OUT/tools/$t"
