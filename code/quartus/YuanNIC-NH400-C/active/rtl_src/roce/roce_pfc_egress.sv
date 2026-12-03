@@ -39,10 +39,16 @@ module roce_pfc_egress #(
     output wire                 m_last,
     output wire                 hold          // 观测：本拍有帧被挡在出口
 );
+    // pause 多打一拍（pause_p → pause_q）。B0138 mac_clk 第三组 +0.008 是 `u_pfc|pause_lvl → gen_lane[0].u_engine|u_pfc_egress|pause_q`，
+    // 0 级逻辑、纯长线 2.16 ns（u_pfc 在 roce_top 中间、lane 0 在边上），一个寄存器到另一个寄存器之间重定时没有寄存器可挪。
+    // 多一级后两段各走一半（pause_p 可被放到中途或推进超级寄存器）。代价：pause 生效晚 1 个 mac_clk 拍（2.4 ns），
+    // 802.3bs 要求 905 quanta ≈ 1.16 µs 内停发，可以忽略。端口行为 = 改前模块的 pause 输入延迟 1 拍（test/sim/pfc_egress_delay 逐拍核对）。
+    reg  [8:0] pause_p;
     reg  [8:0] pause_q;
     reg        gate_q;
     always @(posedge clk) begin
-        pause_q <= pause;
+        pause_p <= pause;
+        pause_q <= pause_p;
         gate_q  <= gate_enable;
     end
 

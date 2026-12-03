@@ -54,7 +54,13 @@ module roce_dma_rd_align #(
     output reg   [DW/8-1:0]   out_keep,
     output reg                out_last,
     output reg   [TAG_W-1:0]  out_tag,
-    output reg                out_error
+    output reg                out_error,
+    // out_keep 高半（字节 DW/16 及以上）是否有 1 = |out_keep[DW/8-1:DW/16]，与 out_keep 同拍装载的寄存器。
+    // 给下游 roce_dma_rd_narrow 判「要不要拆拍」用，省掉它对 keep 高半的 128 位或（B0138 core_clk
+    // out_keep → u_rd_narrow reduce_or → s_ready → 本模块 can_advance → 输出寄存器使能，lv6，+0.025；
+    // bytes_remaining → u_rd_narrow reduce_or，lv7，+0.040）。out_keep 只在下面两处装 low_bits_mask(output_bytes)，
+    // 其高半非 0 ⇔ output_bytes > BEAT_BYTES/2 ⇔ bytes_remaining > BEAT_BYTES/2（output_bytes = min(bytes_remaining, BEAT_BYTES)）。
+    output reg                out_hi
 );
     localparam int BEAT_BYTES = DW / 8;             // 128 / 256
     localparam int SHIFT_W    = AW;                 // 7 / 8
@@ -137,6 +143,7 @@ module roce_dma_rd_align #(
                     out_data  <= shift_zero ? in_data
                                             : shift_right_bytes({in_data, previous_beat}, byte_shift);
                     out_keep  <= low_bits_mask(output_bytes[BYTE_W-1:0]);
+                    out_hi    <= (bytes_remaining > 13'(BEAT_BYTES / 2));
                     out_last  <= last_output;
                     out_tag   <= cur_tag;
                     out_error <= error_seen | in_error;
@@ -147,6 +154,7 @@ module roce_dma_rd_align #(
                 out_valid <= 1'b1;
                 out_data  <= shift_right_bytes({{DW{1'b0}}, previous_beat}, byte_shift);
                 out_keep  <= low_bits_mask(output_bytes[BYTE_W-1:0]);
+                out_hi    <= (bytes_remaining > 13'(BEAT_BYTES / 2));
                 out_last  <= 1'b1;
                 out_tag   <= cur_tag;
                 out_error <= error_seen;

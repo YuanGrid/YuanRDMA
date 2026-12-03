@@ -34,6 +34,7 @@ module roce_dma #(
     input  wire                   dma_read_ready,
     output wire  [RD_DW-1:0]      dma_read_data,
     output wire  [RD_DW/8-1:0]    dma_read_keep,
+    output wire                   dma_read_hi,       // = |dma_read_keep 高半，寄存器（rd_align out_hi）
     output wire                   dma_read_last,
     output wire  [TAG_W-1:0]      dma_read_tag,
     output wire                   dma_read_error,
@@ -315,7 +316,7 @@ module roce_dma #(
         .clk(clk), .rst(rst),
         .meta_valid(read_meta_valid), .meta_ready(read_meta_ready), .meta_address_low(read_meta_address_low), .meta_length(read_meta_length), .meta_tag(read_meta_tag),
         .in_valid(read_beat_valid), .in_ready(read_beat_ready), .in_data(read_beat_data), .in_error(read_beat_error),
-        .out_valid(dma_read_valid), .out_ready(dma_read_ready), .out_data(dma_read_data), .out_keep(dma_read_keep),
+        .out_valid(dma_read_valid), .out_ready(dma_read_ready), .out_data(dma_read_data), .out_keep(dma_read_keep), .out_hi(dma_read_hi),
         .out_last(dma_read_last), .out_tag(dma_read_tag), .out_error(dma_read_error)
     );
 

@@ -59,9 +59,12 @@ module roce_tx_out #(
     wire [BEAT_BYTES-1:0] staging_keep;
     wire [LBW-1:0] staging_last_bytes;
     wire [LBW-1:0] staging_last_beat_bytes;
+    // S_READY_REG=1：frame_ready 是寄存器输出。B0138 core_clk 第三组（+0.021 / +0.035，lv3-4）是本 FIFO 的
+    // s_rst_sync3_reg → s_axis_tready（与 full 比较同一级）→ roce_tx → u_read_data_skid main_data 使能；frame_push 也经它
+    // 进 u_icrc（u_tx reduce_nor → u_icrc din_reg +0.040）。改后这两条都从寄存器起步。代价：FIFO 满→不满时 ready 晚 1 拍。
     axis_async_fifo #(
         .DEPTH(64 / PAIR), .DATA_WIDTH(DW), .KEEP_ENABLE(0), .LAST_ENABLE(1),
-        .USER_ENABLE(1), .USER_WIDTH(2*LBW + BEAT_BYTES)
+        .USER_ENABLE(1), .USER_WIDTH(2*LBW + BEAT_BYTES), .S_READY_REG(1)
     ) u_staging_fifo (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata(frame_data), .s_axis_tkeep('0), .s_axis_tvalid(frame_valid), .s_axis_tready(frame_ready),

@@ -793,7 +793,9 @@ module roce_top
     wire [DATA_W-1:0]  lanes_tx_data;
     wire [USERF_W-1:0] lanes_tx_last_bytes;
     wire [2:0]         lane_mux_debug_state;
-    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_lane_tx_mux (
+    // 第二级输入侧开 IN_SKID（两级 mux 之间的 valid / ready 环，B0138 mac_clk 最差 +0.000，见 roce_tx_mux.sv）。
+    // RoCE 发送多 1 个 mac_clk 拍；第一级与 u_tx_mux（与 QDMA 合流）不变。
+    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W), .IN_SKID(1'b1)) u_lane_tx_mux (
         .clk(mac_clk), .rst_n(~dp_mac_rst_lmux),
         .in_valid({pair23_tx_valid, pair01_tx_valid}),
         .in_data({pair23_tx_data, pair01_tx_data}),

@@ -243,9 +243,13 @@ module roce_rx_demux
             // 每 lane 一份跨域 FIFO：s 侧 mac_clk、m 侧 core_clk。
             // FRAME_FIFO=0：本模块保证一帧只会进同一个 lane，不会跨 lane 打断。
             // 实例路径 gen_lane[n].u_fifo 被 roce.sdc 的 CDC 偏斜约束按名字引用，不能改名。
+            // S_READY_REG=1：fifo_ready 是寄存器输出。B0138 mac_clk 第二差的一组（+0.002，499 条）是
+            // wr_ptr_gray_reg → full（2 级）→ fifo_ready[skid_lane] → in_ready → u_loopback|u_skb2 main_data 使能，4 级；
+            // 改后 full 的比较挪到 s_ready_reg 之前，in_ready 只剩寄存器 → 4 选 1 → 或门。代价：FIFO 满→不满时 ready 晚 1 拍
+            // （读指针用晚一拍的同步值，只会更保守），lane_stall 计数在满的时候多算这 1 拍。
             axis_async_fifo #(
                 .DEPTH(DEPTH*OUT_DW/8), .DATA_WIDTH(OUT_DW), .KEEP_ENABLE(1), .KEEP_WIDTH(OUT_DW/8),
-                .LAST_ENABLE(1), .USER_ENABLE(0)
+                .LAST_ENABLE(1), .USER_ENABLE(0), .S_READY_REG(1)
             ) u_fifo (
                 .s_clk(mac_clk), .s_rst(mac_rst),
                 .s_axis_tdata(fifo_wdata), .s_axis_tkeep(fifo_wkeep),

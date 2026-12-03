@@ -14,7 +14,10 @@
 module roce_dma_rd_narrow #(
     parameter int DW       = 2048,
     parameter int TAG_W    = 4,
-    parameter int WIDE_TAG = 2
+    parameter int WIDE_TAG = 2,
+    // 1 = 「keep 高半是否有字节」用上游寄存好的 s_hi（roce_dma_rd_align 的 out_hi），不再对 s_keep 高半做 DW/16 位或；
+    // 0 = 原结构逐字不变（s_hi 不用）。两者在上游 keep 由 rd_align 直接给出时逐拍相同（test/sim/rd_narrow_hi 逐拍核对）。
+    parameter bit HI_IN    = 1'b0
 )(
     input  wire              clk,
     input  wire              rst,
@@ -25,6 +28,7 @@ module roce_dma_rd_narrow #(
     input  wire              s_last,
     input  wire [TAG_W-1:0]  s_tag,
     input  wire              s_error,
+    input  wire              s_hi,          // HI_IN=1 时用：= |s_keep[DW/8-1:DW/16]，上游寄存
     output wire              m_valid,
     input  wire              m_ready,
     output wire [DW-1:0]     m_data,
@@ -38,7 +42,7 @@ module roce_dma_rd_narrow #(
 
     reg  phase;                                    // 1 = 正在送当前宽拍的高半
     wire wide   = (s_tag == TAG_W'(WIDE_TAG));
-    wire has_hi = |s_keep[DW/8-1:HK];
+    wire has_hi = HI_IN ? s_hi : |s_keep[DW/8-1:HK];
     wire split  = !wide && has_hi;
 
     assign m_valid = s_valid;

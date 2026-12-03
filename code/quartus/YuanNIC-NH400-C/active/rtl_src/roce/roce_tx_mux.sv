@@ -12,7 +12,15 @@ module roce_tx_mux #(
     // tlast 永远不来，in_packet 卡在 1，另一路被永久挡住 —— 整条 TX 停摆（ping 都不通）。
     // 超时后主动放弃这个残包：in_packet 清零、切换优先口、abort 计数 +1。
     // 残包已经发到线上，对端会按 FCS/ICRC 扔掉，代价只是丢一个包，换回通路可用。
-    parameter int IDLE_TIMEOUT = 4096
+    parameter int IDLE_TIMEOUT = 4096,
+    // 输入侧两级 skid（roce_skid，s_ready 全寄存器）。B0138 mac_clk 最差（+0.000，13 端点）与 B0135（+0.020）都是
+    // 「上游 roce_tx_mux 出口 slice 的 filled → 本级 chosen_port → in_ready → 回到上游 slice 的状态」这个只有一个寄存器的环：
+    // 本级 ready 依赖上游 valid（chosen_port 由 in_valid 定），上游 valid 又依赖本级 ready，重定时挪不出余量，
+    // 而两级 mux 各贴各的 lane（B0138：X230 ↔ X216，再加上被推到 X258 / X222 的超级寄存器）。
+    // 开 IN_SKID 后上游看到的 ready 来自 skid 的寄存器（环在 skid 与上游 slice 之间变成两个寄存器的往返），
+    // 「valid → chosen_port → ready → 状态」只在 skid 与本级之间（贴在一起）。代价：本级多 1 拍延迟、2 × 2 ×（DATA_W + USERF_W + 1）个寄存器；
+    // roce_skid 满速 1 拍/拍，上游包内连续则 skid 输出包内连续（不引入包内气泡）。0 = 原结构逐字不变。
+    parameter bit IN_SKID = 1'b0
 )(
     input  wire                clk,
     input  wire                rst_n,
@@ -37,11 +45,38 @@ module roce_tx_mux #(
     reg [15:0] abort_count;
     reg [15:0] idle_count;
 
-    wire       chosen_port = in_packet ? selected_port : (in_valid[priority_port] ? priority_port : ~priority_port);
-    wire       chosen_valid    = in_valid[chosen_port];
+    // 本级仲裁看到的输入（IN_SKID=0 时就是端口本身）
+    wire [1:0]           iv;
+    wire [2*DATA_W-1:0]  id;
+    wire [2*USERF_W-1:0] ilb;
+    wire [1:0]           il;
+    wire [1:0]           ir;
+    genvar p;
+    generate
+        if (IN_SKID) begin : gen_in_skid
+            for (p = 0; p < 2; p = p + 1) begin : gen_port
+                roce_skid #(.WIDTH(DATA_W + USERF_W + 1)) u_in_skid (
+                    .clk(clk), .rst(!rst_n),
+                    .s_valid(in_valid[p]), .s_ready(in_ready[p]),
+                    .s_data({in_last[p], in_last_bytes[p*USERF_W +: USERF_W], in_data[p*DATA_W +: DATA_W]}),
+                    .m_valid(iv[p]), .m_ready(ir[p]),
+                    .m_data({il[p], ilb[p*USERF_W +: USERF_W], id[p*DATA_W +: DATA_W]})
+                );
+            end
+        end else begin : gen_no_skid
+            assign iv = in_valid;
+            assign id = in_data;
+            assign ilb = in_last_bytes;
+            assign il = in_last;
+            assign in_ready = ir;
+        end
+    endgenerate
+
+    wire       chosen_port = in_packet ? selected_port : (iv[priority_port] ? priority_port : ~priority_port);
+    wire       chosen_valid    = iv[chosen_port];
     wire       slice_ready;
 
-    assign in_ready = {chosen_port & slice_ready, ~chosen_port & slice_ready};
+    assign ir = {chosen_port & slice_ready, ~chosen_port & slice_ready};
 
     // 包内空洞判定：在包里、本拍没有数据可发
     wire       in_gap   = in_packet && !chosen_valid;
@@ -63,9 +98,9 @@ module roce_tx_mux #(
                 abort_count <= abort_count + 16'd1;
         end else if (chosen_valid && slice_ready) begin
             selected_port  <= chosen_port;
-            in_packet <= !in_last[chosen_port];
+            in_packet <= !il[chosen_port];
             idle_count <= 16'd0;
-            if (in_last[chosen_port])
+            if (il[chosen_port])
                 priority_port <= ~chosen_port;
         end else begin
             idle_count <= in_gap ? (idle_count + 16'd1) : 16'd0;
@@ -80,12 +115,12 @@ module roce_tx_mux #(
         .MODE    ("full" )
     ) u_out_slice (
         .s_axis_tvalid (chosen_valid                                  ),
-        .s_axis_tdata  (in_data[chosen_port*DATA_W +: DATA_W]      ),
+        .s_axis_tdata  (id[chosen_port*DATA_W +: DATA_W]           ),
         .s_axis_tkeep  ('0                                 ),
-        .s_axis_tlast  (in_last[chosen_port]                       ),
+        .s_axis_tlast  (il[chosen_port]                            ),
         .s_axis_tid    (1'b0                               ),
         .s_axis_tdest  (1'b0                               ),
-        .s_axis_tuser  (in_last_bytes[chosen_port*USERF_W +: USERF_W]    ),
+        .s_axis_tuser  (ilb[chosen_port*USERF_W +: USERF_W]        ),
         .s_axis_tready (slice_ready                                  ),
         .m_axis_tvalid (out_valid                            ),
         .m_axis_tdata  (out_data                             ),

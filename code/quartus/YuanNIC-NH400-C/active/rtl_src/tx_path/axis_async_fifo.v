@@ -72,7 +72,17 @@ module axis_async_fifo #
     // Enable pause request input
     parameter PAUSE_ENABLE = 0,
     // Pause between frames
-    parameter FRAME_PAUSE = FRAME_FIFO
+    parameter FRAME_PAUSE = FRAME_FIFO,
+    // s_axis_tready 改成寄存器输出（只支持 FRAME_FIFO=0、MARK_WHEN_FULL=0；0 = 原结构逐位不变）。
+    // 原来 s_axis_tready = !full && !s_rst_sync3_reg，full 是写指针格雷码与同步过来的读指针（rd_ptr_gray_sync2_reg）
+    // 的 ADDR_WIDTH+1 位比较，2 级 LUT，上游再拿它去驱动宽寄存器的装载使能。B0138 mac_clk 第二差的一组
+    // （+0.002，138 端点 / 499 条）就是 roce_rx_demux 各 lane FIFO 的 wr_ptr_gray_reg → full → fifo_ready 4 选 1
+    // → in_ready → u_loopback|u_skb2 main_data 使能（扇出 223），4 级。
+    // 开启后 s_ready_reg 在上一拍按「本拍写完后的写指针」与「当前的 rd_ptr_gray_sync2_reg」算 full：读指针用的是
+    // 晚一拍的值，而读指针只会前进，所以只会比原来更早判满、更晚解满（满→不满晚 1 拍），不会在原来判满时给 ready，
+    // FIFO 不会多写（台子 test/sim/async_fifo_sready 每拍检查 s_axis_tready ⇒ 原来的 ready）。
+    // 不拿 rd_ptr_gray_sync1_reg 去算——那是同步器第一级，接组合逻辑会破坏同步链。
+    parameter S_READY_REG = 0
 )
 (
     /*
@@ -169,6 +179,11 @@ initial begin
 
     if (MARK_WHEN_FULL && !LAST_ENABLE) begin
         $error("Error: MARK_WHEN_FULL set requires LAST_ENABLE set (instance %m)");
+        $finish;
+    end
+
+    if (S_READY_REG && (FRAME_FIFO || MARK_WHEN_FULL)) begin
+        $error("Error: S_READY_REG requires FRAME_FIFO and MARK_WHEN_FULL clear (instance %m)");
         $finish;
     end
 end
@@ -291,7 +306,23 @@ reg good_frame_sync2_reg = 1'b0;
 reg good_frame_sync3_reg = 1'b0;
 reg good_frame_sync4_reg = 1'b0;
 
-assign s_axis_tready = (FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : (!full || MARK_WHEN_FULL)) && !s_rst_sync3_reg;
+// S_READY_REG：见参数说明。下一拍的写指针 = 本拍复位中（s_rst_sync3_reg）为 0，本拍真写入为 +1，否则不变
+// （FRAME_FIFO=0、MARK_WHEN_FULL=0 时 wr_ptr_gray_reg 只有这三种去向；drop_frame_reg 时收下但不写）。
+// s_rst 那几拍指针被清零、写入被丢弃，s_ready_reg 不看 s_rst（不加 mac_rst 的扇出）：s_rst 撤销的那一拍
+// wr_ptr / rd_ptr_gray_sync2 都是 0，此时给不给 ready 都不会多写，下一拍起按上式算。
+reg s_ready_reg = 1'b0;
+wire s_ready_push = s_axis_tready && s_axis_tvalid && !(drop_frame_reg && LAST_ENABLE);
+wire [ADDR_WIDTH:0] s_ready_full_cmp = rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}};
+wire s_ready_full_inc  = bin2gray(wr_ptr_reg + 1) == s_ready_full_cmp;
+wire s_ready_full_hold = wr_ptr_gray_reg == s_ready_full_cmp;
+wire s_ready_full_zero = {ADDR_WIDTH+1{1'b0}} == s_ready_full_cmp;
+wire s_ready_full_next = s_rst_sync3_reg ? s_ready_full_zero : (s_ready_push ? s_ready_full_inc : s_ready_full_hold);
+always @(posedge s_clk) begin
+    s_ready_reg <= !s_ready_full_next && !s_rst_sync2_reg;
+end
+
+assign s_axis_tready = S_READY_REG ? s_ready_reg :
+                       (FRAME_FIFO ? (!full || (full_wr && DROP_OVERSIZE_FRAME) || DROP_WHEN_FULL) : (!full || MARK_WHEN_FULL)) && !s_rst_sync3_reg;
 
 wire [WIDTH-1:0] s_axis;
 

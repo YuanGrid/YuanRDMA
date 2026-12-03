@@ -121,6 +121,14 @@ module roce_dma_wr_align #(
 
     wire [13:0] request_end_offset = {7'd0, request_address_low} + {1'b0, request_length};
 
+    // B0138 core_clk 第二组 rst_dma → beats_needed +0.019（B0135 同组 +0.009）：只有 request_active / write_valid
+    // 两位挂复位，其余请求字段与输出数据寄存器放进下面不带复位的 always。原来它们都在 `if (rst) ... else` 的 else 里，
+    // 综合把 !rst 并进每一位的装载使能：rst_dma（X233,Y142）→ 使能 LUT（X186,Y226，1.9 ns）→ 175 扇出 → 跨 90 列的寄存器
+    // （1.4 ns），rst_dma 的负载里本模块占了几千位。现在 rst_dma 在本模块只到这两位；数据寄存器的使能只看本地的
+    // request_active / produce_beat。
+    // 端口行为：复位结束后 request_active = 0，第一拍起请求字段按空闲照常装载，与改前逐拍相同；write_data / strobe / last /
+    // half_valid 只在复位那几拍里可能被「复位前正在出的拍」改写（改前保持），而那时及之后直到下一次 produce_beat，
+    // write_valid 都是 0，下游（u_w_fifo）只在 valid 时采样，看不到差别。
     always @(posedge clk) begin
         if (rst) begin
             request_active <= 1'b0;
@@ -128,50 +136,56 @@ module roce_dma_wr_align #(
         end else begin
             if (write_valid && write_ready)
                 write_valid <= 1'b0;
-
-            if (!request_active) begin
-                // 空闲时请求字段每拍都跟着输入装载，装载使能只看本地的 request_active；request_valid
-                // （roce_dma 的 write_request_start）只进 request_active 这一位（B0123 时序）。原来是
-                // 「!request_active && request_valid」整体装载：write_request_start 由 roce_dma 的握手组合出来，
-                // 要走长线去驱动一千多位寄存器的使能（扇出 45，B0122 core_clk 余量 0 的那簇路径）。
-                // 空闲时这些字段没有任何读者（produce_beat 要求 request_active），request_valid 那拍装进来的
-                // 正是被受理的请求，所以端口行为逐拍不变；每请求仍是「装载 1 拍 + 出拍」，不多空拍。
-                request_active    <= request_valid;
-                beat_index        <= 7'd0;
-                // B6393：零长度时 end_offset 可为 0，ceil 结果为 0 会让 produce_beat
-                // （beat_index < beat_count）恒假 → request_active 永不清 → request_ready
-                // 恒 0，把这条写客户端与同引擎的读客户端一起堵死。钳到 1 拍：退化成
-                // 一拍全 0 strobe 的合法 AXI 写，对长度 ≥1 是等价变换。
-                beat_count        <= (((request_end_offset + 14'(BB - 1)) >> LB) == 14'd0) ? 7'd1
-                                                                          : 7'((request_end_offset + 14'(BB - 1)) >> LB);
-                half_count        <= (((request_end_offset + 14'd127) >> 7) == 14'd0) ? 7'd1
-                                                                          : 7'((request_end_offset + 14'd127) >> 7);
-                right_shift_bytes <= RSHIFT_W'(128) - {1'b0, request_address_low};
-                start_offset      <= {7'd0, request_address_low};
-                // B2：前半段的 end 先装 mid（s 不在 DW 边界，mid = {s[6:2] + 1, 2'b00} ≤ 124），后半段的 end 另存
-                end_offset        <= request_dw_split ? 14'({request_address_low[6:2] + 6'd1, 2'b00}) : request_end_offset;
-                beats_needed      <= 7'((request_length + 13'(BB - 1)) >> LB);
-                first_burst_beats <= request_first_burst_beats;
-                head_split        <= request_head_split;
-                previous_beat     <= 1024'd0;
-            end else if (produce_beat) begin
-                if (!dw_first)
-                    beat_index <= beat_index + 7'd1;
-                if (take_input) begin
-                    previous_beat <= write_data_in[DW-1 -: 1024];
-                    beats_needed  <= beats_needed - 7'd1;
-                end
-                write_valid      <= 1'b1;
-                if (!dw_replay)                  // B2 后半段：数据就是前半段那一拍（此时 beats_needed == 0，不取输入）
-                    write_data   <= beat_data;
-                write_strobe     <= beat_strobe;
-                write_last       <= beat_last;
-                write_half_valid <= beat_half_valid;
-                if (dw_first) begin              // B2 前半段出完：换成后半段 [mid, end)，同一拍再出一次
-                    start_offset <= end_offset;
-                    end_offset   <= {6'd0, dw_end};
-                end else if (beat_index + 7'd1 == beat_count)
+            if (!request_active)
+                request_active <= request_valid;
+            else if (produce_beat) begin
+                write_valid <= 1'b1;
+                if (!dw_first && (beat_index + 7'd1 == beat_count))   // B2 前半段出完不结束（同一拍还要出后半段）
                     request_active <= 1'b0;
+            end
+        end
+    end
+
+    always @(posedge clk) begin
+        if (!request_active) begin
+            // 空闲时请求字段每拍都跟着输入装载，装载使能只看本地的 request_active；request_valid
+            // （roce_dma 的 write_request_start）只进 request_active 这一位（B0123 时序）。原来是
+            // 「!request_active && request_valid」整体装载：write_request_start 由 roce_dma 的握手组合出来，
+            // 要走长线去驱动一千多位寄存器的使能（扇出 45，B0122 core_clk 余量 0 的那簇路径）。
+            // 空闲时这些字段没有任何读者（produce_beat 要求 request_active），request_valid 那拍装进来的
+            // 正是被受理的请求，所以端口行为逐拍不变；每请求仍是「装载 1 拍 + 出拍」，不多空拍。
+            beat_index        <= 7'd0;
+            // B6393：零长度时 end_offset 可为 0，ceil 结果为 0 会让 produce_beat
+            // （beat_index < beat_count）恒假 → request_active 永不清 → request_ready
+            // 恒 0，把这条写客户端与同引擎的读客户端一起堵死。钳到 1 拍：退化成
+            // 一拍全 0 strobe 的合法 AXI 写，对长度 ≥1 是等价变换。
+            beat_count        <= (((request_end_offset + 14'(BB - 1)) >> LB) == 14'd0) ? 7'd1
+                                                                      : 7'((request_end_offset + 14'(BB - 1)) >> LB);
+            half_count        <= (((request_end_offset + 14'd127) >> 7) == 14'd0) ? 7'd1
+                                                                      : 7'((request_end_offset + 14'd127) >> 7);
+            right_shift_bytes <= RSHIFT_W'(128) - {1'b0, request_address_low};
+            start_offset      <= {7'd0, request_address_low};
+            // B2：前半段的 end 先装 mid（s 不在 DW 边界，mid = {s[6:2] + 1, 2'b00} ≤ 124），后半段的 end 另存
+            end_offset        <= request_dw_split ? 14'({request_address_low[6:2] + 6'd1, 2'b00}) : request_end_offset;
+            beats_needed      <= 7'((request_length + 13'(BB - 1)) >> LB);
+            first_burst_beats <= request_first_burst_beats;
+            head_split        <= request_head_split;
+            previous_beat     <= 1024'd0;
+        end else if (produce_beat) begin
+            if (!dw_first)
+                beat_index <= beat_index + 7'd1;
+            if (take_input) begin
+                previous_beat <= write_data_in[DW-1 -: 1024];
+                beats_needed  <= beats_needed - 7'd1;
+            end
+            if (!dw_replay)                  // B2 后半段：数据就是前半段那一拍（此时 beats_needed == 0，不取输入）
+                write_data   <= beat_data;
+            write_strobe     <= beat_strobe;
+            write_last       <= beat_last;
+            write_half_valid <= beat_half_valid;
+            if (dw_first) begin              // B2 前半段出完：换成后半段 [mid, end)，同一拍再出一次
+                start_offset <= end_offset;
+                end_offset   <= {6'd0, dw_end};
             end
         end
     end

@@ -312,6 +312,13 @@ module roce_req
     reg          wqe_write_enable;
     reg  [WQE_ADDR_W-1:0] wqe_write_address;
     reg  [1023:0] wqe_write_data;
+    // B0138 core_clk 最差路径（+0.003）：wqe_write_data 原来在取指块里「!rst && dma_read_valid」时才装，
+    // dma_read_valid 由读数据 skid 的 tag 译码而来（roce_dma_arb），这个使能扇出到 1024 位寄存器、跨约 140 列
+    // （u_read_data_skid tag → u_arb → u_req 使能 LUT → wqe_write_data ena，末跳 2.0 ns）。
+    // 改成每拍无条件跟着 dma_read_data 走、不挂复位：它只在 wqe_write_enable = 1 的那拍被 RAM 写口读，
+    // 而 wqe_write_enable 只在 dma_read_valid 那拍的下一拍为 1（其余每拍清 0），那一拍装进来的正是同一拍的读数据，
+    // 所以写进 wqe_ram 的内容与地址逐拍不变；tag 译码只剩写使能 / 地址 / done 这几位。
+    always @(posedge clk) wqe_write_data <= dma_read_data;
     always @(posedge clk) begin
         if (wqe_write_enable)  wqe_ram[wqe_write_address]   <= wqe_write_data;   // WQE 是 64 B，高 512 位由 rd_align 的 keep 屏蔽、恒 0
         if (meta_write_enable) meta_ram[meta_write_address] <= meta_write_data;
@@ -615,10 +622,9 @@ module roce_req
                 fetch_round_robin <= fetch_req_qp + QP_LW'(1);
             end
             if (dma_read_valid) begin
-                // 写数据照旧每拍装（不把 kind 加进 1024 位数据的装载使能）；只有写使能与 done 看 kind
+                // 写数据 wqe_write_data 在下面单独的 always 里每拍无条件装；只有写使能与 done 看 kind
                 wqe_write_enable       <= !fetch_owner_dbr;
                 wqe_write_address       <= {fetch_owner_qp, qp_fetch_done[fetch_owner_qp][4:0]};
-                wqe_write_data       <= dma_read_data;
                 if (!fetch_owner_dbr)
                     qp_fetch_done[fetch_owner_qp]    <= qp_fetch_done[fetch_owner_qp] + 16'd1;
                 fetch_owner_read_pointer       <= fetch_owner_read_pointer + 7'd1;

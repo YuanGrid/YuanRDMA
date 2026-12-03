@@ -297,7 +297,7 @@ module roce_engine
     assign client_write_data[2*WR_DW +: WR_DW]      = WR_DW'(cq_dma_write_data);
 
     wire          dn_read_request_valid, dn_read_request_ready, dn_read_valid, dn_read_ready;
-    wire          dn_read_last, dn_read_error;
+    wire          dn_read_last, dn_read_error, dn_read_hi;
     wire [63:0]   dn_read_request_address, dn_read_request_page1;
     wire [RD_DW/8-1:0] dn_read_keep;
     wire [12:0]   dn_read_request_length, dn_write_request_length;
@@ -398,10 +398,11 @@ module roce_engine
     wire [RD_DW-1:0]   nr_read_data;
     wire [RD_DW/8-1:0] nr_read_keep;
     wire [3:0]         nr_read_tag;
-    roce_dma_rd_narrow #(.DW(RD_DW), .TAG_W(4), .WIDE_TAG(2)) u_rd_narrow (
+    // HI_IN=1，「keep 高半有没有字节」用 u_dma 里 rd_align 寄存好的 dn_read_hi，不再对 dn_read_keep 高半做 128 位或。
+    roce_dma_rd_narrow #(.DW(RD_DW), .TAG_W(4), .WIDE_TAG(2), .HI_IN(1'b1)) u_rd_narrow (
         .clk(core_clk), .rst(rst_glue),
         .s_valid(dn_read_valid), .s_ready(dn_read_ready), .s_data(dn_read_data), .s_keep(dn_read_keep),
-        .s_last(dn_read_last), .s_tag(dn_read_tag), .s_error(dn_read_error),
+        .s_last(dn_read_last), .s_tag(dn_read_tag), .s_error(dn_read_error), .s_hi(dn_read_hi),
         .m_valid(nr_read_valid), .m_ready(nr_read_ready), .m_data(nr_read_data), .m_keep(nr_read_keep),
         .m_last(nr_read_last), .m_tag(nr_read_tag), .m_error(nr_read_error)
     );
@@ -445,7 +446,7 @@ module roce_engine
         .dma_read_request_length(dn_read_request_length),
         .dma_read_request_tag(dn_read_request_tag),
         .dma_read_valid(dn_read_valid), .dma_read_ready(dn_read_ready),
-        .dma_read_data(dn_read_data), .dma_read_keep(dn_read_keep),
+        .dma_read_data(dn_read_data), .dma_read_keep(dn_read_keep), .dma_read_hi(dn_read_hi),
         .dma_read_last(dn_read_last), .dma_read_tag(dn_read_tag),
         .dma_read_error(dn_read_error),
         .dma_write_request_valid(dn_write_request_valid),
