@@ -65,7 +65,8 @@ struct yuanrdma_qp {
 	volatile uint32_t *sq_dbr;
 	volatile uint32_t *sq_arm;
 	uint32_t sq_arm_seen;
-	bool sq_dbr_ring_always;		/* YUANRDMA_SQ_DBR=0：仍写 sq_dbr（硬件会读），但每次都敲门铃（A/B 用） */
+	bool sq_dbr_ring_always;		/* YUANRDMA_SQ_DBR=ring：仍写 sq_dbr（硬件会读），但每次都敲门铃（只作诊断，
+						 * 比纯门铃慢）；YUANRDMA_SQ_DBR=0 是 QP 不开功能，见 yuanrdma_create_qp */
 	uint32_t rq_producer, rq_consumer;
 	uint32_t rq_db_producer;		/* 最近一次写进 RQ 门铃的 rq_producer（recv_lock 保护），见 rq_ring_doorbell */
 	uint64_t *sq_wr_id;

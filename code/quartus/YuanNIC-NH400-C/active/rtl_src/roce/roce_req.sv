@@ -20,7 +20,10 @@ module roce_req
     parameter int LANE_ID = 0,
     // RX payload 拍宽（1024 / 2048）。READ RESP 数据原样转给 DMA 写客户端，所以 dma_write_data
     // 与 rx_payload_data 同宽、同拍数（ceil(len / (RX_DW/8))），本模块不按字节数数拍，只看 last。
-    parameter int RX_DW = 1024
+    parameter int RX_DW = 1024,
+    // 提前 record 读的门限（SQ doorbell record）：上一次 record 读带回了新的 producer、
+    // 且已知未取的 WQE（producer - issued）少于它时，不等追上就再读一次 record。0 = 关（只在追上时读，即原来的行为）。
+    parameter int SQD_EARLY_TH = 32
 )(
     input  wire                    clk,
     input  wire                    rst,
@@ -214,8 +217,9 @@ module roce_req
     // provider：写 WQE → sq_dbr = producer → mfence → 读 sq_arm；与上次见到的不同才敲门铃并记下。
     // 硬件（每 QP 一个状态机，只在 QPC dw13[0]=1 时动作）：
     //   IDLE    已写过 epoch、不读 record；任何门铃 → RUN。
-    //   RUN     取指追上 producer（issued == producer）时经取指流水读一次 record（kind=record）→ RD1_WAIT。
-    //   RD1_WAIT 读回比 producer 新 → 更新 producer、回 RUN 接着取；否则 → ARM_REQ。
+    //   RUN     取指追上 producer（issued == producer）时经取指流水读一次 record（kind=record）→ RD1_WAIT；
+    //           上一次 record 读带回了新 producer（sqd_early_ok）且已知未取 < SQD_EARLY_TH 时提前读（不等追上）。
+    //   RD1_WAIT 读回比 producer 新 → 更新 producer、回 RUN 接着取；没有新的：已追上 → ARM_REQ，还没追上（提前读）→ 回 RUN。
     //   ARM_REQ  epoch+1，经写口写 sq_arm（请求握手 → ARM_WAIT，同时清 woken）。
     //   ARM_WAIT 等**写完成**（AXI 读写通道不保序，必须等 B 再读，读才排在写之后）→ RD2_REQ。
     //   RD2_REQ  再读一次 record（收口读）→ RD2_WAIT。
@@ -242,6 +246,25 @@ module roce_req
     // QP 复位前发出的读若复位后才返回，新一代可能已经进到 RD1_WAIT，没有这一位旧读回会被当成新读回接收、
     // producer 跳到上一代的值（sq_dbr 台子 test_dbr_qp_reset 种子 2 抓到）。有了它，旧读回只会在 IDLE / RUN 时到达，被忽略。
     reg  [LANE_QPS-1:0] sqd_rd_busy;
+    // 提前 record 读（2026-11-30）。原来只在取指追上 producer 时读 record：这次读按序排在
+    // 已发出的 WQE 读后面（约一个读往返），读回之后才能发新的 WQE 读（又一个往返），而片上环 32 槽只够 TX 消耗约 416 拍
+    // （UD 1 KB，13 拍/包），provider 批量下发、硬件每次都是「追上才知道」时每次追上留下约 100 拍空档（sq_dbr 台子
+    // test_sq_dbr_tput 实测，-l 16 比门铃模式慢 10%；板上 B0132 慢 8%）。现在读回带来新值后，只要已知未取的少于门限
+    // 就再读一次，读往返与剩下的 WQE 读重叠。仍是每 QP 至多一个 record 读在途（sqd_rd_busy）；读回没有新的就不再提前读
+    // （sqd_early_ok 清掉），等追上按原流程读——provider 停下来时不会空转读 record。
+    //   sqd_near_q  ：(producer - issued) < SQD_EARLY_TH，寄存一拍。只决定要不要提前读，晚一拍只差一次读的时机，不影响正确性。
+    //   sqd_cu_q    ：issued == producer，寄存一拍。RD1_WAIT 读回没有新的时：1 → ARM_REQ（与原来相同），0 → 回 RUN。
+    //                晚一拍的两种情形都无害：刚追上却看成没追上 → 回 RUN，下一拍按追上再读一次再 ARM（多一个往返才空闲）；
+    //                门铃刚推进 producer 却看成已追上 → ARM_REQ，门铃已置 woken，收口读后回 RUN（与原来门铃撞收口相同）。
+    //   sqd_early_ok：读回带来新 producer（RD1_WAIT / RD2_WAIT）后**隔一拍**置 1（经 sqd_newrd_q）；本 QP 的 record 读握手的
+    //                下一拍（fetch_fired_*，全是寄存器，不接读 ready）清 0；QP 复位清 0。握手那拍 sqd_rd_busy 已置 1，晚一拍清不会多发一次。
+    //                隔一拍的原因：读回更新 producer 的那个沿 sqd_near_q 还是按更新前的 producer 算的（读回前已知未取很少，判成「近」），
+    //                若 early_ok 同沿置 1，下一拍就会按这个过时的「近」再发一次读——实测（sq_dbr 台子）读回后总是立刻再读，
+    //                门限形同虚设、record 读每个往返一次。隔一拍后 near_q 已按新 producer 重算。
+    reg  [LANE_QPS-1:0] sqd_near_q;
+    reg  [LANE_QPS-1:0] sqd_cu_q;
+    reg  [LANE_QPS-1:0] sqd_newrd_q;
+    reg  [LANE_QPS-1:0] sqd_early_ok;
     // 16 位序号比较：a 比 b 新（差在 1..32767）。SQ 深度 <= 4096，producer 与 issued 的差远小于 2^15。
     function automatic logic seq_newer(input [15:0] a, input [15:0] b);
         logic [15:0] d;
@@ -369,20 +392,38 @@ module roce_req
     // 地址落在 SQ 环分配区之外（sq_dbr 台子 test_dbr_off_reset_st2）。
     // 带上 sqd_en 后功能关的 QP 永远读 WQE（复位后读环内槽 0，与门铃时代相同）。sqd_en 是寄存器，
     // 并进 WQE 资格最后那一级 LUT（!=、<32 两项 → 再加一个输入），不加级。
+    // 提前 record 读：sqd_early_want 只由寄存器组成（state / early_ok / near_q / rd_busy），在比较器之外先合成，
+    // 并进两个 D 端最后那一级 LUT——资格多一项「RUN 且 early」、类型多一项「或 early」，不进 16 位比较的进位链。
+    // 类型按 fetch_dbr_q 定：没有可取的 WQE，或者要提前读（这时即使有可取的 WQE 也先发这一次 record 读，
+    // 之后 sqd_rd_busy 置 1，WQE 读照常继续；单 QP 取指每 5 拍一个读，多插一个读只占 5 拍的取指带宽）。
+    wire [LANE_QPS-1:0] sqd_early_want;
+    genvar sqd_ew;
+    generate
+        for (sqd_ew = 0; sqd_ew < LANE_QPS; sqd_ew = sqd_ew + 1) begin : gen_sqd_early
+            assign sqd_early_want[sqd_ew] = !sqd_rd_busy[sqd_ew] && (sqd_state[sqd_ew] == SQD_RUN) &&
+                                            sqd_early_ok[sqd_ew] && sqd_near_q[sqd_ew];
+        end
+    endgenerate
     always @(posedge clk) begin
         if (rst) begin
             fetch_eligible_q <= '0;
             fetch_dbr_q      <= '0;
+            sqd_near_q       <= '0;
+            sqd_cu_q         <= '0;
         end else
             for (int lq = 0; lq < LANE_QPS; lq++) begin
                 fetch_eligible_q[lq] <= ((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
                                          ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS))) ||
                                         (sqd_en[lq] && !sqd_rd_busy[lq] &&
                                          (((sqd_state[lq] == SQD_RUN) && (qp_fetch_issued[lq] == qp_sq_producer[lq])) ||
-                                          (sqd_state[lq] == SQD_RD2_REQ)));
+                                          (sqd_state[lq] == SQD_RD2_REQ))) ||
+                                        (sqd_en[lq] && sqd_early_want[lq]);
                 fetch_dbr_q[lq]      <= sqd_en[lq] &&
-                                        !((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
-                                          ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS)));
+                                        (!((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
+                                           ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS))) ||
+                                         sqd_early_want[lq]);
+                sqd_cu_q[lq]         <= (qp_fetch_issued[lq] == qp_sq_producer[lq]);
+                sqd_near_q[lq]       <= ((qp_sq_producer[lq] - qp_fetch_issued[lq]) < 16'(SQD_EARLY_TH));
             end
     end
 
@@ -490,6 +531,7 @@ module roce_req
     reg  [QP_LW-1:0] sqd_go_qp_q, sqd_done_qp_q;
     // 每 QP 的事件（常量下标展开，纯组合；输入全是寄存器，只有 fire_rec 带 fetch_fire）
     wire [LANE_QPS-1:0] sqd_hit_db, sqd_rd_ret, sqd_hit_rd, sqd_upd, sqd_fire_rec, sqd_go, sqd_done;
+    wire [LANE_QPS-1:0] sqd_fired_rec_d;   // 本 QP 的 record 读上一拍握手（全是寄存器，清 sqd_early_ok 用）
     wire [15:0]         sqd_cand [LANE_QPS];
     genvar sqd_gen;
     generate
@@ -507,6 +549,7 @@ module roce_req
             assign sqd_cand[sqd_gen]     = sqd_use_db ? sqd_db_val : sqd_rd_val;
             assign sqd_upd[sqd_gen]      = sqd_use_db ? sqd_newer_db : (sqd_hit_rd[sqd_gen] && sqd_newer_rd);
             assign sqd_fire_rec[sqd_gen] = fetch_fire && fetch_req_dbr && (fetch_req_qp == QP_LW'(sqd_gen));
+            assign sqd_fired_rec_d[sqd_gen] = fetch_fired_d && fetch_fired_dbr_d && (fetch_fired_qp_d == QP_LW'(sqd_gen));
             assign sqd_go[sqd_gen]       = sqd_go_q   && (sqd_go_qp_q   == QP_LW'(sqd_gen));
             assign sqd_done[sqd_gen]     = sqd_done_q && (sqd_done_qp_q == QP_LW'(sqd_gen));
         end
@@ -528,9 +571,11 @@ module roce_req
                 qp_fetch_done[lq]   <= 16'd0;
                 sqd_state[lq]       <= SQD_IDLE;
             end
-            sqd_en      <= '0;
-            sqd_woken   <= '0;
-            sqd_rd_busy <= '0;
+            sqd_en       <= '0;
+            sqd_woken    <= '0;
+            sqd_rd_busy  <= '0;
+            sqd_early_ok <= '0;
+            sqd_newrd_q  <= '0;
         end else begin
             if (fetch_fire) begin
                 // 握手在第三级完成：owner 记录发给 DMA 的那个 QP，自增它的 issued。
@@ -559,7 +604,7 @@ module roce_req
                     case (sqd_state[lq])
                         SQD_IDLE:     if (sqd_hit_db[lq])   sqd_state[lq] <= SQD_RUN;
                         SQD_RUN:      if (sqd_fire_rec[lq]) sqd_state[lq] <= SQD_RD1_WAIT;
-                        SQD_RD1_WAIT: if (sqd_hit_rd[lq])   sqd_state[lq] <= sqd_upd[lq] ? SQD_RUN : SQD_ARM_REQ;
+                        SQD_RD1_WAIT: if (sqd_hit_rd[lq])   sqd_state[lq] <= (sqd_upd[lq] || !sqd_cu_q[lq]) ? SQD_RUN : SQD_ARM_REQ;
                         SQD_ARM_REQ:  if (sqd_go[lq])       sqd_state[lq] <= SQD_ARM_WAIT;
                         SQD_ARM_WAIT: if (sqd_done[lq])     sqd_state[lq] <= SQD_RD2_REQ;
                         SQD_RD2_REQ:  if (sqd_fire_rec[lq]) sqd_state[lq] <= SQD_RD2_WAIT;
@@ -573,6 +618,9 @@ module roce_req
                 // 同一 QP 同时至多一个 record 读在途，握手与读回不会同拍（不随 QP 复位清）
                 if (sqd_fire_rec[lq])    sqd_rd_busy[lq] <= 1'b1;
                 else if (sqd_rd_ret[lq]) sqd_rd_busy[lq] <= 1'b0;
+                sqd_newrd_q[lq] <= sqd_hit_rd[lq] && sqd_upd[lq];
+                if (sqd_newrd_q[lq])          sqd_early_ok[lq] <= 1'b1;
+                else if (sqd_fired_rec_d[lq]) sqd_early_ok[lq] <= 1'b0;
             end
         end
         // S4：只遍历本 lane 的 32 项。全局号 = (lq << LANE_BITS) | LANE_ID 是**常量表达式**，
@@ -585,6 +633,8 @@ module roce_req
                 qp_fetch_done[lq] <= 16'd0;
                 sqd_state[lq] <= SQD_IDLE;
                 sqd_woken[lq] <= 1'b0;
+                sqd_early_ok[lq] <= 1'b0;
+                sqd_newrd_q[lq]  <= 1'b0;
             end
             // dw13[0] 在每次状态变化时重新锁存（内核每次 modify_qp 都整项写 QPC，dw13 随影子 QPC 保持）
             if (qp_state_change[(lq << LANE_BITS) | LANE_ID])

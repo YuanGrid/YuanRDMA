@@ -164,6 +164,8 @@ struct ibv_qp *yuanrdma_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *at
 	struct yuanrdma_create_qp_cmd_resp response = {};
 	struct ibv_create_qp command = {};
 	struct yuanrdma_qp *qp;
+	const char *dbr_env = getenv("YUANRDMA_SQ_DBR");
+	size_t resp_size = sizeof(response);
 	uint32_t want_inline;
 	void *ring;
 
@@ -188,8 +190,15 @@ struct ibv_qp *yuanrdma_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *at
 		return NULL;
 	/* inline 由 provider 用跳板缓冲实现，内核不知道也不需要知道（它对 max_inline_data > 0 一律拒绝） */
 	attributes->cap.max_inline_data = 0;
+	/* YUANRDMA_SQ_DBR=0：本进程的 QP 不开 SQ doorbell record，与 yuanrdma.sq_dbr=0 一样是纯门铃。
+	 * 做法同老 provider：响应缓冲只给到 sq_dbr_offset 之前，内核按 outlen 判断不认识这个字段，
+	 * 不分配 record 页、不置 QPC dw13，硬件也不读 record（response 已清零，sq_dbr_offset 读出 0）。
+	 * 「仍开功能、每次都敲门铃」比纯门铃慢（provider 多 sq_dbr 写 + 全屏障 + 读 sq_arm，硬件追上时
+	 * 还要读 record），只留作诊断：YUANRDMA_SQ_DBR=ring。 */
+	if (dbr_env && !strcmp(dbr_env, "0"))
+		resp_size = offsetof(struct yuanrdma_create_qp_cmd_resp, sq_dbr_offset);
 	if (ibv_cmd_create_qp(pd, &qp->ibv_qp, attributes, &command, sizeof(command),
-			      &response.ibv_resp, sizeof(response)))
+			      &response.ibv_resp, resp_size))
 		goto free_qp;
 	qp->qp_index = response.qp_index;
 	qp->signal_all = attributes->sq_sig_all;
@@ -208,12 +217,10 @@ struct ibv_qp *yuanrdma_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *at
 		goto destroy;
 	qp->sq_ring = ring;
 	if (response.sq_dbr_offset) {
-		const char *env = getenv("YUANRDMA_SQ_DBR");
-
 		qp->sq_dbr = (volatile uint32_t *)((char *)ring + response.sq_dbr_offset + YNRDMA_SQ_DBR_REC);
 		qp->sq_arm = (volatile uint32_t *)((char *)ring + response.sq_dbr_offset + YNRDMA_SQ_ARM_REC);
 		qp->sq_arm_seen = 0xffffffffu;
-		qp->sq_dbr_ring_always = env && !strcmp(env, "0");
+		qp->sq_dbr_ring_always = dbr_env && !strcmp(dbr_env, "ring");
 	}
 	ring = mmap(NULL, qp->rq_ring_size, PROT_READ | PROT_WRITE, MAP_SHARED, pd->context->cmd_fd,
 		    response.rq_mmap_key);
