@@ -100,6 +100,20 @@ module roce_req
     output wire                    dma_write_valid,
     input  wire                    dma_write_ready,
     output wire  [RX_DW-1:0]       dma_write_data,
+    // DMA 写（SQ doorbell record 的空闲 epoch：写 record 页 +64 的 sq_arm，4 B）。
+    // roce_engine 把它与 DMA 自测合用写客户端 3：arm_write_allow=0（自测占用）时不发新请求；
+    // arm_write_busy 表示还有请求未握手 / 写未完成（自测要等它为 0 才能启动，见 roce_engine）。
+    // 写完成按请求顺序返回（roce_dma 单 AWID、u_arb 按授权顺序记账）。
+    output reg                     arm_write_request_valid,
+    input  wire                    arm_write_request_ready,
+    output reg   [63:0]            arm_write_request_address,
+    output wire  [12:0]            arm_write_request_length,
+    output reg                     arm_write_valid,
+    input  wire                    arm_write_ready,
+    output reg   [31:0]            arm_write_data,
+    input  wire                    arm_write_complete,
+    input  wire                    arm_write_allow,
+    output wire                    arm_write_busy,
     // CQE
     output reg                     cqe_valid,
     input  wire                    cqe_ready,
@@ -186,6 +200,49 @@ module roce_req
     reg  [15:0] qp_fetch_issued [LANE_QPS];      // 已发出取指
     reg  [15:0] qp_fetch_done [LANE_QPS];      // 已取回
 
+    // ------------------------------------------------------------ SQ doorbell record + 空闲 epoch（sqd_*）
+    // 目的：硬件忙时 provider 不敲 MMIO 门铃（每次约 150 ns，单线程小消息发包率的墙）。
+    // 主机内存里每 QP 一页 record（紧跟 SQ 环，见 roce_pkg qpc_sq_dbr_en）：
+    //   +0  sq_dbr：provider 每次 post 写最新 producer（普通内存写）；
+    //   +64 sq_arm：硬件空闲时 DMA 写 epoch（{1, 15'd0, epoch[15:0]}，最高位恒 1，永不等于内核清零的初值）。
+    // provider：写 WQE → sq_dbr = producer → mfence → 读 sq_arm；与上次见到的不同才敲门铃并记下。
+    // 硬件（每 QP 一个状态机，只在 QPC dw13[0]=1 时动作）：
+    //   IDLE    已写过 epoch、不读 record；任何门铃 → RUN。
+    //   RUN     取指追上 producer（issued == producer）时经取指流水读一次 record（kind=record）→ RD1_WAIT。
+    //   RD1_WAIT 读回比 producer 新 → 更新 producer、回 RUN 接着取；否则 → ARM_REQ。
+    //   ARM_REQ  epoch+1，经写口写 sq_arm（请求握手 → ARM_WAIT，同时清 woken）。
+    //   ARM_WAIT 等**写完成**（AXI 读写通道不保序，必须等 B 再读，读才排在写之后）→ RD2_REQ。
+    //   RD2_REQ  再读一次 record（收口读）→ RD2_WAIT。
+    //   RD2_WAIT 读回更新了 producer、或 woken=1（写 epoch 之后来过门铃）→ RUN；否则 → IDLE。
+    // woken：门铃到达置 1、epoch 写请求握手时清 0（同拍两者都有时置 1 优先）。它是必需的：provider 看到
+    //   新 epoch 才敲门铃并记下这个 epoch，此后它不再敲；若门铃的值硬件已经从 record 里读到过（producer 不变），
+    //   或者门铃赶在收口读返回之前到达，单看「producer 有没有前进」会让硬件回 IDLE、provider 不再敲门铃，睡死。
+    // 不丢唤醒的论证（Dekker）：provider「写 dbr; mfence; 读 arm」，硬件「写 arm; 等写完成; 读 dbr」。
+    //   某次 post 读到的 arm 若是本轮新 epoch E 之前的值，则它的 dbr 写在 E 落地之前，收口读必见；
+    //   若读到 E 且与记下的不同 → 敲门铃；若读到 E 且与记下的相同 → 它早先为 E 敲过门铃，那个门铃在 E 的写
+    //   请求握手之后到达，woken=1，硬件不会回 IDLE。
+    // producer 更新：门铃与 record 读回都按 16 位序号比较**只增不减**（原来门铃整值覆盖，多线程门铃乱序或
+    //   门铃晚于 record 读回时 producer 会倒退，取指资格 issued != producer 就会去取垃圾 WQE）。
+    // 与原设计稿的差别：原稿是「读回没有新的且发送已排空才写 epoch」，这里读回没有新的就写 epoch。
+    //   排空条件会让 provider 在排空前的 post 不敲门铃、要等排空后再一次读往返才被发现，
+    //   perftest UD（tx_depth 128、每 100 个 WR 一个完成）每轮会空出约一个读往返的链路空闲；
+    //   不等排空只是每个空闲周期多一次门铃。
+    localparam logic [2:0] SQD_IDLE = 3'd0, SQD_RUN = 3'd1, SQD_RD1_WAIT = 3'd2, SQD_ARM_REQ = 3'd3,
+                           SQD_ARM_WAIT = 3'd4, SQD_RD2_REQ = 3'd5, SQD_RD2_WAIT = 3'd6;
+    reg  [2:0]          sqd_state [LANE_QPS];
+    reg  [LANE_QPS-1:0] sqd_en;              // QPC dw13[0]，QP 状态变化那拍从 qpc_last_write 锁存
+    reg  [LANE_QPS-1:0] sqd_woken;
+    // 本 QP 有 record 读在途（握手置 1、这个 QP 的任何读回清 0，不论状态）。在途时不发新的 record 读：
+    // QP 复位前发出的读若复位后才返回，新一代可能已经进到 RD1_WAIT，没有这一位旧读回会被当成新读回接收、
+    // producer 跳到上一代的值（sq_dbr 台子 test_dbr_qp_reset 种子 2 抓到）。有了它，旧读回只会在 IDLE / RUN 时到达，被忽略。
+    reg  [LANE_QPS-1:0] sqd_rd_busy;
+    // 16 位序号比较：a 比 b 新（差在 1..32767）。SQ 深度 <= 4096，producer 与 issued 的差远小于 2^15。
+    function automatic logic seq_newer(input [15:0] a, input [15:0] b);
+        logic [15:0] d;
+        d = a - b;
+        seq_newer = (d != 16'd0) && !d[15];
+    endfunction
+
     // ------------------------------------------------------------ 片上 WQE 环与 meta
     (* ramstyle = "no_rw_check,m20k" *) reg [1023:0] wqe_ram  [LANE_QPS*WQE_SLOTS];
     (* ramstyle = "no_rw_check,m20k" *) reg [47:0]  meta_ram [LANE_QPS*WQE_SLOTS];
@@ -213,10 +270,23 @@ module roce_req
     // S4：存的是 **lane 局部**下标（QP_LW 位），因为下游 qp_fetch_done / qp_fetch_issued
     // 都是 LANE_QPS 项。原来是 QP_W 位；QP_NUM=128 时拼进 WQE_ADDR_W=QP_LW+5=10 位会被截断，
     // 且 qp_fetch_done[fetch_owner_qp] 会用全局号索引 32 项阵列（静默回绕）。
-    reg  [QP_LW-1:0] fetch_owner_fifo [64];
+    // 最高位 = 这次读是 SQ doorbell record（不是 WQE）：读回不写片上环、不推进 qp_fetch_done。
+    reg  [QP_LW:0]   fetch_owner_fifo [64];
     reg  [6:0]  fetch_owner_write_pointer, fetch_owner_read_pointer;
-    wire        fetch_owner_ready = (fetch_owner_write_pointer - fetch_owner_read_pointer) < 7'd64;
-    wire [QP_LW-1:0] fetch_owner_qp = fetch_owner_fifo[fetch_owner_read_pointer[5:0]];
+    // owner FIFO 的「可装第 3 级」判据（2026-11-28 修，sq_dbr 台子发现的老缺陷）。
+    // 原来是组合的 (wp - rp) < 64，只数已握手的项，漏了第 3 级里还没握手的那一个：占用 63 时第 3 级握手、
+    // 同拍 fetch_move 再装一个（63 < 64），它随后握手（握手不看本判据）→ 占用 65，覆盖最老一项，
+    // 那次读回被记到别的 QP 名下（WQE 串到别的 QP 的片上环、本 QP 跳号）。在途 WQE 读超过 64 个才会触发
+    // （读往返约 1 µs、同 lane 多 QP 连续取指时可以达到）。
+    // 现在寄存一拍：判据晚 1 拍，占用每拍最多 +1，再加第 3 级那一个，所以门限取 62，最多 64 项不溢出。
+    // 顺带把 7 位减法从 fetch_move（读 ready 握手环上）的组合路径里拿掉。
+    reg         fetch_owner_ready_q;
+    always @(posedge clk)
+        fetch_owner_ready_q <= !rst && ((fetch_owner_write_pointer - fetch_owner_read_pointer) < 7'd62);
+    wire        fetch_owner_ready = fetch_owner_ready_q;
+    wire [QP_LW:0]   fetch_owner_entry = fetch_owner_fifo[fetch_owner_read_pointer[5:0]];
+    wire [QP_LW-1:0] fetch_owner_qp    = fetch_owner_entry[QP_LW-1:0];
+    wire             fetch_owner_dbr   = fetch_owner_entry[QP_LW];
 
     // ------------------------------------------------------------ 取指 / 发送候选共用
     // S4：候选向量全部降到 lane 局部域（LANE_QPS=32 位），全局 QP_NUM=128 位只在端口上。
@@ -273,20 +343,41 @@ module roce_req
     //   每个 WQE 至少一包、每包 ≥ 9 拍，取指不在关键路径上。
     reg  [QP_LW-1:0] fetch_round_robin;
     reg  [LANE_QPS-1:0] fetch_eligible_q;
+    reg  [LANE_QPS-1:0] fetch_dbr_q;        // 被第 3 级装载时发 record 读：功能开（sqd_en）且没有可取的 WQE
     reg         fetch_sel_valid;
     reg  [QP_LW-1:0] fetch_sel_qp;          // S4：lane 局部索引（全局 = {qp, LANE_IDX}）
     reg         fetch_req_valid;
     reg  [QP_LW-1:0] fetch_req_qp;
     reg  [63:0] fetch_req_address;
+    reg         fetch_req_dbr;              // 第 3 级这次读是 SQ doorbell record
     reg         fetch_fired_d;
     reg  [QP_LW-1:0] fetch_fired_qp_d;
+    reg         fetch_fired_dbr_d;
+    reg  [51:0] fetch_fired_page_d;          // 刚握手的那次读的页号（record 读时记进 sqd_page_mem）
 
+    // record 读的资格（sqd_*）：RUN 且已追上 producer、或 RD2_REQ（收口读），且本 QP 没有 record 读在途。
+    // 与 WQE 资格共用同一个 issued/producer 等值比较；sqd_en / sqd_rd_busy / 状态 3 位都是寄存器，
+    // 可以先与比较并行合成两项，最后的与或仍是一级。
+    // fetch_dbr_q：第 3 级的读类型。必须带 sqd_en——功能关的 QP 在第 2 级时被 RESET（issued / producer 清零，
+    // WQE 资格变 0），若类型只按「没有 WQE 资格」定，它会被当成 record 读，而内核没给这种 QP 分配 record 页，
+    // 地址落在 SQ 环分配区之外（sq_dbr 台子 test_dbr_off_reset_st2）。
+    // 带上 sqd_en 后功能关的 QP 永远读 WQE（复位后读环内槽 0，与门铃时代相同）。sqd_en 是寄存器，
+    // 并进 WQE 资格最后那一级 LUT（!=、<32 两项 → 再加一个输入），不加级。
     always @(posedge clk) begin
-        if (rst) fetch_eligible_q <= '0;
-        else
-            for (int lq = 0; lq < LANE_QPS; lq++)
-                fetch_eligible_q[lq] <= (qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
-                                        ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS));
+        if (rst) begin
+            fetch_eligible_q <= '0;
+            fetch_dbr_q      <= '0;
+        end else
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                fetch_eligible_q[lq] <= ((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
+                                         ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS))) ||
+                                        (sqd_en[lq] && !sqd_rd_busy[lq] &&
+                                         (((sqd_state[lq] == SQD_RUN) && (qp_fetch_issued[lq] == qp_sq_producer[lq])) ||
+                                          (sqd_state[lq] == SQD_RD2_REQ)));
+                fetch_dbr_q[lq]      <= sqd_en[lq] &&
+                                        !((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
+                                          ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS)));
+            end
     end
 
     // S4：掩码在 lane 局部域做（32 位变址移位约 3 级），不再对 128 位做
@@ -307,9 +398,17 @@ module roce_req
     assign       qpc_rd1_addr   = 16'({fetch_sel_qp, LANE_IDX});
     wire [511:0] fetch_qpc      = {qpc_rd1_data, 3'd0};      // state 位不参与地址计算
     wire         fetch_qpc_ok   = qpc_rd1_fresh && (qpc_rd1_addr_q[QP_W-1:0] == {fetch_sel_qp, LANE_IDX});
-    function automatic [63:0] fetch_wqe_address(input [511:0] qpc_ctx, input [15:0] issued);
-        fetch_wqe_address = qpc_sq_base(qpc_ctx) +
-            {42'd0, issued & ((16'd1 << qpc_sq_lg(qpc_ctx)) - 16'd1), 6'd0};
+    // WQE 读：sq_base + (issued mod 深度) * 64；record 读：sq_base + max(64 << sq_lg, 4096)。
+    // 偏移的每一位都只是 {dbr, issued 对应位, sq_lg[3:0]} 的函数（6 输入，一级 LUT，与原来的
+    // 「issued 位 & 深度掩码」同级），加法器与 qp_fetch_issued 的选路都不变，所以第 3 级不加逻辑级。
+    // dbr 来自 fetch_dbr_q[fetch_sel_qp]（寄存器按寄存的下标选，与 qp_fetch_issued[fetch_sel_qp] 并行）。
+    function automatic [63:0] fetch_sq_address(input [511:0] qpc_ctx, input [15:0] issued, input dbr);
+        logic [3:0]  lg;
+        logic [21:0] off_wqe, off_dbr;
+        lg      = qpc_sq_lg(qpc_ctx);
+        off_wqe = {issued & ((16'd1 << lg) - 16'd1), 6'd0};
+        off_dbr = (lg <= 4'd6) ? 22'h1000 : (22'd64 << lg);
+        fetch_sq_address = qpc_sq_base(qpc_ctx) + {42'd0, dbr ? off_dbr : off_wqe};
     endfunction
 
     wire        fetch_fire     = fetch_req_valid && dma_read_request_ready;
@@ -330,16 +429,26 @@ module roce_req
             fetch_req_valid   <= 1'b0;
             fetch_req_qp      <= {QP_LW{1'b0}};
             fetch_req_address <= 64'd0;
+            fetch_req_dbr     <= 1'b0;
             fetch_fired_d     <= 1'b0;
             fetch_fired_qp_d  <= {QP_LW{1'b0}};
+            fetch_fired_dbr_d <= 1'b0;
         end else begin
-            fetch_fired_d    <= fetch_fire;
-            fetch_fired_qp_d <= fetch_req_qp;
-            // 第 3 级：fetch_move 时装上第 2 级的 QP（同拍旧请求若握手，move 的条件已包含 ready）
+            fetch_fired_d      <= fetch_fire;
+            fetch_fired_qp_d   <= fetch_req_qp;
+            fetch_fired_dbr_d  <= fetch_req_dbr;
+            fetch_fired_page_d <= fetch_req_address[63:12];
+            // 第 3 级：fetch_move 时装上第 2 级的 QP（同拍旧请求若握手，move 的条件已包含 ready）。
+            // kind 在这里按当前的 fetch_dbr_q 定：第 2 级按 record 读选中的 QP，若这期间门铃让它有了
+            // 可取的 WQE（fetch_dbr_q 变 0，且 WQE 资格在本 QP 握手前只增不减），就直接取 WQE；
+            // 功能开且没有可取的 WQE 时发 record 读——多一次读无害（读回按序号比较，旧值不生效）。
+            // 功能关的 QP fetch_dbr_q 恒 0：第 2 级期间被 RESET 也只读 WQE（环内槽 0），不读 record。
             if (fetch_move) begin
                 fetch_req_valid   <= 1'b1;
                 fetch_req_qp      <= fetch_sel_qp;
-                fetch_req_address <= fetch_wqe_address(fetch_qpc, qp_fetch_issued[fetch_sel_qp]);
+                fetch_req_dbr     <= fetch_dbr_q[fetch_sel_qp];
+                fetch_req_address <= fetch_sq_address(fetch_qpc, qp_fetch_issued[fetch_sel_qp],
+                                                      fetch_dbr_q[fetch_sel_qp]);
             end else if (fetch_fire) begin
                 fetch_req_valid   <= 1'b0;
             end
@@ -353,9 +462,52 @@ module roce_req
         end
     end
 
+    // ------------------------------------------------------------ producer 更新（门铃 / record 读回）
+    // 两路都先寄存一拍，再每 QP 按常量下标并行比较（只增不减）。门铃因此晚 1 拍生效（4 ns，对 µs 级的
+    // 门铃 → 取指 → 派发无影响）；好处是比较器的输入全是寄存器，不进门铃 / DMA 读数据的组合路径。
+    // 同拍两路命中同一 QP 时取较新的那个（sqd_db_beats_rd 由原始输入算好寄存，每 QP 只剩 2 选 1）。
+    reg              sqd_db_v, sqd_rd_v;
+    reg  [QP_LW-1:0] sqd_db_qp, sqd_rd_qp;
+    reg  [15:0]      sqd_db_val, sqd_rd_val;
+    reg              sqd_db_beats_rd;
+    always @(posedge clk) begin
+        sqd_db_v        <= !rst && doorbell_sq_valid;
+        sqd_db_qp       <= doorbell_data[QP_W-1:LANE_BITS];   // 门铃 [7:0] = qp_idx（S4：取 lane 局部位；roce_engine 的 owns_doorbell_qp 保证只到属主 lane）
+        sqd_db_val      <= doorbell_data[31:16];
+        sqd_rd_v        <= !rst && dma_read_valid && fetch_owner_dbr;
+        sqd_rd_qp       <= fetch_owner_qp;
+        sqd_rd_val      <= dma_read_data[15:0];              // sq_dbr 在 record 页 +0（小端 32 位，低 16 位即序号）
+        sqd_db_beats_rd <= seq_newer(doorbell_data[31:16], dma_read_data[15:0]);
+    end
+    // 空闲 epoch 写口送来的事件（见下方「空闲 epoch 写」，都是寄存器）
+    reg              sqd_go_q, sqd_done_q;
+    reg  [QP_LW-1:0] sqd_go_qp_q, sqd_done_qp_q;
+    // 每 QP 的事件（常量下标展开，纯组合；输入全是寄存器，只有 fire_rec 带 fetch_fire）
+    wire [LANE_QPS-1:0] sqd_hit_db, sqd_rd_ret, sqd_hit_rd, sqd_upd, sqd_fire_rec, sqd_go, sqd_done;
+    wire [15:0]         sqd_cand [LANE_QPS];
+    genvar sqd_gen;
+    generate
+        for (sqd_gen = 0; sqd_gen < LANE_QPS; sqd_gen = sqd_gen + 1) begin : gen_sqd
+            assign sqd_hit_db[sqd_gen]   = sqd_db_v && (sqd_db_qp == QP_LW'(sqd_gen));
+            assign sqd_rd_ret[sqd_gen]   = sqd_rd_v && (sqd_rd_qp == QP_LW'(sqd_gen));
+            assign sqd_hit_rd[sqd_gen]   = sqd_rd_ret[sqd_gen] &&
+                                           ((sqd_state[sqd_gen] == SQD_RD1_WAIT) || (sqd_state[sqd_gen] == SQD_RD2_WAIT));
+            // 门铃值、读回值各自与 producer 比较（两个 16 位减法器并行），二选一放在比较之后：
+            // 进位链前面只有寄存器，不串「命中判断 → 2 选 1」两级。与「先选 cand 再比较」逐位等价：
+            // use_db 时 upd = newer_db；否则 cand 是读回值，命中只可能来自 hit_rd。
+            wire sqd_newer_db = seq_newer(sqd_db_val, qp_sq_producer[sqd_gen]);
+            wire sqd_newer_rd = seq_newer(sqd_rd_val, qp_sq_producer[sqd_gen]);
+            wire sqd_use_db   = sqd_hit_db[sqd_gen] && (!sqd_hit_rd[sqd_gen] || sqd_db_beats_rd);
+            assign sqd_cand[sqd_gen]     = sqd_use_db ? sqd_db_val : sqd_rd_val;
+            assign sqd_upd[sqd_gen]      = sqd_use_db ? sqd_newer_db : (sqd_hit_rd[sqd_gen] && sqd_newer_rd);
+            assign sqd_fire_rec[sqd_gen] = fetch_fire && fetch_req_dbr && (fetch_req_qp == QP_LW'(sqd_gen));
+            assign sqd_go[sqd_gen]       = sqd_go_q   && (sqd_go_qp_q   == QP_LW'(sqd_gen));
+            assign sqd_done[sqd_gen]     = sqd_done_q && (sqd_done_qp_q == QP_LW'(sqd_gen));
+        end
+    endgenerate
+
     always @(posedge clk) begin
         wqe_write_enable <= 1'b0;
-        if (doorbell_sq_valid) qp_sq_producer[doorbell_data[QP_W-1:LANE_BITS]] <= doorbell_data[31:16];   // 门铃 [7:0] = qp_idx（S4：取 lane 局部位；roce_engine 的 owns_doorbell_qp 保证只到属主 lane）
         if (rst) begin
             fetch_round_robin    <= '0;
             fetch_owner_write_pointer <= '0;
@@ -363,28 +515,58 @@ module roce_req
             // 取指三兄弟只在本块里驱动（门铃写 producer、取指自增 issued、取回自增 done），
             // 所以清零也必须留在这里。主状态机块里再清一次会触发 Quartus
             //   Error (13264): Can't resolve multiple constant drivers
-            // ——2026-10-25 B6371 首次编译就栽在这上面。
+            // ——2026-10-25 B6371 首次编译就栽在这上面。sqd_state / sqd_en / sqd_woken 同理只在本块驱动。
             for (int lq = 0; lq < LANE_QPS; lq++) begin
                 qp_sq_producer[lq]  <= 16'd0;
                 qp_fetch_issued[lq] <= 16'd0;
                 qp_fetch_done[lq]   <= 16'd0;
+                sqd_state[lq]       <= SQD_IDLE;
             end
+            sqd_en      <= '0;
+            sqd_woken   <= '0;
+            sqd_rd_busy <= '0;
         end else begin
             if (fetch_fire) begin
                 // 握手在第三级完成：owner 记录发给 DMA 的那个 QP，自增它的 issued。
                 // round-robin 也在这里推进。下一拍该 QP 由 fetch_fired_d 挡住（资格位还是自增前的），
                 // 再下一拍资格位已按自增后的 issued 重算。
-                fetch_owner_fifo[fetch_owner_write_pointer[5:0]] <= fetch_req_qp;
+                // record 读不推进 issued（它不占片上环的槽），owner 里记 kind 位。
+                fetch_owner_fifo[fetch_owner_write_pointer[5:0]] <= {fetch_req_dbr, fetch_req_qp};
                 fetch_owner_write_pointer <= fetch_owner_write_pointer + 7'd1;
-                qp_fetch_issued[fetch_req_qp] <= qp_fetch_issued[fetch_req_qp] + 16'd1;
+                if (!fetch_req_dbr)
+                    qp_fetch_issued[fetch_req_qp] <= qp_fetch_issued[fetch_req_qp] + 16'd1;
                 fetch_round_robin <= fetch_req_qp + QP_LW'(1);
             end
             if (dma_read_valid) begin
-                wqe_write_enable       <= 1'b1;
+                // 写数据照旧每拍装（不把 kind 加进 1024 位数据的装载使能）；只有写使能与 done 看 kind
+                wqe_write_enable       <= !fetch_owner_dbr;
                 wqe_write_address       <= {fetch_owner_qp, qp_fetch_done[fetch_owner_qp][4:0]};
                 wqe_write_data       <= dma_read_data;
-                qp_fetch_done[fetch_owner_qp]    <= qp_fetch_done[fetch_owner_qp] + 16'd1;
+                if (!fetch_owner_dbr)
+                    qp_fetch_done[fetch_owner_qp]    <= qp_fetch_done[fetch_owner_qp] + 16'd1;
                 fetch_owner_read_pointer       <= fetch_owner_read_pointer + 7'd1;
+            end
+            // producer 与 SQ doorbell record 状态机（每 QP 常量下标并行）
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                if (sqd_upd[lq]) qp_sq_producer[lq] <= sqd_cand[lq];
+                if (sqd_en[lq]) begin
+                    case (sqd_state[lq])
+                        SQD_IDLE:     if (sqd_hit_db[lq])   sqd_state[lq] <= SQD_RUN;
+                        SQD_RUN:      if (sqd_fire_rec[lq]) sqd_state[lq] <= SQD_RD1_WAIT;
+                        SQD_RD1_WAIT: if (sqd_hit_rd[lq])   sqd_state[lq] <= sqd_upd[lq] ? SQD_RUN : SQD_ARM_REQ;
+                        SQD_ARM_REQ:  if (sqd_go[lq])       sqd_state[lq] <= SQD_ARM_WAIT;
+                        SQD_ARM_WAIT: if (sqd_done[lq])     sqd_state[lq] <= SQD_RD2_REQ;
+                        SQD_RD2_REQ:  if (sqd_fire_rec[lq]) sqd_state[lq] <= SQD_RD2_WAIT;
+                        SQD_RD2_WAIT: if (sqd_hit_rd[lq])
+                                          sqd_state[lq] <= (sqd_upd[lq] || sqd_woken[lq] || sqd_hit_db[lq]) ? SQD_RUN : SQD_IDLE;
+                        default:                            sqd_state[lq] <= SQD_IDLE;
+                    endcase
+                end
+                if (sqd_hit_db[lq])  sqd_woken[lq] <= 1'b1;
+                else if (sqd_go[lq]) sqd_woken[lq] <= 1'b0;
+                // 同一 QP 同时至多一个 record 读在途，握手与读回不会同拍（不随 QP 复位清）
+                if (sqd_fire_rec[lq])    sqd_rd_busy[lq] <= 1'b1;
+                else if (sqd_rd_ret[lq]) sqd_rd_busy[lq] <= 1'b0;
             end
         end
         // S4：只遍历本 lane 的 32 项。全局号 = (lq << LANE_BITS) | LANE_ID 是**常量表达式**，
@@ -395,6 +577,91 @@ module roce_req
                 qp_sq_producer[lq] <= 16'd0;
                 qp_fetch_issued[lq] <= 16'd0;
                 qp_fetch_done[lq] <= 16'd0;
+                sqd_state[lq] <= SQD_IDLE;
+                sqd_woken[lq] <= 1'b0;
+            end
+            // dw13[0] 在每次状态变化时重新锁存（内核每次 modify_qp 都整项写 QPC，dw13 随影子 QPC 保持）
+            if (qp_state_change[(lq << LANE_BITS) | LANE_ID])
+                sqd_en[lq] <= qpc_sq_dbr_en(qpc_last_write);
+        end
+    end
+
+    // ------------------------------------------------------------ 空闲 epoch 写（SQ doorbell record）
+    // 每 QP 同时至多一个 epoch 写在途（sqd_arm_busy）；写完成按序，在途 QP 号记在 sqd_aw_fifo。
+    // 选哪个 QP 只看寄存的 sqd_arm_pend_q；请求握手后的两拍（sqd_go_q / sqd_go_d）不选新的——
+    // 那两拍 sqd_arm_pend_q 还是握手前的状态（状态机在 sqd_go_q 那拍才转到 ARM_WAIT）。
+    // record 页号在 record 读握手的下一拍记进 sqd_page_mem（ARM_REQ 一定在本 QP 的一次 record 读之后）。
+    // epoch 不随 QP 复位清零（只在全局复位清）：QP 号被新 QP 复用时，旧值落地也不会与新值撞上。
+    reg  [51:0]          sqd_page_mem [LANE_QPS];
+    reg  [15:0]          sqd_epoch    [LANE_QPS];
+    reg  [LANE_QPS-1:0]  sqd_arm_busy;
+    reg  [LANE_QPS-1:0]  sqd_arm_pend_q;
+    reg                  sqd_aw_pick;          // 已选中，下一拍装请求
+    reg  [QP_LW-1:0]     sqd_aw_qp;
+    reg                  sqd_go_d;
+    reg  [QP_LW-1:0]     sqd_aw_fifo [LANE_QPS];
+    reg  [QP_LW:0]       sqd_aw_wp, sqd_aw_rp;
+    wire                 sqd_aw_nonempty = (sqd_aw_wp != sqd_aw_rp);
+    wire [QP_LW-1:0]     sqd_aw_head     = sqd_aw_fifo[sqd_aw_rp[QP_LW-1:0]];
+    assign arm_write_request_length = 13'd4;
+    assign arm_write_busy = sqd_aw_pick || arm_write_request_valid || arm_write_valid || sqd_aw_nonempty;
+    // 最低位优先：每 QP 两次 epoch 写之间至少隔一次写完成 + 两次 record 读，饿不死
+    function automatic [QP_LW:0] lowest_set(input [LANE_QPS-1:0] v);
+        lowest_set = '0;
+        for (int i = LANE_QPS - 1; i >= 0; i--)
+            if (v[i]) lowest_set = {1'b1, QP_LW'(i)};
+    endfunction
+    wire [QP_LW:0] sqd_aw_cand = lowest_set(sqd_arm_pend_q);
+
+    always @(posedge clk) begin
+        if (fetch_fired_d && fetch_fired_dbr_d)
+            sqd_page_mem[fetch_fired_qp_d] <= fetch_fired_page_d;
+        sqd_go_q      <= 1'b0;
+        sqd_done_q    <= 1'b0;
+        sqd_go_qp_q   <= sqd_aw_qp;
+        sqd_done_qp_q <= sqd_aw_head;
+        sqd_go_d      <= sqd_go_q;
+        if (rst) begin
+            sqd_aw_pick             <= 1'b0;
+            arm_write_request_valid <= 1'b0;
+            arm_write_valid         <= 1'b0;
+            sqd_aw_wp               <= '0;
+            sqd_aw_rp               <= '0;
+            sqd_arm_busy            <= '0;
+            sqd_arm_pend_q          <= '0;
+            for (int lq = 0; lq < LANE_QPS; lq++) sqd_epoch[lq] <= 16'd0;
+        end else begin
+            for (int lq = 0; lq < LANE_QPS; lq++)
+                sqd_arm_pend_q[lq] <= sqd_en[lq] && (sqd_state[lq] == SQD_ARM_REQ) && !sqd_arm_busy[lq];
+            if (!sqd_aw_pick && !arm_write_request_valid && !arm_write_valid && !sqd_go_q && !sqd_go_d &&
+                arm_write_allow && sqd_aw_cand[QP_LW]) begin
+                sqd_aw_pick <= 1'b1;
+                sqd_aw_qp   <= sqd_aw_cand[QP_LW-1:0];
+            end
+            if (sqd_aw_pick) begin
+                sqd_aw_pick               <= 1'b0;
+                arm_write_request_valid   <= 1'b1;
+                arm_write_request_address <= {sqd_page_mem[sqd_aw_qp], 12'h040};
+                arm_write_valid           <= 1'b1;
+                arm_write_data            <= {1'b1, 15'd0, 16'(sqd_epoch[sqd_aw_qp] + 16'd1)};
+            end
+            if (arm_write_request_valid && arm_write_request_ready) begin
+                arm_write_request_valid <= 1'b0;
+                sqd_go_q                <= 1'b1;
+            end
+            if (arm_write_valid && arm_write_ready)
+                arm_write_valid <= 1'b0;
+            // 握手的下一拍记账（组合的 ready 不直接驱动每 QP 的寄存器）
+            if (sqd_go_q) begin
+                sqd_epoch[sqd_go_qp_q]            <= sqd_epoch[sqd_go_qp_q] + 16'd1;
+                sqd_arm_busy[sqd_go_qp_q]         <= 1'b1;
+                sqd_aw_fifo[sqd_aw_wp[QP_LW-1:0]] <= sqd_go_qp_q;
+                sqd_aw_wp                         <= sqd_aw_wp + 1'b1;
+            end
+            if (arm_write_complete && sqd_aw_nonempty) begin
+                sqd_done_q                <= 1'b1;
+                sqd_arm_busy[sqd_aw_head] <= 1'b0;
+                sqd_aw_rp                 <= sqd_aw_rp + 1'b1;
             end
         end
     end

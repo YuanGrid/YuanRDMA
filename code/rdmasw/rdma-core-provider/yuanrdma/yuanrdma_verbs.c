@@ -199,11 +199,22 @@ struct ibv_qp *yuanrdma_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *at
 	qp->rq_log2_depth = response.rq_log2_depth;
 	qp->sq_ring_size = sizeof(struct ynrdma_sq_wqe) << qp->sq_log2_depth;
 	qp->rq_ring_size = sizeof(struct ynrdma_rq_wqe) << qp->rq_log2_depth;
+	/* SQ doorbell record：内核在 SQ 环后多给一页，映射长度要与内核分配的一致（rdma_user_mmap 按长度核对） */
+	if (response.sq_dbr_offset)
+		qp->sq_ring_size = (size_t)response.sq_dbr_offset + YNRDMA_SQ_DBR_PAGE;
 	ring = mmap(NULL, qp->sq_ring_size, PROT_READ | PROT_WRITE, MAP_SHARED, pd->context->cmd_fd,
 		    response.sq_mmap_key);
 	if (ring == MAP_FAILED)
 		goto destroy;
 	qp->sq_ring = ring;
+	if (response.sq_dbr_offset) {
+		const char *env = getenv("YUANRDMA_SQ_DBR");
+
+		qp->sq_dbr = (volatile uint32_t *)((char *)ring + response.sq_dbr_offset + YNRDMA_SQ_DBR_REC);
+		qp->sq_arm = (volatile uint32_t *)((char *)ring + response.sq_dbr_offset + YNRDMA_SQ_ARM_REC);
+		qp->sq_arm_seen = 0xffffffffu;
+		qp->sq_dbr_ring_always = env && !strcmp(env, "0");
+	}
 	ring = mmap(NULL, qp->rq_ring_size, PROT_READ | PROT_WRITE, MAP_SHARED, pd->context->cmd_fd,
 		    response.rq_mmap_key);
 	if (ring == MAP_FAILED)
@@ -280,6 +291,12 @@ int yuanrdma_modify_qp(struct ibv_qp *ibv_qp, struct ibv_qp_attr *attributes, in
 		pthread_spin_lock(&qp->send_lock);
 		qp->sq_producer = qp->sq_consumer = 0;
 		qp->error = false;
+		/* 硬件在 QP 复位时把 producer 清 0、record 状态机回空闲；sq_dbr 也要回 0，
+		 * 否则下一轮第一次读 record 会把上一轮的大 producer 当成新值 */
+		if (qp->sq_dbr) {
+			*qp->sq_dbr = 0;
+			qp->sq_arm_seen = 0xffffffffu;
+		}
 		pthread_spin_unlock(&qp->send_lock);
 		pthread_spin_lock(&qp->recv_lock);
 		qp->rq_producer = qp->rq_consumer = qp->rq_db_producer = 0;
@@ -600,9 +617,27 @@ int yuanrdma_post_send(struct ibv_qp *ibv_qp, struct ibv_send_wr *wr, struct ibv
 		posted = true;
 	}
 	if (posted) {
-		udma_to_device_barrier();		/* WQE 先于 doorbell 可见 */
-		mmio_write32((uint32_t *)((char *)context->doorbell_page + YNRDMA_DB_SQ),
-			     ((qp->sq_producer & 0xffff) << 16) | qp->qp_index);
+		bool ring = true;
+
+		udma_to_device_barrier();		/* WQE 先于 doorbell / sq_dbr 可见 */
+		if (qp->sq_dbr) {
+			/* SQ doorbell record（yuanrdma_hw.h）：写 sq_dbr → 全屏障 → 读 sq_arm，epoch 变了才敲门铃。
+			 * 屏障必须是 store→load 的全屏障（x86 上是 mfence / lock 前缀指令）：与硬件
+			 * 「写 sq_arm → 等写完成 → 读 sq_dbr」配成 Dekker，两边至少一方看到对方，不会两边都错过。
+			 * 硬件忙时这里只多一次 mfence 和一次命中缓存的读，不敲门铃。 */
+			uint32_t arm;
+
+			*qp->sq_dbr = htole32(qp->sq_producer);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			arm = le32toh(*qp->sq_arm);
+			if (arm == qp->sq_arm_seen && !qp->sq_dbr_ring_always)
+				ring = false;
+			else
+				qp->sq_arm_seen = arm;
+		}
+		if (ring)
+			mmio_write32((uint32_t *)((char *)context->doorbell_page + YNRDMA_DB_SQ),
+				     ((qp->sq_producer & 0xffff) << 16) | qp->qp_index);
 	}
 	pthread_spin_unlock(&qp->send_lock);
 	return ret;

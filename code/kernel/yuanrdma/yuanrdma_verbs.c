@@ -125,6 +125,13 @@ static inline void yuanrdma_umem_put(struct ib_umem *umem, struct ib_umem_dmabuf
 #include "yuanrdma_driver.h"
 #include "yuanrdma_abi_defs.h"
 
+/* SQ doorbell record（yuanrdma_hw.h「SQ doorbell record」）：镜像支持（CAPS2）且 provider 认识
+ * sq_dbr_offset 时默认打开；置 0 则新建的 QP 一律不分配 record 页、不置 QPC dw13（provider 照旧每次敲门铃），
+ * 用于上板 A/B。只影响之后创建的 QP。 */
+static bool sq_dbr = true;
+module_param(sq_dbr, bool, 0644);
+MODULE_PARM_DESC(sq_dbr, "SQ doorbell record：硬件忙时 provider 不敲门铃（镜像支持时默认开，0 关）");
+
 /* ---------------------------------------------------------------- 查询 */
 static int yuanrdma_query_device(struct ib_device *ibdev, struct ib_device_attr *attributes,
 				 struct ib_udata *udata)
@@ -790,6 +797,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	struct yuanrdma_ucontext *context = rdma_udata_to_drv_context(udata, struct yuanrdma_ucontext, ibucontext);
 	struct yuanrdma_qp *qp = to_yuanrdma_qp(ibqp);
 	struct yuanrdma_create_qp_resp response = {};
+	u32 sq_dbr_offset;
 	int index, ret;
 
 	/* 内核 QP1（MAD/CM 用）：软件 QP，不占硬件槽 */
@@ -831,11 +839,26 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	qp->qp_index = index;
 	ibqp->qp_num = YNRDMA_QPN_BASE + qp->qp_index;
 
-	qp->sq_ring = yuanrdma_alloc_ring(dev, context, sizeof(struct ynrdma_sq_wqe) << qp->sq_log2_depth);
+	/* SQ doorbell record：record 页紧跟 SQ 环、一起分配一起 mmap，偏移是硬件写死的公式
+	 * YNRDMA_SQ_DBR_OFFSET（= max(环字节数, 4 KB)，所以环向上取整到 4 KB 后正好接上）。
+	 * 只给认识 sq_dbr_offset 的 provider 开（udata->outlen 够长）：QPC 置了 dw13 后硬件会读 sq_dbr，
+	 * 老 provider 不写它，读回的 0 会被当成 producer 比较，必须不开。 */
+	sq_dbr_offset = 0;
+	if (sq_dbr && (dev->caps2 & YNRDMA_CAPS2_SQ_DBR) &&
+	    udata->outlen >= offsetofend(struct yuanrdma_create_qp_resp, sq_dbr_offset))
+		sq_dbr_offset = YNRDMA_SQ_DBR_OFFSET(qp->sq_log2_depth);
+	qp->sq_ring = yuanrdma_alloc_ring(dev, context,
+					  sq_dbr_offset ? sq_dbr_offset + YNRDMA_SQ_DBR_PAGE
+							: sizeof(struct ynrdma_sq_wqe) << qp->sq_log2_depth);
 	qp->rq_ring = yuanrdma_alloc_ring(dev, context, sizeof(struct ynrdma_rq_wqe) << qp->rq_log2_depth);
 	if (!qp->sq_ring || !qp->rq_ring) {
 		ret = -ENOMEM;
 		goto release;
+	}
+	/* 环的物理地址必须页对齐，record 页才在公式算出的位置；sq_dbr / sq_arm 初值 0 */
+	if (sq_dbr_offset) {
+		WARN_ON_ONCE(qp->sq_ring->dma_address & (YNRDMA_SQ_DBR_PAGE - 1));
+		memset((u8 *)qp->sq_ring->cpu_address + sq_dbr_offset, 0, YNRDMA_SQ_DBR_PAGE);
 	}
 	memset(&qp->context, 0, sizeof(qp->context));
 	qp->qp_type = init->qp_type;
@@ -856,6 +879,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	qp->context.rq_base_hi = upper_32_bits(qp->rq_ring->dma_address);
 	qp->context.dw12 = qp->sq_log2_depth | (qp->rq_log2_depth << 4) |
 			   (to_yuanrdma_pd(ibqp->pd)->pd_number << 16);
+	qp->context.dw13 = sq_dbr_offset ? YNRDMA_QPC_SQ_DBR_EN : 0;
 	ret = yuanrdma_write_table(dev, YNRDMA_CMD_TBL_QPC, qp->qp_index, &qp->context, sizeof(qp->context));
 	if (ret)
 		goto release;
@@ -872,6 +896,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	response.sq_log2_depth = qp->sq_log2_depth;
 	response.rq_log2_depth = qp->rq_log2_depth;
 	response.max_inline_data = 0;
+	response.sq_dbr_offset = sq_dbr_offset;
 	ret = ib_copy_to_udata(udata, &response, min(udata->outlen, sizeof(response)));
 	if (ret)
 		goto release;

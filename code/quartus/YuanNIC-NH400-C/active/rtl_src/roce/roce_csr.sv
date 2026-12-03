@@ -307,6 +307,7 @@ module roce_csr
                 REG_CTRL:       register_read_value <= {29'd0, !pfc_gate_cfg, 1'b0, ctrl_enable};
                 REG_STATUS:     register_read_value <= {31'd0, link_up};
                 REG_CORE_CLOCK: register_read_value <= 32'(CORE_CLOCK_MHZ);
+                REG_CAPS2:      register_read_value <= CAPS2_VALUE;
                 REG_MAC_LO:     register_read_value <= local_mac[31:0];
                 REG_MAC_HI:     register_read_value <= {16'd0, local_mac[47:32]};
                 REG_IPV4:       register_read_value <= local_ip;

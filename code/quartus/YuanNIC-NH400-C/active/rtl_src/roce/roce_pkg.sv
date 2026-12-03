@@ -65,6 +65,11 @@ package roce_pkg;
     localparam logic [19:0] REG_MAC_HI     = 20'h00018;
     localparam logic [19:0] REG_IPV4       = 20'h0001C;
     localparam logic [19:0] REG_CORE_CLOCK = 20'h00020; // RO 引擎 core 时钟 MHz
+    // RO 扩展能力位（REG_CAPS 四个字节已占满）。改前的镜像读这个地址回 0xdeadbeef，
+    // 内核必须把 0xdeadbeef 当作 0（yuanrdma_hw.h YNRDMA_REG_CAPS2）。
+    //   [0] SQ doorbell record + 空闲 epoch（roce_req 的 sqd_*，QPC dw13[0] 打开）
+    localparam logic [19:0] REG_CAPS2      = 20'h00024;
+    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_0001;
     localparam logic [19:0] REG_CMD_DATA   = 20'h00100; // 16 x 32 bit
     localparam logic [19:0] REG_CMD        = 20'h00140;
     localparam logic [19:0] REG_CMD_STATUS = 20'h00144;
@@ -334,6 +339,11 @@ package roce_pkg;
     function automatic logic [3:0]  qpc_max_rd (input logic [511:0] qp_context); return qp_context[12*32+8 +: 4]; endfunction
     function automatic logic [3:0]  qpc_max_drd(input logic [511:0] qp_context); return qp_context[12*32+12 +: 4]; endfunction
     function automatic logic [15:0] qpc_pd     (input logic [511:0] qp_context); return qp_context[12*32+16 +: 16]; endfunction
+    // SQ doorbell record（dw13[0]，见 roce_req 的「SQ doorbell record」）。record 页不在 QPC 里给地址：
+    // 它紧跟 SQ 环，物理地址 = sq_base + max(64 << sq_lg, 4096)，由内核按同一公式分配
+    // （yuanrdma_hw.h YNRDMA_SQ_DBR_OFFSET）。页内 +0 是 sq_dbr（provider 写 producer），
+    // +64 是 sq_arm（硬件空闲时写 epoch）。
+    function automatic logic        qpc_sq_dbr_en(input logic [511:0] qp_context); return qp_context[13*32]; endfunction
     // ibv_mtu 1..5 -> 256..4096 字节
     function automatic logic [12:0] pmtu_bytes (input logic [2:0] mtu_code); return 13'd128 << mtu_code; endfunction
 

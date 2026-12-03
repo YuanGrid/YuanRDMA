@@ -258,8 +258,8 @@ module roce_engine
     );
 
     // ------------------------------------------------------------ DMA
-    //   读：0 req WQE / 1 resp RQ WQE / 2 tx payload / 3 自测
-    //   写：0 resp 落地 / 1 req READ 数据 / 2 CQE（共享 roce_cq 经此口）/ 3 自测
+    //   读：0 req WQE（含 SQ doorbell record 读）/ 1 resp RQ WQE / 2 tx payload / 3 自测
+    //   写：0 resp 落地 / 1 req READ 数据 / 2 CQE（共享 roce_cq 经此口）/ 3 自测 + req 空闲 epoch（互斥共用，见下）
     wire [3:0]    client_read_request_valid, client_read_request_ready;
     wire [3:0]    client_read_valid, client_read_ready;
     wire [255:0]  client_read_request_address, client_read_request_page1;
@@ -469,11 +469,35 @@ module roce_engine
     wire              test_write_valid, test_write_ready;   // u_dma_test → u_wr_pack3（1024 位）
     wire [1023:0]     test_write_data;
 
+    // ------------------------------------------------------------ 写客户端 3：自测与 req 空闲 epoch 互斥共用
+    // SQ doorbell record 的 epoch 写（每次 4 B）不值得给仲裁器加第 5 个写客户端：那会让写数据 4 选 1 变 5 选 1、
+    // 轮询取模变非 2 的幂，都在 2048 位写数据 / 写握手这几条最紧的 core_clk 路径上。自测只在上板诊断时用，
+    // 所以两者按时间互斥：
+    //   - 自测忙（dma_test_busy）、自测启动脉冲当拍、启动挂起期间：arm_write_allow=0，u_req 不发新的 epoch 写；
+    //   - u_req 还有 epoch 写未握手或未完成（req_arm_busy）时来了启动脉冲：先挂起（dt_start_pend），
+    //     等 req_arm_busy 清零再把启动送给 u_dma_test（原来是单拍脉冲直接送，自测忙时的启动照旧被它忽略）。
+    // 于是同一时刻写口 3 上只有一方：请求 / 数据 valid 直接相或，地址 / 长度 / 数据低 32 位按 u_req 的 valid 选；
+    // 写完成脉冲两边都接——u_dma_test 只在 busy 时计数，u_req 只在自己有在途写时计数，互斥保证不会认错。
+    // epoch 写只有 4 B，写数据高位不用选（roce_dma 按请求长度算 wstrb 屏蔽），只有低 32 位多一级 2 选 1。
+    wire          req_arm_request_valid, req_arm_valid, req_arm_busy;
+    wire [63:0]   req_arm_address;
+    wire [12:0]   req_arm_length;
+    wire [31:0]   req_arm_data;
+    reg           dt_start_pend;
+    wire          dt_start_go = (dma_test_start || dt_start_pend) && !req_arm_busy;
+    wire          req_arm_allow = !dma_test_busy && !dma_test_start && !dt_start_pend;
+    always @(posedge core_clk) begin
+        if (rst_glue) dt_start_pend <= 1'b0;
+        else          dt_start_pend <= (dma_test_start || dt_start_pend) && req_arm_busy;
+    end
+    wire               test3_write_valid;
+    wire [WR_DW-1:0]   test3_write_data;
+
     roce_dma_test u_dma_test (
         .clk(core_clk), .rst(rst_test),
         .source_address(dma_test_source), .destination_address(dma_test_destination),
         .transfer_length(dma_test_length), .repeat_count(dma_test_repeat),
-        .start(dma_test_start), .busy(dma_test_busy), .done(dma_test_done),
+        .start(dt_start_go), .busy(dma_test_busy), .done(dma_test_done),
         .error(dma_test_error), .cycle_count(dma_test_cycles),
         .dma_read_request_valid(sel_read_valid_pre),
         .dma_read_request_ready(sel_read_ready_pre),
@@ -500,9 +524,12 @@ module roce_engine
         .clk(core_clk), .rst(rst_glue),
         .s_valid(test_write_valid), .s_ready(test_write_ready),
         .s_data(test_write_data), .s_last(client_read_last),
-        .m_valid(client_write_valid[3]), .m_ready(client_write_ready[3]),
-        .m_data(client_write_data[3*WR_DW +: WR_DW])
+        .m_valid(test3_write_valid), .m_ready(client_write_ready[3]),
+        .m_data(test3_write_data)
     );
+    assign client_write_valid[3] = test3_write_valid | req_arm_valid;
+    assign client_write_data[3*WR_DW +: WR_DW] = {test3_write_data[WR_DW-1:32],
+                                                  req_arm_valid ? req_arm_data : test3_write_data[31:0]};
 
     // 读/写各一个 1 深度 skid：valid/地址/长度都寄存，ready 只依赖寄存器
     reg               sel_rd_v, sel_wr_v;
@@ -540,10 +567,20 @@ module roce_engine
     assign client_read_request_address[3*64 +: 64] = sel_rd_addr;
     assign client_read_request_page1[3*64 +: 64]   = sel_rd_page1;
     assign client_read_request_length[3*13 +: 13]  = sel_rd_len;
-    assign client_write_request_valid[3]            = sel_wr_v;
-    assign client_write_request_address[3*64 +: 64] = sel_wr_addr;
-    assign client_write_request_page1[3*64 +: 64]   = sel_wr_page1;
-    assign client_write_request_length[3*13 +: 13]  = sel_wr_len;
+    // 与 req 空闲 epoch 写互斥（见「写客户端 3」）：sel_wr_v 只在自测忙时为 1，req_arm_request_valid 只在自测不忙时为 1。
+    // epoch 写 4 B、页内偏移 64，不跨页，roce_dma 不用 page1（给地址本身，不为它加一个 64 位加法器）。
+    assign client_write_request_valid[3]            = sel_wr_v | req_arm_request_valid;
+    assign client_write_request_address[3*64 +: 64] = req_arm_request_valid ? req_arm_address : sel_wr_addr;
+    assign client_write_request_page1[3*64 +: 64]   = req_arm_request_valid ? req_arm_address : sel_wr_page1;
+    assign client_write_request_length[3*13 +: 13]  = req_arm_request_valid ? req_arm_length : sel_wr_len;
+    // synthesis translate_off
+    always @(posedge core_clk) begin
+        if (!rst_glue && ((sel_wr_v && req_arm_request_valid) || (test3_write_valid && req_arm_valid) ||
+                          (dma_test_busy && req_arm_busy)))
+            $fatal(1, "roce_engine: 写客户端 3 上自测与 req 空闲 epoch 写同时有效（sel_wr_v=%0d arm_req=%0d test_w=%0d arm_w=%0d test_busy=%0d arm_busy=%0d）",
+                   sel_wr_v, req_arm_request_valid, test3_write_valid, req_arm_valid, dma_test_busy, req_arm_busy);
+    end
+    // synthesis translate_on
 
     // ------------------------------------------------------------ RX：disp → resp | req
     wire [1:0] route_header_valid, route_header_ready, route_payload_valid, route_payload_ready, route_done;
@@ -762,6 +799,15 @@ module roce_engine
         .dma_write_request_length(client_write_request_length[1*13 +: 13]),
         .dma_write_valid(req_write_valid), .dma_write_ready(req_write_ready),
         .dma_write_data(req_write_data),
+        // SQ doorbell record 的空闲 epoch 写：与自测共用写客户端 3（见「写客户端 3」）
+        .arm_write_request_valid(req_arm_request_valid),
+        .arm_write_request_ready(client_write_request_ready[3]),
+        .arm_write_request_address(req_arm_address),
+        .arm_write_request_length(req_arm_length),
+        .arm_write_valid(req_arm_valid), .arm_write_ready(client_write_ready[3]),
+        .arm_write_data(req_arm_data),
+        .arm_write_complete(client_write_complete[3]),
+        .arm_write_allow(req_arm_allow), .arm_write_busy(req_arm_busy),
         .cqe_valid(req_cqe_valid), .cqe_ready(req_cqe_ready),
         .cqe_cq_index(req_cqe_cq), .cqe_data(req_cqe_data),
         .tx_job_valid(requester_job_valid), .tx_job_ready(requester_job_ready),

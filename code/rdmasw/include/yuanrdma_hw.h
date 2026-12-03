@@ -25,6 +25,9 @@
  *   7) test/sim/common/roce_hw.py 的 TX_JOB_FIELDS / pack_qpc / 结构体打包必须与上述逐字段对齐。
  *   8) roce_pkg.sv 的 rx_hdr_t 加字段（如本轮 src_ip[31:0]）会让 roce_top 的 HDR_W 跟着变，
  *      接收头 FIFO 位宽随之变化——不改逻辑，但要重跑综合看 M20K 占用。
+ *   9) SQ doorbell record（YNRDMA_REG_CAPS2 / QPC dw13 / YNRDMA_SQ_DBR_*，见下方「SQ doorbell record」）
+ *      ↔ roce_pkg.sv 的 REG_CAPS2 / qpc_sq_dbr_en ↔ roce_req.sv 的 sqd_*（record 地址公式写死在
+ *      fetch_sq_address 里）↔ 内核 create_qp 的环分配 ↔ provider post_send ↔ test/sim/sq_dbr。
  *
  * 地址：CSR 块位于 PF0 BAR2 偏移 YNRDMA_BAR2_BASE（AVMM slot 0x017），1 MB AVMM 窗口，
  * 只支持 32 bit 访问（BAM -> AXI-Lite 桥只用 wstrb[3:0]）。
@@ -80,6 +83,11 @@
 #define YNRDMA_REG_MAC_HI        0x0018  /* RW 字节 4..5 放在 [7:0]..[15:8] */
 #define YNRDMA_REG_IPV4          0x001C  /* RW 本端 IPv4，网络序字节 0..3 放在 [7:0]..[31:24] */
 #define YNRDMA_REG_CORE_CLOCK    0x0020  /* RO 引擎 core 时钟（MHz），DT_CYCLES 等按它换算 */
+/* RO 扩展能力位（REG_CAPS 四个字节已占满）。没有这个寄存器的老镜像读回 0xdeadbeef（未实现地址），
+ * 驱动必须把 0xdeadbeef 当作 0——它的 bit0 恰好是 1。 */
+#define YNRDMA_REG_CAPS2         0x0024
+#define   YNRDMA_CAPS2_SQ_DBR      (1u << 0) /* SQ doorbell record + 空闲 epoch（QPC dw13[0]，见下方） */
+#define   YNRDMA_CAPS2_ABSENT      0xdeadbeefu
 
 /* 表写口：先写 CMD_DATA[0..15]，再写 CMD；读回时 CMD_DATA 返回表项 */
 #define YNRDMA_REG_CMD_DATA(i)   (0x0100 + 4 * (i))  /* i = 0..15，共 64 B */
@@ -164,8 +172,33 @@ struct ynrdma_qpc {
 	__u32 rq_base_lo, rq_base_hi; /* RQ 环 DMA 地址，物理连续 */
 	__u32 dw12;         /* [3:0]log2 sq_depth [7:4]log2 rq_depth [11:8]max_rd_atomic(对端)
 			     * [15:12]max_dest_rd_atomic(本端) [31:16]pd */
-	__u32 rsvd[3];
+	__u32 dw13;         /* [0]sq_dbr_en（YNRDMA_QPC_SQ_DBR_EN，SQ doorbell record，见下方）[31:1]保留写 0 */
+	__u32 rsvd[2];
 };
+#define YNRDMA_QPC_SQ_DBR_EN     (1u << 0)
+
+/* ---------------- SQ doorbell record（YNRDMA_CAPS2_SQ_DBR，QPC dw13[0]=1 时生效） ----------------
+ * 目的：硬件忙时 provider 不敲 MMIO 门铃（每次约 150 ns，单线程小消息发包率的墙）。
+ * record 页（4 KB）紧跟 SQ 环、与环一起物理连续分配、一起 mmap，**地址不进 QPC**，硬件按公式算：
+ *     record 物理地址 = sq_base + YNRDMA_SQ_DBR_OFFSET(log2 sq_depth) = sq_base + max(64 << lg, 4096)
+ * （RTL：roce_req.sv fetch_sq_address。环本身按 4 KB 对齐向上取整，所以 record 页一定页对齐。）
+ *   +0x00 sq_dbr：provider 每次 post_send 写最新 sq_producer（小端 32 位，硬件用低 16 位按序号比较）。
+ *   +0x40 sq_arm：硬件空闲时 DMA 写 YNRDMA_SQ_ARM_FLAG | epoch[15:0]（与 sq_dbr 分开缓存行）。
+ *                 最高位恒 1，所以永远不等于内核清零后的初值 0；epoch 每 QP 号单调 +1，QP 复位不清。
+ * provider（post_send，持 send_lock）：写 WQE → sq_dbr = producer → 全屏障（mfence）→ 读 sq_arm；
+ *   与上次记下的值不同才敲 YNRDMA_DB_SQ 门铃并记下（初值 0xffffffff，所以第一次 post 一定敲）。
+ *   modify_qp(RESET) 后 sq_dbr 写 0、记下的值回到 0xffffffff。
+ * 硬件：取指追上 producer 时读一次 sq_dbr；没有新的就写 sq_arm（epoch+1）、**等写完成**后再读一次 sq_dbr 收口，
+ *   仍没有、且写 epoch 之后没来过门铃，才停止读 record（空闲）；空闲后任何门铃都让它重新开始。
+ *   门铃与 sq_dbr 读回都按 16 位序号**只增不减**地更新 producer（有没有这个功能都一样）。
+ * 兼容：内核只在 CAPS2 有这一位、且 provider 的 create_qp 响应缓冲够长（新 provider）时才分配 record 页、
+ *   置 dw13[0] 并在响应里给 sq_dbr_offset；否则 sq_dbr_offset = 0，provider 照旧每次敲门铃。
+ *   **QPC 置了 dw13[0] 就必须由 provider 维护 sq_dbr**：硬件会读它，内容不对会被当成新 producer。 */
+#define YNRDMA_SQ_DBR_OFFSET(lg) (1u << (((lg) + 6u) > 12u ? ((lg) + 6u) : 12u))
+#define YNRDMA_SQ_DBR_PAGE       4096u
+#define YNRDMA_SQ_DBR_REC        0x00u   /* sq_dbr 在 record 页内的字节偏移 */
+#define YNRDMA_SQ_ARM_REC        0x40u   /* sq_arm 在 record 页内的字节偏移 */
+#define YNRDMA_SQ_ARM_FLAG       0x80000000u
 
 #define YNRDMA_ACC_LOCAL_WRITE   (1u << 0)
 #define YNRDMA_ACC_REMOTE_WRITE  (1u << 1)

@@ -96,6 +96,7 @@ struct yuanrdma_dev {
 	struct pci_dev *pdev;
 	struct net_device *netdev;
 	void __iomem *csr;			/* BAR2 + YNRDMA_BAR2_BASE，1 MB */
+	u32 caps2;				/* YNRDMA_REG_CAPS2（老镜像读回 0xdeadbeef，记为 0） */
 	phys_addr_t doorbell_phys;		/* doorbell 页物理地址 */
 	struct mutex table_lock;		/* CMD_DATA/CMD 寄存器组 */
 	DECLARE_BITMAP(qp_used, YNRDMA_MAX_QP);

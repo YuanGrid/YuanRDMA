@@ -59,6 +59,13 @@ struct yuanrdma_qp {
 	size_t sq_ring_size, rq_ring_size;
 	uint32_t sq_log2_depth, rq_log2_depth;
 	uint32_t sq_producer, sq_consumer;	/* 软件计数（自由增长），槽号 = 计数 & (depth-1) */
+	/* SQ doorbell record（yuanrdma_hw.h「SQ doorbell record」）：内核给了 sq_dbr_offset 时指向 SQ 映射里
+	 * record 页的 sq_dbr / sq_arm，否则为 NULL（老内核 / 老镜像 / 内核关了），照旧每次 post 敲门铃。
+	 * sq_arm_seen 是最近一次敲门铃时读到的 sq_arm（send_lock 保护），初值 0xffffffff。 */
+	volatile uint32_t *sq_dbr;
+	volatile uint32_t *sq_arm;
+	uint32_t sq_arm_seen;
+	bool sq_dbr_ring_always;		/* YUANRDMA_SQ_DBR=0：仍写 sq_dbr（硬件会读），但每次都敲门铃（A/B 用） */
 	uint32_t rq_producer, rq_consumer;
 	uint32_t rq_db_producer;		/* 最近一次写进 RQ 门铃的 rq_producer（recv_lock 保护），见 rq_ring_doorbell */
 	uint64_t *sq_wr_id;

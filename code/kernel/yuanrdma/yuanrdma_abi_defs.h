@@ -24,7 +24,11 @@ struct yuanrdma_create_cq_resp {
 	__u32 log2_depth;
 };
 
-/* create_qp 返回：SQ 环（64 B/项）、RQ 环（32 B/项），物理连续 */
+/* create_qp 返回：SQ 环（64 B/项）、RQ 环（32 B/项），物理连续。
+ * sq_dbr_offset 非 0：SQ 的 mmap 区在环后多一页 SQ doorbell record（yuanrdma_hw.h「SQ doorbell record」），
+ * 从 sq_mmap_key 映射起 sq_dbr_offset 字节处开始，整个映射长度 = sq_dbr_offset + YNRDMA_SQ_DBR_PAGE。
+ * 为 0：没有 record（老镜像、内核关了、或 provider 的响应缓冲不含这个字段），照旧每次 post 敲门铃。
+ * 内核按 udata->outlen 判断 provider 认不认识这个字段：老 provider 传的缓冲短，内核就不开这个功能。 */
 struct yuanrdma_create_qp_resp {
 	__aligned_u64 sq_mmap_key;
 	__aligned_u64 rq_mmap_key;
@@ -32,6 +36,8 @@ struct yuanrdma_create_qp_resp {
 	__u32 sq_log2_depth;
 	__u32 rq_log2_depth;
 	__u32 max_inline_data;
+	__u32 sq_dbr_offset;
+	__u32 reserved;
 };
 
 #endif /* YUANRDMA_ABI_USER_H */

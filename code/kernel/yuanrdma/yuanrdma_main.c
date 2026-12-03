@@ -229,8 +229,12 @@ static int __init yuanrdma_init(void)
 		ret = -ENODEV;
 		goto unmap;
 	}
-	pci_info(pdev, "yuanrdma: engine version %08x caps %08x, netdev %s\n",
-		 yuanrdma_read(dev, YNRDMA_REG_VERSION), yuanrdma_read(dev, YNRDMA_REG_CAPS), dev->netdev->name);
+	dev->caps2 = yuanrdma_read(dev, YNRDMA_REG_CAPS2);
+	if (dev->caps2 == YNRDMA_CAPS2_ABSENT)		/* 老镜像没有这个寄存器 */
+		dev->caps2 = 0;
+	pci_info(pdev, "yuanrdma: engine version %08x caps %08x caps2 %08x, netdev %s\n",
+		 yuanrdma_read(dev, YNRDMA_REG_VERSION), yuanrdma_read(dev, YNRDMA_REG_CAPS), dev->caps2,
+		 dev->netdev->name);
 	yuanrdma_set_mac(dev);
 	yuanrdma_write(dev, YNRDMA_REG_CTRL, YNRDMA_CTRL_ENABLE);
 	yuanrdma_dump_cc_params(dev);
