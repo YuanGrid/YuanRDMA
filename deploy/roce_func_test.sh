@@ -325,13 +325,14 @@ preflight()
     # GPUDirect：本机 GPU、开源内核模块（dma-buf）、包内 perftest 带 CUDA
     if want gdr || want ncclgdr; then
         local why="" lic
-        if ! nvidia-smi -L 2>/dev/null | grep -q "^GPU $CUDA_DEV:"; then
+        # 先取输出再匹配：pipefail 下 `cmd | grep -q` 会因 cmd 非 0 退出（ib_write_bw --help 返回 1）或 SIGPIPE 误判
+        if ! grep -q "^GPU $CUDA_DEV:" <<< "$(nvidia-smi -L 2>/dev/null)"; then
             why="本机没有 GPU $CUDA_DEV（nvidia-smi -L）"
         else
             lic=$(modinfo -F license nvidia 2>/dev/null)
             [ "$lic" = "Dual MIT/GPL" ] || why="NVIDIA 驱动不是开源内核模块（license=${lic:-未知}），没有 dma-buf"
         fi
-        if [ -z "$why" ] && ! ( source "$NIC/env.sh" > /dev/null 2>&1; ib_write_bw --help 2>&1 ) | grep -q use_cuda_dmabuf; then
+        if [ -z "$why" ] && ! grep -q use_cuda_dmabuf <<< "$( source "$NIC/env.sh" > /dev/null 2>&1; ib_write_bw --help 2>&1 )"; then
             why="包内 perftest 不支持 --use_cuda_dmabuf（编包时没找到 CUDA）"
         fi
         if [ -n "$why" ]; then
@@ -355,7 +356,7 @@ preflight()
         elif [ -z "$NCCL_HOME" ]; then why="找不到 NCCL 库（设 NCCL_HOME，见 --help）"
         elif ! compgen -G "$NCCL_HOME/lib/libnccl.so*" > /dev/null; then why="本机 $NCCL_HOME/lib 下没有 libnccl.so（NCCL_HOME 不对）"
         elif [ -z "$NCCL_TESTS" ]; then why="找不到 nccl-tests（设 NCCL_TESTS，见 --help）"
-        elif ! nvidia-smi -L 2>/dev/null | grep -q '^GPU '; then why="本机没有 GPU"
+        elif ! grep -q '^GPU ' <<< "$(nvidia-smi -L 2>/dev/null)"; then why="本机没有 GPU"
         fi
         if [ -z "$why" ]; then
             for t in $NCCL_COLLS; do [ -x "$NCCL_TESTS/${t}_perf" ] || miss="$miss ${t}_perf"; done
@@ -608,15 +609,19 @@ loop_rping_repeat()
     show_cmd "本机（客户端）" "rping -c -a $NIC_IP -C 10 -v     （连跑 $n 次）"
     ( source "$NIC/env.sh" > /dev/null 2>&1
       f=0
+      # 失败那次的两端输出留在 loop/rping_fail_<次>.srv / .cli，成功的不留
       for i in $(seq 1 "$n"); do
-          ( timeout 20 rping -s -a "$NIC_IP" -C 10 > /dev/null 2>&1 ) &
+          ( timeout 20 rping -s -a "$NIC_IP" -C 10 -v > "$OUT/loop/rping_cur.srv" 2>&1; echo "rc=$?" >> "$OUT/loop/rping_cur.srv" ) &
           sleep 0.3
-          if ! timeout 15 rping -c -a "$NIC_IP" -C 10 -v > /dev/null 2>&1; then
-              f=$((f + 1)); echo "第 $i 次失败"
+          if ! timeout 15 rping -c -a "$NIC_IP" -C 10 -v > "$OUT/loop/rping_cur.cli" 2>&1; then
+              f=$((f + 1)); echo "第 $i 次失败（输出见 loop/rping_fail_$i.srv / .cli）"
+              wait
+              mv "$OUT/loop/rping_cur.srv" "$OUT/loop/rping_fail_$i.srv"; mv "$OUT/loop/rping_cur.cli" "$OUT/loop/rping_fail_$i.cli"
           fi
           wait
           [ $((i % 50)) = 0 ] && echo "已跑 $i / $n 次，失败 $f 次"
       done
+      rm -f "$OUT/loop/rping_cur.srv" "$OUT/loop/rping_cur.cli"
       echo "fail=$f" ) 2>&1 | tee "$L" | grep -v '^fail=' | sed -u 's/^/    /'
     fail=$(sed -n 's/^fail=//p' "$L" | tail -1)
     if [ "${fail:-x}" = 0 ]; then
