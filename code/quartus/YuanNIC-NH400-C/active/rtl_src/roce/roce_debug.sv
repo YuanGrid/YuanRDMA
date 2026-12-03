@@ -191,7 +191,7 @@ module roce_debug
     input  wire  [15:0] tx_merge_lane_aborts,
     // 本机环回计数（core 域，roce_loopback 里已用格雷码跨过来）
     input  wire  [31:0] lb_frames,               // 分流进环回的帧数
-    input  wire  [31:0] lb_drop,                 // 环回 FIFO 满整帧丢弃数
+    input  wire  [31:0] lb_drop, // 环回丢帧总数：FIFO 真满整帧丢 + 过水位的多拍帧
     input  wire  [31:0] lb_rx,                   // 合流进 RX 的环回帧数
 
     // ---------------- PCIE 域（BAS 打包总线）观测
@@ -325,7 +325,7 @@ module roce_debug
     localparam logic [19:0] A_RX_SPLIT_STATE           = 20'h010;  // QPN 分流器 {payload_busy, owner}
     // 本机环回（与 TX 汇合同一窗口：环回的分流点就在第三级 lane 汇合之后）
     localparam logic [19:0] A_TX_MERGE_LB_FRAMES       = 20'h014;  // 0x07D4 分流进环回的帧数
-    localparam logic [19:0] A_TX_MERGE_LB_DROP         = 20'h018;  // 0x07D8 环回 FIFO 满整帧丢弃数（正常 0）
+    localparam logic [19:0] A_TX_MERGE_LB_DROP         = 20'h018;  // 0x07D8 环回丢帧总数（真满 + 过水位的多拍帧；正常 0）
     localparam logic [19:0] A_TX_MERGE_LB_RX           = 20'h01C;  // 0x07DC 合流进 RX 的环回帧数
 
 

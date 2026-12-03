@@ -228,7 +228,8 @@ DBG_TX_MERGE_LANE_STATE  = 0x08  # 第三级 2:1（两棵子树汇合），同�
 DBG_TX_MERGE_LANE_ABORTS = 0x0C  # 三级 mux 的残包总数（饱和）
 DBG_RX_SPLIT_STATE       = 0x10  # QPN 分流器 {payload_busy, payload_owner}
 DBG_LB_FRAMES            = 0x14  # 本机环回：分流进环回的帧数（2026-11-29 起的镜像；老镜像读回 deadbeef）
-DBG_LB_DROP              = 0x18  # 本机环回：环回 FIFO 满整帧丢弃数（正常 0）
+DBG_LB_DROP              = 0x18  # 本机环回：环回丢帧总数（正常 0）。FIFO 真满整帧丢 + 占用过水位时的多拍帧
+                                 # （过水位只丢多拍帧，ACK / NAK 等单拍帧留到真满才丢）；26.12.03-B0132 及以前只计真满
 DBG_LB_RX                = 0x1C  # 本机环回：合流进 RX 的环回帧数
 
 # ---- 组 D：RX demux（B6408 加，RTL 见 roce_rx_demux.sv 的每 lane 统计）
@@ -3159,7 +3160,8 @@ def cmd_tx_merge(card, as_json, diff=0.0):
                      f" / +{(now['lb_rx'] - prev['lb_rx']) & 0xffffffff}"
                      f" / +{(now['lb_drop'] - prev['lb_drop']) & 0xffffffff}）")
         if now["lb_drop"]:
-            line += "   <- 环回 FIFO 满过（RX 方向长时间被堵），靠 RC 重传恢复"
+            line += ("   <- 环回 FIFO 过水位或满过（RX 落地慢于 TX，如单 QP 大消息发给本机），"
+                     "丢的是整帧，靠 RC 重传恢复")
         print(line)
     return 0
 

@@ -27,18 +27,28 @@
 //   * 环回 FIFO 是**整帧 FIFO + 满则整帧丢弃**（axis_async_fifo FRAME_FIFO + DROP_WHEN_FULL，s_axis_tready 恒 1）。
 //     这是故意的：同一 lane 的 roce_tx 既发请求也发 ACK / READ RESP，若环回能反压发送，就形成
 //     TX → 环回 → RX demux → parse → 引擎 → TX 的依赖环（引擎等 TX 发响应、TX 等 RX 收下环回帧）。
-//     丢帧与线路丢包同语义，靠 RC 的 go-back-N 恢复，计 LB_DROP。正常负载下 512 拍（32 个 MTU 1024 帧）不会满。
+//     丢帧与线路丢包同语义，靠 RC 的 go-back-N 恢复，计 LB_DROP。
+//   * 小帧余量：单 QP 大消息时 TX 线速灌满 FIFO，若回给自己的 ACK / NAK 也在满 FIFO 前被丢，
+//     恢复只能等重传超时（B0132 上板吞吐塌到 0.1 Gbps 以下）。所以 FIFO 占用 ≥ FIFO_DEPTH − SINGLE_RESERVE
+//     （水位）时，**多拍帧在首拍就整帧丢**（不进 FIFO）；单拍帧（ACK / NAK / READ 请求 / CNP 等，首拍即末拍）
+//     不看水位，只在 FIFO 真满时才丢。仍然「满则丢、不反压」，s_axis_tready / tx_in_ready 语义不变。
+//     水位用 FIFO 写侧已寄存的占用（s_status_depth）再寄存一拍比较，判定随数据寄存进 sk2（同 lb 位的做法）。
+//   * 深度 2048 拍（256 KB）：M20K 2K×10 模式单块深度的上限，不需要深度级联与读出多路选择；1032 位宽共 104 块。
 //   * 合流按帧轮询：两路都有帧时一帧一换，只有一路时不让。线路帧不会被饿死；环回占 RX 带宽时
 //     rx_front 的暂存照常吸收、照常按水位发 PFC（与线路拥塞同一套机制）。
 //
 // 计数（mac 域事件，roce_gray_cnt 跨到 core 域，roce_debug 0x07D4 / 0x07D8 / 0x07DC 读）：
-//   counter_lb_frames  分流进环回的帧数；counter_lb_drop 环回 FIFO 满整帧丢弃数；counter_lb_rx 合流进 RX 的环回帧数。
+//   counter_lb_frames  分流进环回的帧数（含被丢的）；counter_lb_drop 环回丢帧总数（FIFO 真满 + 水位以上的多拍帧）；
+//   counter_lb_rx 合流进 RX 的环回帧数。排空后 LB_FRAMES = LB_RX + LB_DROP。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_loopback #(
     parameter int DATA_W  = 1024,
     parameter int USERF_W = 7,          // 末拍有效字节数（0 = 128），同 roce_tx_mux
-    parameter int FIFO_DEPTH = 512      // 环回整帧 FIFO 深度（拍）；MTU 4096 帧 33 拍
+    parameter int FIFO_DEPTH = 2048,    // 环回整帧 FIFO 深度（拍）；MTU 4096 帧 33 拍、MTU 1024 帧 9 拍
+    // 给单拍帧留的余量（拍）：要盖住水位判定的滞后（≈ 4 拍）+ 水位前刚放进的一个最大多拍帧（33 拍），
+    // 剩下的才是单拍帧专用空间（≥ 90 拍）。
+    parameter int SINGLE_RESERVE = 128
 )(
     input  wire                 mac_clk,
     input  wire                 mac_rst,
@@ -133,14 +143,26 @@ module roce_loopback #(
         else if (s1_fire && s1_sop) lb_hold <= lb_on && (&s1_part);
     end
 
-    wire             s2_valid, s2_ready, s2_lb;
+    // 小帧余量：首拍时 hd = 水位 && 不是末拍（多拍帧），后续拍沿用首拍的判定（hd_hold）。
+    // hw_q 是寄存器（见下方环回 FIFO 处），这里与 lb 位同级：sop / hw_q / last / hd_hold 4 输入，1 级 LUT。
+    // hd 对线路帧无意义（只在 lb = 1 时用）。
+    reg  hw_q;
+    reg  hd_hold;
+    wire s1_last = s1_beat[TXW-1];
+    wire s1_hd   = s1_sop ? (hw_q && !s1_last) : hd_hold;
+    always @(posedge mac_clk) begin
+        if (mac_rst)                hd_hold <= 1'b0;
+        else if (s1_fire && s1_sop) hd_hold <= hw_q && !s1_last;
+    end
+
+    wire             s2_valid, s2_ready, s2_lb, s2_hd;
     wire [TXW-1:0]   s2_beat;
-    roce_skid #(.WIDTH(TXW + 1)) u_sk2 (
+    roce_skid #(.WIDTH(TXW + 2)) u_sk2 (
         .clk(mac_clk), .rst(mac_rst),
         .s_valid(s1_valid), .s_ready(s1_ready),
-        .s_data({s1_lb, s1_beat}),
+        .s_data({s1_hd, s1_lb, s1_beat}),
         .m_valid(s2_valid), .m_ready(s2_ready),
-        .m_data({s2_lb, s2_beat})
+        .m_data({s2_hd, s2_lb, s2_beat})
     );
 
     // ------------------------------------------------------------ 分流出口
@@ -158,7 +180,11 @@ module roce_loopback #(
     assign {tx_out_last, tx_out_last_bytes, tx_out_data} = s3_beat;
 
     // 环回整帧 FIFO（同一时钟；与 roce_tx_out 的 u_staging_fifo 同样把 axis_async_fifo 当同步 FIFO 用）。
+    // hd = 1 的帧（水位以上的多拍帧）照常握手（lbq_s_ready）但 tvalid 不给 FIFO，整帧丢在 FIFO 外面。
+    localparam int LBQ_AW = $clog2(FIFO_DEPTH);
+    localparam int LB_HI  = FIFO_DEPTH - SINGLE_RESERVE;
     wire              lbq_m_valid, lbq_m_ready, lbq_m_last, lbq_overflow;
+    wire [LBQ_AW:0]   lbq_depth;
     wire [DATA_W-1:0] lbq_m_data;
     wire [USERF_W-1:0] lbq_m_last_bytes;
     axis_async_fifo #(
@@ -168,18 +194,34 @@ module roce_loopback #(
     ) u_lb_fifo (
         .s_clk(mac_clk), .s_rst(mac_rst),
         .s_axis_tdata(s2_beat[DATA_W-1:0]), .s_axis_tkeep('0),
-        .s_axis_tvalid(s2_valid && s2_lb), .s_axis_tready(lbq_s_ready),
+        .s_axis_tvalid(s2_valid && s2_lb && !s2_hd), .s_axis_tready(lbq_s_ready),
         .s_axis_tlast(s2_beat[TXW-1]), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
         .s_axis_tuser(s2_beat[DATA_W +: USERF_W]),
         .m_clk(mac_clk), .m_rst(mac_rst),
         .m_axis_tdata(lbq_m_data), .m_axis_tkeep(), .m_axis_tvalid(lbq_m_valid), .m_axis_tready(lbq_m_ready),
         .m_axis_tlast(lbq_m_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(lbq_m_last_bytes),
         .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
-        .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(lbq_overflow),
+        .s_status_depth(lbq_depth), .s_status_depth_commit(), .s_status_overflow(lbq_overflow),
         .s_status_bad_frame(), .s_status_good_frame(),
         .m_status_depth(), .m_status_depth_commit(), .m_status_overflow(),
         .m_status_bad_frame(), .m_status_good_frame()
     );
+
+    // 水位：s_status_depth 是 FIFO 写侧的寄存器（wr_ptr_reg − 同步过来的读指针，含正在写的半帧，读指针滞后 3 拍，
+    // 只会偏大），这里与常量比较后再寄存一拍。占用 ≥ LB_HI 时 hw_q = 1。
+    // 判定滞后：wr_ptr → s_depth_reg 1 拍、→ hw_q 1 拍、首拍从 sk1 输出到写进 FIFO 再 1～2 拍，合计 ≤ 4 拍；
+    // 加上水位前刚放行的一个多拍帧（≤ 33 拍），多拍帧最多占到 LB_HI + 37，单拍帧至少还有 SINGLE_RESERVE − 37 拍。
+    always @(posedge mac_clk) begin
+        if (mac_rst) hw_q <= 1'b0;
+        else         hw_q <= (lbq_depth >= (LBQ_AW+1)'(LB_HI));
+    end
+
+    // synthesis translate_off
+    initial begin
+        if (SINGLE_RESERVE < 48 || SINGLE_RESERVE >= FIFO_DEPTH)
+            $fatal(1, "roce_loopback: SINGLE_RESERVE=%0d 不合理（要 ≥ 48 且小于 FIFO_DEPTH=%0d）", SINGLE_RESERVE, FIFO_DEPTH);
+    end
+    // synthesis translate_on
 
     // ------------------------------------------------------------ 合流输入级
     function automatic [KEEP_W-1:0] keep_from_length(input [USERF_W-1:0] n);
@@ -243,12 +285,20 @@ module roce_loopback #(
     // mac 域计数器复位：本地寄存一份 mac_rst（同 roce_rx_front 的 mac_rst_stat 做法，避免长复位网直连计数器）。
     reg mac_rst_stat;
     always @(posedge mac_clk) mac_rst_stat <= mac_rst;
+    // LB_DROP = FIFO 真满整帧丢（lbq_overflow，丢弃帧末拍的下一拍）+ 水位以上的多拍帧（hd 帧末拍握手）。
+    // 两者不会同拍：真满丢弃的帧末拍在 t，overflow 在 t+1 拍；下一帧最早 t+1 拍开始，多拍帧末拍 ≥ t+2。
     reg ev_lb_frame, ev_lb_drop, ev_lb_rx;
+    wire hd_drop_last = s2_valid && s2_lb && s2_hd && lbq_s_ready && s2_beat[TXW-1];
     always @(posedge mac_clk) begin
         ev_lb_frame <= s2_valid && s2_lb && lbq_s_ready && s2_beat[TXW-1];
-        ev_lb_drop  <= lbq_overflow;
+        ev_lb_drop  <= lbq_overflow || hd_drop_last;
         ev_lb_rx    <= b_valid && b_ready && b_beat[RXW-1];
     end
+    // synthesis translate_off
+    always @(posedge mac_clk)
+        if (!mac_rst && lbq_overflow && hd_drop_last)
+            $fatal(1, "roce_loopback: 真满丢弃与水位丢弃同拍，LB_DROP 会少计");
+    // synthesis translate_on
     roce_gray_cnt u_cnt_lb_frames (.source_clk(mac_clk), .source_rst(mac_rst_stat), .source_increment(ev_lb_frame),
                                    .dest_clk(core_clk), .dest_count(counter_lb_frames));
     roce_gray_cnt u_cnt_lb_drop   (.source_clk(mac_clk), .source_rst(mac_rst_stat), .source_increment(ev_lb_drop),
