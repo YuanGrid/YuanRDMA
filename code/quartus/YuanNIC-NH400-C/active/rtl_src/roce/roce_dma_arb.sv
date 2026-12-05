@@ -129,7 +129,7 @@ module roce_dma_arb #(
     // 现在 ready[c] = !write_locked && !order_fifo_full && downstream_ready && 「按本轮 RR 次序排在 c 前面的客户端都没有请求」。
     //   c 的 valid = 1 时：write_any = 1，write_pick == c ⇔ 排在 c 前面的都没有请求，两式逐拍相同（下面断言逐拍核对）；
     //   c 的 valid = 0 时新式可能给 1，四个写客户端都只在自己 valid = 1 时看 ready（resp / req：valid && ready；cq：S_REQUEST 里 valid 恒 1；
-    //   客户端 3：!sel_wr_v || ready 与 arm 的 valid && ready），握手与 u_arb 内部状态（仍按 write_grant / write_pick 更新）都不变。
+    //   客户端 3：!sel_wr_v || ready 与 arm 的 valid && ready），握手与 u_arb 自身的状态（仍按 write_grant / write_pick 更新）都不变。
     //   往返变成单程：本客户端的 ready 只依赖别的客户端的 valid 与 u_arb / skid 的寄存器。
     reg  [WRITE_CLIENTS-1:0] write_ahead_idle;   // [c]：按 write_round_robin 起的次序排在 c 前面的客户端都没有请求
     always @* begin
