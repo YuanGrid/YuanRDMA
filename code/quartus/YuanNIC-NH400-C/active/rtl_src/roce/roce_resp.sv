@@ -163,6 +163,29 @@ module roce_resp
     reg         qp_nak_sent   [LANE_QPS];
     reg  [15:0] qp_rq_producer  [LANE_QPS];
     reg  [15:0] qp_rq_consumer  [LANE_QPS];
+    // B0143：逐 QP 数组（下面这一组 32 项 × 约 300 位 ≈ 9.6k 位）的复位用本地寄存副本。
+    // B0142 core_clk：rst（roce_engine 的 rst_resp，综合报扇出 10769、只复制了 2 份）→ qp_cursor_remaining 的复位组合端（lane 3 走 59 列）
+    // → Mux_349 → retimer 推过读口的寄存器，−0.038；→ qp_rq_consumer 复位端 → 预取 Mux_79 → 减法 → pf_room → pf_req_qp，−0.033（lv8）。
+    // 数组有了自己的复位寄存器，fitter 可以把它（及其自动复制品）摆在数组旁边，retimer 在复位支路上也多一个可挪的寄存器。
+    // 等价性（数组复位整体晚 1 拍）：
+    //   - 复位脉宽 ≥ 2 拍（上电复位、软复位 SOFT_RST_HOLD 都远大于 2，下面断言守住），所以 rst 撤销之前数组已经被清过；
+    //   - rst 撤销后的第一拍（rst = 0、rst_qa = 1）再清一次。这一拍主状态机刚出复位、必在 MAIN_IDLE，
+    //     fin_fast_path / MAIN_WRITE_BACK 的写回不可能发生；只有门铃（qp_rq_producer）与 QP 状态写（qp_state_change）
+    //     会在任意拍写数组，它们来自主机 CSR 写，不会落在复位撤销那一拍（下面断言守住）；
+    //   - rst 的第一拍数组还没清（rst_qa = 0），这一拍主状态机在复位里、不读数组；读数组的组合输出只在复位期间不同。
+    (* dont_merge *) reg rst_qa;
+    always @(posedge clk) rst_qa <= rst;
+    // synthesis translate_off
+    reg rst_d1, rst_d2;
+    always @(posedge clk) begin
+        rst_d1 <= rst;
+        rst_d2 <= rst_d1;
+        if (rst_d1 && !rst && !rst_d2)
+            $fatal(1, "roce_resp: rst 只有 1 拍，rst_qa（逐 QP 数组复位晚 1 拍）的等价前提不成立");
+        if (rst_qa && !rst && (doorbell_rq_valid || (|qp_state_change)))
+            $fatal(1, "roce_resp: rst 撤销那一拍来了门铃 / QP 状态写，会被 rst_qa 的数组清零盖掉");
+    end
+    // synthesis translate_on
     reg         qp_message_active  [LANE_QPS];   // 有进行中的 SEND（已取 RQ WQE）或 WRITE 消息
     reg  [31:0] qp_cursor_key  [LANE_QPS];
     reg  [63:0] qp_cursor_address   [LANE_QPS];
@@ -905,29 +928,7 @@ module roce_resp
             spage_next_valid <= 1'b0;
             acc_err_cnt <= 32'd0;     // access error 快照计数（B6433；快照本体 sticky，复位不动也行，但一并清掉更直观）
             dbg_access_shot <= '0;
-            // 同 roce_req：逐 QP 状态必须在硬/软复位时全部清空。
-            // 只靠 qp_state_change 不够——它要求主机写的状态与 qp_state_store 不同，
-            // 而复位后 qp_state_store 已是 RESET，新进程再写 RESET 不产生脉冲，
-            // qp_message_active / qp_cursor_* 残留会让 RQ 从旧位置继续取 WQE。
-            // 只清本 lane 的 32 项：非属主项本 lane 根本没有存储（S4 缩容），
-            // 它们的状态在属主 lane 的复位里清，roce_top 对 4 个 lane 同时给 rst。
-            for (int lq = 0; lq < LANE_QPS; lq++) begin
-                qp_expected_psn[lq]      <= 24'd0;
-                qp_msn[lq]               <= 24'd0;
-                qp_ack_counter[lq]       <= 5'd0;
-                qp_nak_sent[lq]          <= 1'b0;
-                qp_rq_producer[lq]       <= 16'd0;
-                qp_rq_consumer[lq]       <= 16'd0;
-                qp_message_active[lq]    <= 1'b0;
-                qp_cursor_key[lq]        <= 32'd0;
-                qp_cursor_address[lq]    <= 64'd0;
-                qp_cursor_remaining[lq]  <= 32'd0;
-                qp_cursor_offset[lq]     <= 32'd0;
-                qp_cursor_wqe_index[lq]  <= 16'd0;
-                qp_rd_gen[lq]            <= '0;
-                qp_dup_act[lq]           <= 1'b0;
-                qp_dup_end[lq]           <= 24'd0;
-            end
+            // 逐 QP 数组的复位挪到本块末尾，用本地副本 rst_qa（B0143，见下）。
             // P3-1：复位后 qp_context 里没有本代任何 QPC（该寄存器不复位，是上一代的残值），
             // 全部按住；哪个 QP 来包，就在那次 MAIN_IDLE 装好新 QPC 的同一拍放开它。
             qp_pf_hold <= '1;
@@ -1395,6 +1396,32 @@ module roce_resp
             end
             default: main_state <= MAIN_IDLE;
             endcase
+        end
+        // 同 roce_req：逐 QP 状态必须在硬/软复位时全部清空。
+        // 只靠 qp_state_change 不够——它要求主机写的状态与 qp_state_store 不同，
+        // 而复位后 qp_state_store 已是 RESET，新进程再写 RESET 不产生脉冲，
+        // qp_message_active / qp_cursor_* 残留会让 RQ 从旧位置继续取 WQE。
+        // 只清本 lane 的 32 项：非属主项本 lane 根本没有存储（S4 缩容），
+        // 它们的状态在属主 lane 的复位里清，roce_top 对 4 个 lane 同时给 rst。
+        // B0143：用本地寄存副本 rst_qa（比 rst 晚 1 拍），放在块尾、优先级最高。为什么与改前等价见 rst_qa 声明处。
+        if (rst_qa) begin
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                qp_expected_psn[lq]      <= 24'd0;
+                qp_msn[lq]               <= 24'd0;
+                qp_ack_counter[lq]       <= 5'd0;
+                qp_nak_sent[lq]          <= 1'b0;
+                qp_rq_producer[lq]       <= 16'd0;
+                qp_rq_consumer[lq]       <= 16'd0;
+                qp_message_active[lq]    <= 1'b0;
+                qp_cursor_key[lq]        <= 32'd0;
+                qp_cursor_address[lq]    <= 64'd0;
+                qp_cursor_remaining[lq]  <= 32'd0;
+                qp_cursor_offset[lq]     <= 32'd0;
+                qp_cursor_wqe_index[lq]  <= 16'd0;
+                qp_rd_gen[lq]            <= '0;
+                qp_dup_act[lq]           <= 1'b0;
+                qp_dup_end[lq]           <= 24'd0;
+            end
         end
     end
     // ------------------------------------------------------------ 输出状态机

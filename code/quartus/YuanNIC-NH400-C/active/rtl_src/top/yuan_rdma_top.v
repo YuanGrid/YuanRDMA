@@ -655,8 +655,18 @@ axis_keep_pack #(
     // 进 F-tile 前再寄存一拍（B6433）。B6432 STA：u_pfc|pause_out8 / xoff_out 与 tx_pfc_sw_sync2 →
     // 硬核 hdpldadapt_tx_chnl 输入 −0.235 / −0.227 ns（415 MHz）：OR 门之后直接是一段跨芯片的长线。
     // 寄存器放在硬核旁边，前后都只剩寄存器到寄存器；多 1 拍（2.4 ns）对 µs 级 PFC 反应无影响。
+    // B0143：再多一级（mac_tx_pfc_p → mac_tx_pfc）。B0142 STA：mac_tx_pfc → hdpldadapt_tx_chnl_22 −0.086（0 级，纯走线 2.25 ns）、
+    // u_pfc|xoff_out → mac_tx_pfc −0.057（1 级）：u_pfc 在 roce_top 中间、F-tile 在芯片边上，两个寄存器之间只有一段长线，
+    // retimer 没有寄存器可挪。三个寄存器把距离分成三段（关掉自动移位寄存器识别，免得两级被并成 M20K / MLAB 移位链）。
+    // 代价：PFC / 802.3x 生效再晚 1 个 mac_clk 拍（2.4 ns），802.3bs 的 905 quanta ≈ 1.16 µs 停发预算里可以忽略。
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *)
+    reg     [8:0]                   mac_tx_pfc_p;
+    (* altera_attribute = "-name AUTO_SHIFT_REGISTER_RECOGNITION OFF" *)
     reg     [8:0]                   mac_tx_pfc;
-    always @(posedge eth_mac_clk) mac_tx_pfc <= tx_pfc_sw_sync2 | roce_tx_pfc;
+    always @(posedge eth_mac_clk) begin
+        mac_tx_pfc_p <= tx_pfc_sw_sync2 | roce_tx_pfc;
+        mac_tx_pfc   <= mac_tx_pfc_p;
+    end
     wire 					        eth_rx_pcs_ready;
     reg                             rx_path_eop_vld;
     reg     [1:0]                   rx_path_eop_num;

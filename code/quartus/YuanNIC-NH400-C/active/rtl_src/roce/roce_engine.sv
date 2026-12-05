@@ -424,7 +424,13 @@ module roce_engine
     );
     wire          mid_write_valid, mid_write_ready;
     wire [WR_DW-1:0] mid_write_data;
-    roce_skid #(.WIDTH(WR_DW)) u_write_data_skid (
+    // B0143：开 RING（2 项环形缓冲，端口逐拍等价，见 roce_skid.sv）。B0142 core_clk 最差组：roce_top 的 u_pay_eng_skid →
+    // u_disp → u_resp → u_arb（downstream_write_valid）→ 本 skid 的控制 LUT 与 2048 位 main_data 装载使能（lane 3，−0.118，lv5，
+    // 两段 1.2 / 1.0 ns 长线）。RING 里 arb_write_valid 只进写指针 / 两个占用位 / 两个端口寄存器，数据项的使能只看本项占用位；
+    // s_ready 仍是寄存器（sr），u_arb → u_cq 那条（skid_valid → dma_write_ready → u_cq，−0.054）不再被 2048 位使能拖着摆位。
+    // 代价：m_data 多一级 2 选 1，落在本级与 u_write_data_skid2 之间的寄存器到寄存器段上（B0142 该段不在 +0.08 以内）。
+    // roce_sys test_platform 按名字读 u_write_data_skid 的 main_valid / skid_valid：RING=1 时那组寄存器仍按同一握手推进、值相同。
+    roce_skid #(.WIDTH(WR_DW), .RING(1'b1)) u_write_data_skid (
         .clk(core_clk), .rst(rst_glue),
         .s_valid(arb_write_valid), .s_ready(arb_write_ready),
         .s_data(arb_write_data),
@@ -1069,18 +1075,21 @@ module roce_engine
     // tx_last_bytes / USERF = {整帧边带, 末拍字节数[6:0]}，roce_top 按 7 + TX_SB_W 例化（见 roce_pkg TX_SB_W）
     wire [6:0]         egress_lb;
     wire [TX_SB_W-1:0] egress_sb;
+    wire               egress_cnp;      // B0143：roce_tx_out 在拆拍前算好的 CNP 帧头判据，与 egress_data 同拍
     assign egress_last_bytes = {egress_sb, egress_lb};
     // synthesis translate_off
     initial if (USERF_W != 7 + TX_SB_W) $fatal(1, "roce_engine: USERF_W=%0d 应为 7 + TX_SB_W=%0d", USERF_W, 7 + TX_SB_W);
     // synthesis translate_on
-    roce_tx_out #(.DW(RD_DW), .SB_W(TX_SB_W)) u_tx_out (
+    // B0143：拆拍 skid 用 RING（见 roce_tx_out SPLIT_RING），CNP 判据随拍送给 u_pfc_egress。
+    roce_tx_out #(.DW(RD_DW), .SB_W(TX_SB_W), .SPLIT_RING(1'b1)) u_tx_out (
         .clk(core_clk), .rst(rst_tx_out), .mac_clk(mac_clk), .mac_rst(dp_mac_rst),
         .frame_valid(tx_frame_valid), .frame_ready(tx_frame_ready),
         .frame_data(tx_frame_data), .frame_keep(tx_frame_keep), .frame_last(tx_frame_last),
         .frame_last_bytes(tx_frame_last_bytes),
         .frame_last_beat_bytes(tx_frame_last_beat_bytes), .frame_sb(tx_frame_sb),
         .mac_valid(egress_valid), .mac_ready(egress_ready),
-        .mac_data(egress_data), .mac_last_bytes(egress_lb), .mac_last(egress_last), .mac_sb(egress_sb)
+        .mac_data(egress_data), .mac_last_bytes(egress_lb), .mac_last(egress_last), .mac_sb(egress_sb),
+        .mac_cnp(egress_cnp)
     );
 
     // PFC 出口门控（mac 域）：pause 生效后本 lane 至多再发完当前帧，见 roce_pfc_egress.sv。
@@ -1089,11 +1098,13 @@ module roce_engine
     reg [1:0] gate_dis_mac_sync;
     always @(posedge mac_clk) gate_dis_mac_sync <= {gate_dis_mac_sync[0], pfc_gate_enable};
     // 出口优先级取边带里的 egress_prio（USERF[25:23]，roce_tx 按 vlan_en ? PCP : TOS[7:5] 算好）
-    roce_pfc_egress #(.DATA_W(DATA_W), .USERF_W(USERF_W), .PRIO_SB_LSB(7 + 16)) u_pfc_egress (
+    // B0143：CNP 判据取上游预算值、输出 skid 用 RING（见 roce_pfc_egress.sv 文件头，端口逐拍等价）。
+    roce_pfc_egress #(.DATA_W(DATA_W), .USERF_W(USERF_W), .PRIO_SB_LSB(7 + 16),
+                      .CNP_IN(1'b1), .SKID_RING(1'b1)) u_pfc_egress (
         .clk(mac_clk), .rst(dp_mac_rst),
         .gate_enable(egress_gate && gate_dis_mac_sync[1]),
         .pause(pause_mac),
-        .s_valid(egress_valid), .s_ready(egress_ready), .s_data(egress_data),
+        .s_valid(egress_valid), .s_ready(egress_ready), .s_data(egress_data), .s_cnp(egress_cnp),
         .s_last_bytes(egress_last_bytes), .s_last(egress_last),
         .m_valid(tx_valid), .m_ready(tx_ready), .m_data(tx_data),
         .m_last_bytes(tx_last_bytes), .m_last(tx_last),

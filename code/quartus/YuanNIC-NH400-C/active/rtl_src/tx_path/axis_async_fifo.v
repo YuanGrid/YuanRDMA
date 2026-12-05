@@ -82,7 +82,17 @@ module axis_async_fifo #
     // 晚一拍的值，而读指针只会前进，所以只会比原来更早判满、更晚解满（满→不满晚 1 拍），不会在原来判满时给 ready，
     // FIFO 不会多写（台子 test/sim/async_fifo_sready 每拍检查 s_axis_tready ⇒ 原来的 ready）。
     // 不拿 rd_ptr_gray_sync1_reg 去算——那是同步器第一级，接组合逻辑会破坏同步链。
-    parameter S_READY_REG = 0
+    parameter S_READY_REG = 0,
+    // B0143：读侧的 empty 改成寄存器派生（只支持 FRAME_FIFO=0；0 = 原结构逐位不变）。
+    // 原来读指针的装载使能里有 empty = (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg)，ADDR_WIDTH+1 位比较 2 级 LUT，
+    // 再与 m_axis_tready / 流水空位 / 复位同步相与，4 级到 rd_ptr_reg 的 ENA。B0142 mac_clk 的 roce_rx_front lane 1
+    // u_staging_fifo|rd_ptr_gray_reg → rd_ptr_reg（−0.105，861 条，时钟偏斜 −0.189）、wr_ptr_gray_sync2_reg → rd_ptr /
+    // rd_ptr_gray（−0.044）、rd_ptr_gray → rd_ptr_gray（−0.086）都是这一条比较。
+    // 开启后每拍并行寄存两个比较：m_empty_hold_q = (本拍 rd_ptr_gray == 本拍 sync2)、m_empty_inc_q = (本拍 rd_ptr + 1 的格雷码 == 本拍 sync2)，
+    // 下一拍按「本拍是否读」（m_read_q）二选一：empty_q(t+1) = (rd_ptr(t+1) 的格雷码 == sync2(t))。用的是晚一拍的同步写指针，
+    // 写指针只会前进，所以只会更晚判非空（空 → 非空晚 1 拍），不会在真空时判非空（台子 test/sim/async_fifo_mempty 每拍检查）。
+    // 复位（m_rst / m_rst_sync3_reg）的下一拍强制判空。rd_ptr + 1 的格雷码另存一份（rd_ptr_gray_inc_reg），比较只吃寄存器。
+    parameter M_EMPTY_REG = 0
 )
 (
     /*
@@ -186,6 +196,11 @@ initial begin
         $error("Error: S_READY_REG requires FRAME_FIFO and MARK_WHEN_FULL clear (instance %m)");
         $finish;
     end
+
+    if (M_EMPTY_REG && FRAME_FIFO) begin
+        $error("Error: M_EMPTY_REG requires FRAME_FIFO clear (instance %m)");
+        $finish;
+    end
 end
 
 localparam KEEP_OFFSET = DATA_WIDTH;
@@ -267,6 +282,14 @@ reg [RAM_PIPELINE+1-1:0] m_axis_tvalid_pipe_reg = 0;
 wire full = wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}});
 // empty when pointers match exactly
 wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg) : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+// B0143 M_EMPTY_REG（见参数说明）：读使能用的 empty。M_EMPTY_REG=0 时就是上面的 empty。
+reg  [ADDR_WIDTH:0] rd_ptr_gray_inc_reg = {{ADDR_WIDTH{1'b0}}, 1'b1};   // bin2gray(rd_ptr_reg + 1)
+reg  m_empty_hold_q  = 1'b1;
+reg  m_empty_inc_q   = 1'b1;
+reg  m_read_q        = 1'b0;
+reg  m_empty_force_q = 1'b1;
+wire empty_q  = m_empty_force_q || (m_read_q ? m_empty_inc_q : m_empty_hold_q);
+wire empty_rd = M_EMPTY_REG ? empty_q : empty;
 // overflow within packet
 wire full_wr = wr_ptr_reg == (wr_ptr_commit_reg ^ {1'b1, {ADDR_WIDTH{1'b0}}});
 
@@ -683,12 +706,13 @@ always @(posedge m_clk) begin
         // output ready or bubble in pipeline; read new data from FIFO
         m_axis_tvalid_pipe_reg[0] <= 1'b0;
         m_axis_pipe_reg[0] <= mem[rd_ptr_reg[ADDR_WIDTH-1:0]];
-        if (!empty && !m_rst_sync3_reg && !m_drop_frame_reg && pipe_ready) begin
+        if (!empty_rd && !m_rst_sync3_reg && !m_drop_frame_reg && pipe_ready) begin
             // not empty, increment pointer
             m_axis_tvalid_pipe_reg[0] <= 1'b1;
             rd_ptr_temp = rd_ptr_reg + 1;
             rd_ptr_reg <= rd_ptr_temp;
             rd_ptr_gray_reg <= rd_ptr_temp ^ (rd_ptr_temp >> 1);
+            rd_ptr_gray_inc_reg <= bin2gray(rd_ptr_temp + 1);
         end
     end
 
@@ -727,16 +751,28 @@ always @(posedge m_clk) begin
     if (m_rst_sync3_reg) begin
         rd_ptr_reg <= {ADDR_WIDTH+1{1'b0}};
         rd_ptr_gray_reg <= {ADDR_WIDTH+1{1'b0}};
+        rd_ptr_gray_inc_reg <= {{ADDR_WIDTH{1'b0}}, 1'b1};
     end
 
     if (m_rst) begin
         rd_ptr_reg <= {ADDR_WIDTH+1{1'b0}};
         rd_ptr_gray_reg <= {ADDR_WIDTH+1{1'b0}};
+        rd_ptr_gray_inc_reg <= {{ADDR_WIDTH{1'b0}}, 1'b1};
         m_axis_tvalid_pipe_reg <= 0;
         m_frame_reg <= 1'b0;
         m_drop_frame_reg <= 1'b0;
         m_terminate_frame_reg <= 1'b0;
     end
+end
+
+// B0143 M_EMPTY_REG：两个比较只吃寄存器（本拍读指针 / 读指针 + 1 的格雷码、本拍同步写指针），下一拍按本拍是否真读了二选一。
+// m_read_q 与读指针的装载条件相同；复位那拍读指针被清零，所以复位（m_rst / m_rst_sync3_reg）时 m_read_q 置 0、下一拍强制判空。
+always @(posedge m_clk) begin
+    m_empty_hold_q  <= (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+    m_empty_inc_q   <= (rd_ptr_gray_inc_reg == wr_ptr_gray_sync2_reg);
+    m_read_q        <= (m_axis_tready_pipe || (|(~m_axis_tvalid_pipe_reg))) &&
+                       !empty_rd && !m_rst_sync3_reg && !m_drop_frame_reg && pipe_ready && !m_rst;
+    m_empty_force_q <= m_rst || m_rst_sync3_reg;
 end
 
 // Read-side status

@@ -20,7 +20,12 @@ module roce_tx_mux #(
     // 开 IN_SKID 后上游看到的 ready 来自 skid 的寄存器（环在 skid 与上游 slice 之间变成两个寄存器的往返），
     // 「valid → chosen_port → ready → 状态」只在 skid 与本级之间（贴在一起）。代价：本级多 1 拍延迟、2 × 2 ×（DATA_W + USERF_W + 1）个寄存器；
     // roce_skid 满速 1 拍/拍，上游包内连续则 skid 输出包内连续（不引入包内气泡）。0 = 原结构逐字不变。
-    parameter bit IN_SKID = 1'b0
+    parameter bit IN_SKID = 1'b0,
+    // B0143：IN_SKID 的两个输入 skid 用 roce_skid 的 RING 实现（端口逐拍等价，只在 IN_SKID=1 时有意义）。B0142 mac_clk：
+    // u_lane_tx_mux|in_packet / selected_port / priority_port / u_in_skid main_valid → u_in_skid|main_data（-0.041～+0.013，约 290 条，lv2）
+    // 是「本级 chosen_port → ir → 1032 位 main_data 装载使能」的扇出加长线。RING 下 ir 只进读指针 / 占用位；
+    // 代价是 id 多一级 2 选 1（读指针是寄存器），它与 chosen_port 的计算并行，到 u_out_slice 的数据路径仍是两级。0 = 原结构。
+    parameter bit IN_SKID_RING = 1'b0
 )(
     input  wire                clk,
     input  wire                rst_n,
@@ -55,7 +60,7 @@ module roce_tx_mux #(
     generate
         if (IN_SKID) begin : gen_in_skid
             for (p = 0; p < 2; p = p + 1) begin : gen_port
-                roce_skid #(.WIDTH(DATA_W + USERF_W + 1)) u_in_skid (
+                roce_skid #(.WIDTH(DATA_W + USERF_W + 1), .RING(IN_SKID_RING)) u_in_skid (
                     .clk(clk), .rst(!rst_n),
                     .s_valid(in_valid[p]), .s_ready(in_ready[p]),
                     .s_data({in_last[p], in_last_bytes[p*USERF_W +: USERF_W], in_data[p*DATA_W +: DATA_W]}),

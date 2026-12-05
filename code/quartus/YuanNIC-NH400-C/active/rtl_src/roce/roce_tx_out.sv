@@ -15,7 +15,11 @@
 `timescale 1ns/1ps
 module roce_tx_out #(
     parameter int DW = 2048,
-    parameter int SB_W = 19                     // 整帧边带位宽（= roce_pkg::TX_SB_W）
+    parameter int SB_W = 19,                    // 整帧边带位宽（= roce_pkg::TX_SB_W）
+    // B0143：mac 域拆拍 skid（u_split_skid）用 roce_skid 的 RING 实现（端口逐拍等价）。B0142 mac_clk 的 u_split_skid 自环
+    // （-0.113～-0.119，545 条）：下游 roce_pfc_egress 按本 skid 队头优先级算的 hold → mac_ready → 1051 位 main_data 装载使能，
+    // 末跳 0.886 ns。RING 下 mac_ready 只进读指针 / 占用位。0 = 原结构。
+    parameter bit SPLIT_RING = 1'b0
 )(
     input  wire              clk,
     input  wire              rst,
@@ -34,8 +38,14 @@ module roce_tx_out #(
     output wire  [1023:0]    mac_data,
     output wire  [6:0]       mac_last_bytes,
     output wire              mac_last,
-    output wire  [SB_W-1:0] mac_sb             // 与 mac_data 同拍（含 ICRC 补拍、2048 → 1024 拆出的高半拍）
+    output wire  [SB_W-1:0] mac_sb,            // 与 mac_data 同拍（含 ICRC 补拍、2048 → 1024 拆出的高半拍）
+    // B0143：mac_data 这一拍是不是 CNP 帧头（IPv4 + UDP + BTH opcode 0x81，与 roce_pfc_egress 的旁路判据同一个式子、同一拍数据），
+    // 在拆拍 skid 之前算好随数据走，给 roce_pfc_egress（CNP_IN = 1）直接用。只有帧首拍有意义（egress 只在 SOP 看它）。
+    output wire              mac_cnp
 );
+    function automatic logic cnp_head(input logic [1023:0] d);
+        cnp_head = (d[12*8 +: 16] == 16'h0008) && (d[23*8 +: 8] == 8'h11) && (d[42*8 +: 8] == 8'h81);
+    endfunction
     localparam int BEAT_BYTES = DW / 8;
     localparam int LBW        = $clog2(BEAT_BYTES);
     localparam int PAIR       = DW / 1024;
@@ -179,15 +189,17 @@ module roce_tx_out #(
             wire [1023:0] sp_data  = split_phase ? cdc_data[2047:1024] : cdc_data[1023:0];
             wire          sp_last  = split_phase ? cdc_last : lo_is_last;
             wire [6:0]    sp_lb    = cdc_last_bytes[6:0];
+            // 两半各自比较、再按 split_phase 选，结果与 cnp_head(sp_data) 逐拍相同；比较在 skid 的写入侧（数据装载使能只看寄存器）。
+            wire          sp_cnp   = split_phase ? cnp_head(cdc_data[2047:1024]) : cnp_head(cdc_data[1023:0]);
             assign cdc_ready = sp_ready && (split_phase || lo_is_last);
             always @(posedge mac_clk) begin
                 if (mac_rst)                    split_phase <= 1'b0;
                 else if (sp_valid && sp_ready)  split_phase <= split_phase ? 1'b0 : !lo_is_last;
             end
-            roce_skid #(.WIDTH(SB_W + 1 + 7 + 1024)) u_split_skid (
+            roce_skid #(.WIDTH(1 + SB_W + 1 + 7 + 1024), .RING(SPLIT_RING)) u_split_skid (
                 .clk(mac_clk), .rst(mac_rst),
-                .s_valid(sp_valid), .s_ready(sp_ready), .s_data({cdc_sb, sp_last, sp_lb, sp_data}),
-                .m_valid(mac_valid), .m_ready(mac_ready), .m_data({mac_sb, mac_last, mac_last_bytes, mac_data})
+                .s_valid(sp_valid), .s_ready(sp_ready), .s_data({sp_cnp, cdc_sb, sp_last, sp_lb, sp_data}),
+                .m_valid(mac_valid), .m_ready(mac_ready), .m_data({mac_cnp, mac_sb, mac_last, mac_last_bytes, mac_data})
             );
         end else begin : gen_nosplit
             assign mac_valid      = cdc_valid;
@@ -196,6 +208,7 @@ module roce_tx_out #(
             assign mac_last       = cdc_last;
             assign mac_last_bytes = cdc_last_bytes[6:0];
             assign mac_sb         = cdc_sb;
+            assign mac_cnp        = cnp_head(cdc_data[1023:0]);
         end
     endgenerate
 

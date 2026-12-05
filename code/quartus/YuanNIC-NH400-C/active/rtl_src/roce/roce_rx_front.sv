@@ -228,13 +228,20 @@ module roce_rx_front #(
             end
             wire stage0_start = stage0_valid && !in_packet;
 
-            wire is_roce_frame = mac_enable &&
-                           (stage0_data[0 +: 48]     == mac_local_mac) &&
-                           (stage0_data[12*8 +: 16]  == 16'h0008) &&     // EtherType 0x0800
-                           (stage0_data[14*8 +: 8]   == 8'h45) &&        // IPv4, IHL=5
-                           (stage0_data[23*8 +: 8]   == 8'h11) &&        // UDP
-                           stage0_gid_hit &&                             // 目的 IP（+ VID）命中本机 GID 表 / REG_IPV4
-                           (stage0_data[36*8 +: 16]  == 16'hB712);       // dport 4791
+            // B0143：帧头判据（目的 MAC、EtherType、IHL、UDP、dport）改在 stage0 寄存器**之前**用 v_data 算，结果随 stage0_data
+            // 同拍寄存（stage0_hdr_ok），同 stage0_reserve 的做法。B0142 mac_clk 的 config_sync2 → stage1_push（−0.081）/
+            // → i4033（−0.035）是「config_sync2（本机 MAC）→ 48 位比较 → is_roce_frame → accept_frame → stage1_push」4 级；
+            // 改后 stage0 之后只剩 mac_enable && stage0_hdr_ok && stage0_gid_hit。值与改前逐拍相同（mac_local_mac 准静态，
+            // 只有改 REG_MAC 那一拍比改前早 1 拍生效）。
+            wire in_hdr_ok = (v_data[0 +: 48]     == mac_local_mac) &&
+                             (v_data[12*8 +: 16]  == 16'h0008) &&     // EtherType 0x0800
+                             (v_data[14*8 +: 8]   == 8'h45) &&        // IPv4, IHL=5
+                             (v_data[23*8 +: 8]   == 8'h11) &&        // UDP
+                             (v_data[36*8 +: 16]  == 16'hB712);       // dport 4791
+            reg  stage0_hdr_ok;
+            always @(posedge mac_clk) stage0_hdr_ok <= in_hdr_ok;
+            wire is_roce_frame = mac_enable && stage0_hdr_ok &&
+                           stage0_gid_hit;                               // 目的 IP（+ VID）命中本机 GID 表 / REG_IPV4
 
             // ---------------- staging FIFO 占用（按 push/pop 精确计数；SOP 时要能放下一整帧）
             // 原实现一律按 MAX_BEATS(64) 预留 72 拍，而 1 KB 帧实际只占 9 拍，白占 55 拍，
@@ -350,9 +357,17 @@ module roce_rx_front #(
             // staging FIFO 的 tuser 加 3 位优先级（PFC）：出队时按同一优先级扣减占用，
             // 这样每优先级的计数与总占用严格同步增减（同一条 push/pop 事件驱动）。
             wire [2:0]   staging_prio;
+            // B0143 M_EMPTY_REG=1：读侧 empty 改寄存器派生（见 axis_async_fifo 参数说明）。B0142 mac_clk lane 1 的
+            // u_staging_fifo|rd_ptr_gray_reg → rd_ptr_reg（−0.105，861 条，lv4，时钟偏斜 −0.189）等是「读指针格雷码 ==
+            // 同步写指针（2 级）→ 读使能 → rd_ptr ENA」。改后读使能只看寄存的 empty_q（1 级），比较挪到寄存器之前。
+            // 代价：FIFO 空 → 非空时第一拍晚 1 拍读出（每帧最多 +1 拍延迟），持续有数据时吞吐不变；只会更晚判非空，不会读空。
+            // B0143 RAM_PIPELINE=2（原来默认 1）：输出级多一级 fabric 寄存器。B0142 mac_clk lane 0 的 m_axis_pipe_reg[1][1024]（tlast）→
+            // frame_fifo_valid / frame_fifo_bad → u_frame 写指针（−0.092，lv6）起点是 M20K 内部的输出寄存器（EC_X196_Y128，
+            // uTco 0.238 + 出 M20K 的走线）；多一级后 u_frame 写侧、staging_ready 的输入锥都从 fabric 触发器起，可以贴着 u_frame 放。
+            // 代价：每帧再晚 1 拍、每路 1157 个触发器；FIFO 语义不变（roce_dma 的 PCIe FIFO 一直用 RAM_PIPELINE=2）。
             axis_async_fifo #(
                 .DEPTH(512), .DATA_WIDTH(1024), .KEEP_ENABLE(0), .LAST_ENABLE(1),
-                .USER_ENABLE(1), .USER_WIDTH(132)
+                .USER_ENABLE(1), .USER_WIDTH(132), .RAM_PIPELINE(2), .M_EMPTY_REG(1)
             ) u_staging_fifo (
                 .s_clk(mac_clk), .s_rst(mac_rst),
                 .s_axis_tdata(stage1_data), .s_axis_tkeep('0), .s_axis_tvalid(stage1_push), .s_axis_tready(),
@@ -380,6 +395,19 @@ module roce_rx_front #(
             // 每优先级一个「拍」计数器，与 staging_occupancy 同源增减；按 lane 打平输出给 roce_pfc。
             // 判据（发 XOFF）在 roce_pfc 里，这里只给原始计数。
             // 每个计数器在自己的生成块里声明，避免同一数组被多个 always 块驱动（Quartus 会报多驱动）。
+            //
+            // B0143：出队扣减先寄存一拍（prio_pop_q，8 位独热，D 端 = staging_pop && staging_prio == p）。
+            // B0142 mac_clk 最差的一大组（−0.140，上千条）都是 staging FIFO 输出 / u_frame 满判断 / ICRC 结果 FIFO →
+            // staging_ready → staging_pop → 优先级译码 → 10 位加减 → prio_occupancy：staging FIFO 在 X196～208，计数器被
+            // roce_pfc 拉到 X258～260，中间 0.825 ns 长线压在组合链上。pop_q 摆在 FIFO 旁边，长线变成寄存器到寄存器、
+            // 计数器那一侧只剩「pop_q → 加减」。入队（stage1_push、frame_prio 都是寄存器）不变。
+            // 语义：新计数(t) = 改前计数(t) + 上一拍本优先级是否出队（∈ {0, 1}），只会多报 1 拍、不会少报，roce_pfc 的
+            // XOFF 只可能早 1 拍发、晚 1 拍撤；不会下溢（扣减总晚于对应的入队）。总占用 staging_occupancy（接收准入用）不动。
+            reg  [7:0] prio_pop_q;
+            always @(posedge mac_clk) begin
+                for (int pq = 0; pq < 8; pq++)
+                    prio_pop_q[pq] <= staging_pop && (staging_prio == 3'(pq));
+            end
             for (genvar pp = 0; pp < 8; pp = pp + 1) begin : gen_prio_occ
                 reg [9:0] prio_occupancy;
                 always @(posedge mac_clk) begin
@@ -391,7 +419,7 @@ module roce_rx_front #(
                     else
                         prio_occupancy <= prio_occupancy
                             + {9'd0, (stage1_push && (frame_prio   == 3'(pp)))}
-                            - {9'd0, (staging_pop && (staging_prio == 3'(pp)))};
+                            - {9'd0, prio_pop_q[pp]};
                 end
                 assign lane_occupancy[(lane*8 + pp)*10 +: 10] = prio_occupancy;
                 assign lane_drop[lane*8 + pp] = drop_event && (frame_prio == 3'(pp));
@@ -399,9 +427,11 @@ module roce_rx_front #(
 
             // 暂存占用峰值：只看本 lane 自己的 FIFO，过门限前能到多高是判断
             // 「偶发尖峰 vs 稳态贴门限」的直接证据。
+            // B0143：复位改用本地副本 mac_rst_stat（同计数器的 B6442 做法）。B0142 mac_clk 的 mac_rstn_u|rstn_reg_d →
+            // staging_peak（−0.015，46 条）是远端复位直连；峰值是纯观测量，复位晚 1 拍无影响。
             reg [9:0] staging_peak;
             always @(posedge mac_clk) begin
-                if (mac_rst || mac_peak_clear) staging_peak <= 10'd0;
+                if (mac_rst_stat || mac_peak_clear) staging_peak <= 10'd0;
                 else if (staging_occupancy > staging_peak) staging_peak <= staging_occupancy;
             end
             assign lane_staging_peak[lane] = staging_peak;
@@ -644,20 +674,25 @@ module roce_rx_front #(
 
     // 顺序超时：有令牌但顺序定不下来（等另一路的帧）连续 4095 拍，就放行。正常时另一路的帧最多晚
     // 一个最大帧 + data_concat 流水（< 100 拍）就会到；只有序号与 rx_path_avst 的交替失步才会走到这里。
+    //
+    // B0143：force_release 改成寄存的单拍脉冲，ordering_wait 先寄存一拍（ordering_wait_q）再驱动计数器与脉冲。
+    // B0142 mac_clk 的 u_rx_front|i10865 → merge_in_frame（−0.105，lv3）/ i10865 → i10865（−0.040）：改前环里只有
+    // force_release 一个寄存器（force_release → next_ok → ordering_wait → order_wait / force_release），重定时把它拉回到
+    // order_wait 比较里（X194,Y134），剩下的「force_release → next_ok → dec_valid」带着 1.084 ns 长线。改后环里两个寄存器，
+    // ordering_wait 的长锥（含 16 位序号差）只进 1 个触发器。
+    // 语义：改前 force_release 置位那拍 next_ok 被强制为 1，同拍 ordering_wait 归 0、下一拍 force_release 清零——实际也是
+    // 单拍强制放行；改后同样只放行 1 拍（脉冲后一拍 !force_release、再后一拍 ordering_wait_q 已为 0），只是晚 1 拍（4096 拍
+    // 超时后第 4097 拍），force_event 每次放行计 1 次不变。正常运行（序号不失步）根本走不到这里。
     reg  [11:0] order_wait;
+    reg         ordering_wait_q;
     reg         force_event;
     wire        ordering_wait = !merge_in_frame && (|token_valid) && !next_ok;
     always @(posedge mac_clk) begin
-        force_event <= 1'b0;
-        if (mac_rst || !ordering_wait) begin
-            order_wait    <= 12'd0;
-            force_release <= 1'b0;
-        end else if (order_wait == 12'hFFF) begin
-            force_release <= 1'b1;
-            force_event   <= !force_release;
-        end else begin
-            order_wait <= order_wait + 12'd1;
-        end
+        ordering_wait_q <= ordering_wait && !mac_rst;
+        force_event     <= force_release;
+        if (mac_rst || !ordering_wait_q)  order_wait <= 12'd0;
+        else if (order_wait != 12'hFFF)   order_wait <= order_wait + 12'd1;
+        force_release <= !mac_rst && ordering_wait_q && (order_wait == 12'hFFF) && !force_release;
     end
 
     // 空闲重新对齐：两路输入、令牌、判决、合并全空闲 256 拍后核对一次交替关系。

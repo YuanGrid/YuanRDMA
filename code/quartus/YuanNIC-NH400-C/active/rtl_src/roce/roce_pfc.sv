@@ -361,6 +361,20 @@ module roce_pfc #(
     wire [7:0] cong      = occ_hi_q | drop_q;              // 本拍拥塞的优先级
     wire [7:0] unl_cong  = cong & ~m_tx_mask;              // 拥塞但无权单独暂停
     wire       esc_now   = m_ctrl2[C2_GLOBAL] ? (|cong) : ((|unl_cong) || total_hi_q);
+    // B0143：升级（整体暂停）这一块的输入全部先寄存一拍，esc_src / esc_hold 恰好是改前晚 1 拍的值。
+    // B0142 mac_clk：u_pfc|total_hi_q → esc_hold −0.034（lv4，8 个 cong + 8 位 TX_MASK + GLOBAL 的或树 → esc_now → 16 位
+    // esc_hold 的装载选择）、occ_hi_q → esc_hold −0.010。改后 esc_now 的或树只到 esc_now_q，esc_hold 的 D 端只剩
+    // 「esc_now_q 选装载 / 自减」。四个输入一起延迟（esc_now、&occ_lo_q、us_tick、m_hold_us），而不是只延迟 esc_now，
+    // 这样这一块是改前的纯 1 拍延迟（test/sim/pfc_esc_delay 逐拍核对 esc_src / esc_hold 与改前晚 1 拍相同）。
+    // 代价：整体暂停的置位 / 释放晚 1 个 mac_clk 拍（2.4 ns），与按优先级的 xoff_src 相差 1 拍，µs 级的 PFC 判据里可以忽略。
+    reg        esc_now_q, occ_lo_all_q, us_tick_q;
+    reg [15:0] hold_us_q;
+    always @(posedge mac_clk) begin
+        esc_now_q    <= esc_now;
+        occ_lo_all_q <= &occ_lo_q;
+        us_tick_q    <= us_tick;
+        hold_us_q    <= m_hold_us;
+    end
 
     reg  [7:0]  xoff_src;
     reg  [7:0]  tx_wd_force;
@@ -417,12 +431,12 @@ module roce_pfc #(
                 end
             end
             // 整体暂停（升级）同样迟滞 + 最短保持；释放条件：不再满足升级条件且全部优先级回到 XON 以下
-            if (esc_now) begin
+            if (esc_now_q) begin
                 esc_src  <= 1'b1;
-                esc_hold <= m_hold_us;
+                esc_hold <= hold_us_q;
             end else begin
-                if (us_tick && (esc_hold != 16'd0)) esc_hold <= esc_hold - 16'd1;
-                if ((&occ_lo_q) && (esc_hold == 16'd0)) esc_src <= 1'b0;
+                if (us_tick_q && (esc_hold != 16'd0)) esc_hold <= esc_hold - 16'd1;
+                if (occ_lo_all_q && (esc_hold == 16'd0)) esc_src <= 1'b0;
             end
             // 输出
             if (m_ctrl2[C2_MODE8]) begin

@@ -38,7 +38,14 @@
 // FIFO 写速率因此减半（每两个 mac 拍一次），core 侧每拍读一个 2048 位条目。
 // FIFO 深度 DEPTH 按条目数算：两种位宽都是 64 条目（2048 位时等于 128 个 mac 拍），
 // M20K 用量只由位宽决定（512 深模式下 64 与 32 深占同样多块），所以不缩深度。
-// OUT_DW=1024 时走原来的直写路径，逐位不变。
+// OUT_DW=1024 时走原来的直写路径。
+//
+// ---- B0143 时序：输入缓冲 + 每 lane 写入级 ----------------------------------------------------
+// mac 域结构：入口 2 项环形缓冲（roce_skid RING，in_ready 是寄存器）→ [OUT_DW=2048：半拍寄存器 lo 拼条目]
+//   → 每 lane 一级写入寄存器（贴本 lane FIFO）→ 每 lane 异步 FIFO。
+// 原来入口是 1 项 skid、in_ready 组合地看 4 个 FIFO 的 s_ready_reg，skid 数据直接广播到 4 个 lane 的 M20K；
+// B0142 mac_clk 这一带四组违例（−0.128 / −0.114 / −0.103 / −0.046）的起因与改法见下面两段注释。
+// 代价：入口 → FIFO 写入多 1 个 mac 拍；每 lane 多 OUT_DW + OUT_DW/8 + 2 个触发器。吞吐不变（含同一 lane 背靠背单拍帧）。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_rx_demux
@@ -92,55 +99,42 @@ module roce_rx_demux
     reg  [LANE_W-1:0] sel;
     wire [LANE_W-1:0] cur_lane = in_frame ? sel : sop_lane;
 
-    wire [LANES-1:0] fifo_ready;
+    // ---------------------------------------------------------------- 输入缓冲（B0143：2 项环形缓冲）
+    // B6407 起这里是 1 项 skid：in_ready = !skid_valid || skid_to_lo || fifo_ready[skid_lane]，组合地依赖 4 个 lane FIFO 的
+    // s_ready_reg（各自贴在本 lane 的 M20K 旁）。B0142 mac_clk 三组违例都出在这条 ready 上：
+    //   - s_ready_reg（X239）→ 4 选 1 → in_ready（X222）→ u_loopback|u_ska 装载使能（X190）→ 1153 位 main_data（X177），−0.103，402 条；
+    //   - 同源 → u_skb2 使能 → main_data → 被 retimer 推进 sop 译码的 skid_lane 寄存器，−0.128；→ u_skb2 main_data −0.063；
+    //   - in_ready → take_in → 本级 1153 位 skid_data 的装载使能。
+    // 现在输入先进 roce_skid RING（端口与 2 项 FIFO 逐拍相同，见 roce_skid.sv）：in_ready 是寄存器 sr，上游（u_loopback 合流，
+    // u_ska / u_skb2 也开了 RING）的 ready 只驱动读指针与占用位；本级数据项的装载使能只看本项占用位。
+    // 帧首判断与 lane 译码仍在收进那拍做（与原来 skid_lane <= cur_lane 同一个式子），随数据存进缓冲项。
+    // 延迟：上游 → 缓冲 1 拍（同原 skid），缓冲 → 写入级 1 拍（新增，见下），所以 demux 入口 → FIFO 写入多 1 拍；吞吐仍 1 拍/拍。
+    localparam int IW = 1024 + 128 + 1 + LANE_W + 1;     // {sop, lane, last, keep, data}
+    wire              h_valid, h_ready;
+    wire [IW-1:0]     h_flat;
+    roce_skid #(.WIDTH(IW), .RING(1'b1)) u_in (
+        .clk(mac_clk), .rst(mac_rst),
+        .s_valid(in_valid), .s_ready(in_ready),
+        .s_data({!in_frame, cur_lane, in_last, in_keep, in_data}),
+        .m_valid(h_valid), .m_ready(h_ready), .m_data(h_flat)
+    );
+    wire              take_in = in_valid && in_ready;
+    wire [1023:0]     h_data  = h_flat[0 +: 1024];
+    wire [127:0]      h_keep  = h_flat[1024 +: 128];
+    wire              h_last  = h_flat[1152];
+    wire [LANE_W-1:0] h_lane  = h_flat[1153 +: LANE_W];
+    wire              h_sop   = h_flat[1153 + LANE_W];
 
-    // ---------------------------------------------------------------- 输入 skid（一拍）
-    // 为什么需要：若 in_ready 直接依赖 in_data 的组合译码，就形成
-    //   前端 frame FIFO 的 M20K 输出 → dest_qpn 译码 → 4:1 选 fifo_ready → 回到
-    //   该 FIFO 的 m_axis_tready
-    // 一条跨存储器出口的组合长路径，在 mac_clk（390.63 MHz，2.56 ns）下很可能违例。
-    // 加一拍 skid 后，in_ready 只依赖**寄存器** skid_lane / skid_valid：
-    //   in_ready = !skid_valid || fifo_ready[skid_lane]
-    // 稳态吞吐仍是 1 拍/周期（排出旧拍的同拍收新拍），只多 1 拍固定延迟。
-    reg               skid_valid;
-    reg  [1023:0]     skid_data;
-    reg  [127:0]      skid_keep;
-    reg               skid_last;
-    reg  [LANE_W-1:0] skid_lane;
-
-    // skid 那拍本拍能否排出。OUT_DW=1024：只有写进该 lane 的 FIFO 一条路（skid_to_lo 恒 0），
-    // 与原来的 `fifo_ready[skid_lane]` 同一个式子。OUT_DW=2048：帧内偶数序号的非末拍进半拍
-    // 寄存器 lo（不占 FIFO，恒可排出），其余拍连同 lo 一起写 FIFO。
-    // 两种情况 in_ready 都只依赖寄存器（skid_valid/skid_last/skid_lane/lo_valid）与 FIFO 的 s_ready。
-    wire   skid_to_lo;
-    wire   skid_drain = skid_to_lo || fifo_ready[skid_lane];
-    assign in_ready = !skid_valid || skid_drain;
-    wire   take_in  = in_valid && in_ready;
-
-    always @(posedge mac_clk) begin
-        if (mac_rst) begin
-            skid_valid <= 1'b0;
-            skid_data  <= '0;
-            skid_keep  <= '0;
-            skid_last  <= 1'b0;
-            skid_lane  <= '0;
-        end else begin
-            // 先排出、再收新：两者同拍发生时 skid 换上新数据（非阻塞赋值后者覆盖前者）
-            if (skid_valid && skid_drain) skid_valid <= 1'b0;
-            if (take_in) begin
-                skid_valid <= 1'b1;
-                skid_data  <= in_data;
-                skid_keep  <= in_keep;
-                skid_last  <= in_last;
-                skid_lane  <= cur_lane;
-            end
-        end
-    end
-
-    // skid 里那拍按锁定的 lane 送，不再看 in_data。进 lo 的拍不写 FIFO。
-    wire             fifo_push  = skid_valid && !skid_to_lo;
-    wire [LANES-1:0] fifo_valid = fifo_push ? (LANES'(1) << skid_lane) : '0;
-    // FIFO 写口（所有 lane 共用一组数据线，靠 fifo_valid 选 lane）
+    // 队头那拍本拍能否排出。OUT_DW=1024：只有经写入级进该 lane FIFO 一条路（h_to_lo 恒 0）。
+    // OUT_DW=2048：帧内偶数序号的非末拍进半拍寄存器 lo（不占 FIFO，恒可排出），其余拍连同 lo 一起写。
+    // h_ready 只依赖本模块寄存器（缓冲队头、lo_valid、各 lane 写入级的 st_valid）与 FIFO 的 s_ready_reg，扇出只到缓冲的读指针 / 占用位。
+    wire                h_to_lo;
+    wire [LANES-1:0]    st_ready;          // 各 lane 写入级本拍能收（空，或本拍正被 FIFO 取走）
+    wire                h_dispatch  = h_valid && !h_to_lo;               // 队头要写 FIFO（经写入级）
+    wire                h_fire_fifo = h_dispatch && st_ready[h_lane];    // 本拍真写进写入级
+    assign h_ready = h_to_lo || st_ready[h_lane];
+    wire [LANES-1:0]    st_load = h_fire_fifo ? (LANES'(1) << h_lane) : '0;
+    // FIFO 写口（所有 lane 共用一组数据线，各 lane 写入级各自寄存一份）
     wire [OUT_DW-1:0]   fifo_wdata;
     wire [OUT_DW/8-1:0] fifo_wkeep;
     wire                entry_sop;      // 本拍要写的条目是否含帧首拍（统计 sop_stall 用）
@@ -148,9 +142,9 @@ module roce_rx_demux
     // ---------------------------------------------------------------- 每 lane 统计
     // 三个量都在 mac_clk 域产生，每拍每个 lane 最多 +1，用 roce_gray_cnt 跨到 core_clk。
     //
-    //   lane_frames    ：该 lane 收进的帧数。计数点在「首拍被 skid 收下」，
+    //   lane_frames    ：该 lane 收进的帧数。计数点在「首拍被收进输入缓冲」，
     //                    与 in_frame 的建立同拍，一帧只加一次。
-    //   lane_stall     ：skid 里有拍、但该 lane 的 FIFO 满，本拍推不进去。
+    //   lane_stall     ：队头有拍要写该 lane、但该 lane 写入级满且 FIFO 本拍不收，本拍推不进去。
     //                    这是 FIFO 深度的直接观测量——q1 压满一条 lane 时它会持续涨。
     //   lane_sop_stall ：其中「卡住的是帧首拍」的次数。首拍进不去意味着整个包要等，
     //                    持续出现就是真实的丢包/降速风险；帧中间偶尔 stall 一拍无碍。
@@ -159,28 +153,20 @@ module roce_rx_demux
     // FRAME_FIFO=1 时才有意义（按帧整包丢），本模块是 FRAME_FIFO=0，上层靠 in_ready
     // 反压，FIFO 本身不会溢出。真实的「丢」发生在更上游的 staging FIFO，所以这里
     // 观测的是**反压强度**，不是丢弃数。判读时看 lane_stall 的增长斜率即可。
-    // 该 lane 本拍被反压（skid 有拍要写 FIFO、但 FIFO 满）：FIFO 深度的直接观测量。
     // OUT_DW=2048 时进 lo 的拍不写 FIFO，不算 stall（它本拍确实被收下了）。
-    wire             stall_this    = fifo_push && !fifo_ready[skid_lane];
-    wire [LANES-1:0] stall_lane    = stall_this ? (LANES'(1) << skid_lane) : '0;
-
-    // skid 里那拍是不是帧首。与 skid_data 同拍装入：take_in 那一拍看到的 in_frame
-    // 还是「收进之前」的状态，!in_frame 即本拍是 SOP。
-    reg              skid_sop;
-    always @(posedge mac_clk) begin
-        if (mac_rst)   skid_sop <= 1'b0;
-        else if (take_in) skid_sop <= !in_frame;
-    end
+    // B0143：写入级满一拍才算 stall，FIFO 满时比原来晚 1 拍开始计、同样晚 1 拍停（多一级缓冲），斜率不变。
+    wire             stall_this    = h_dispatch && !st_ready[h_lane];
+    wire [LANES-1:0] stall_lane    = stall_this ? (LANES'(1) << h_lane) : '0;
 
     // 卡住的是帧首拍才是真风险：整包要等，持续出现就降速/丢包。
     // OUT_DW=2048 时帧首拍可能已在 lo 里等着与第 1 拍拼条目，看的是「条目」是否含帧首拍。
     wire             sop_stall_this = stall_this && entry_sop;
-    wire [LANES-1:0] sop_stall_lane = sop_stall_this ? (LANES'(1) << skid_lane) : '0;
+    wire [LANES-1:0] sop_stall_lane = sop_stall_this ? (LANES'(1) << h_lane) : '0;
 
     // 帧数在「首拍被收下」那一拍计，与 in_frame 建立同拍，一帧一次。
     wire [LANES-1:0] frame_lane     = (take_in && !in_frame) ? (LANES'(1) << sop_lane) : '0;
 
-    // 帧边界跟踪以「收进 skid」为准
+    // 帧边界跟踪以「收进输入缓冲」为准
     always @(posedge mac_clk) begin
         if (mac_rst) begin
             in_frame <= 1'b0;
@@ -204,57 +190,81 @@ module roce_rx_demux
     generate
         if (OUT_DW == 2048) begin : gen_pack
             // 半拍寄存器 lo：存帧内偶数序号的非末拍，等下一拍（同帧、同 lane）来拼成一个条目。
-            // lo 只在「拼好的条目写进 FIFO」那拍清空；它只存非末拍，所以帧尾时必空。
-            // lo 的数据位不挂复位（只复位 lo_valid），与 roce_skid 一样避免 sclr 扇出到 1024 位。
+            // lo 只在「拼好的条目写进写入级」那拍清空；它只存非末拍，所以帧尾时必空。
+            // B0143：lo 的数据位只要 lo 空就每拍跟着队头走（使能只看 lo_valid 寄存器，同 roce_skid 的 skid_data 做法）；
+            // lo_valid 置位那一拍 lo 必空、采到的正是那拍的队头，之后保持到清空。
             reg           lo_valid;
             reg  [1023:0] lo_data;
             reg  [127:0]  lo_keep;
             reg           lo_sop;
-            assign skid_to_lo = !lo_valid && !skid_last;
+            assign h_to_lo = !lo_valid && !h_last;
             always @(posedge mac_clk) begin
-                if (mac_rst)                                lo_valid <= 1'b0;
-                else if (skid_valid && skid_to_lo)          lo_valid <= 1'b1;
-                else if (fifo_push && fifo_ready[skid_lane]) lo_valid <= 1'b0;
+                if (mac_rst)                    lo_valid <= 1'b0;
+                else if (h_valid && h_to_lo)    lo_valid <= 1'b1;
+                else if (h_fire_fifo)           lo_valid <= 1'b0;
             end
             always @(posedge mac_clk) begin
-                if (skid_valid && skid_to_lo) begin
-                    lo_data <= skid_data;
-                    lo_keep <= skid_keep;
-                    lo_sop  <= skid_sop;
+                if (!lo_valid) begin
+                    lo_data <= h_data;
+                    lo_keep <= h_keep;
+                    lo_sop  <= h_sop;
                 end
             end
             // 字节序：条目低 128 B 是先到的那拍。帧在偶数序号拍结束时 lo 为空，
-            // skid 那拍放低半、高半 keep 为 0（高半数据复用 skid_data，省一组选择器）。
-            assign fifo_wdata = {skid_data, lo_valid ? lo_data : skid_data};
-            assign fifo_wkeep = lo_valid ? {skid_keep, lo_keep} : {128'd0, skid_keep};
-            assign entry_sop  = lo_valid ? lo_sop : skid_sop;
+            // 队头那拍放低半、高半 keep 为 0（高半数据复用 h_data，省一组选择器）。
+            assign fifo_wdata = {h_data, lo_valid ? lo_data : h_data};
+            assign fifo_wkeep = lo_valid ? {h_keep, lo_keep} : {128'd0, h_keep};
+            assign entry_sop  = lo_valid ? lo_sop : h_sop;
         end else begin : gen_direct
-            // 1024：一个 mac 拍一个条目，与原结构同一张网表
-            assign skid_to_lo = 1'b0;
-            assign fifo_wdata = skid_data;
-            assign fifo_wkeep = skid_keep;
-            assign entry_sop  = skid_sop;
+            // 1024：一个 mac 拍一个条目
+            assign h_to_lo    = 1'b0;
+            assign fifo_wdata = h_data;
+            assign fifo_wkeep = h_keep;
+            assign entry_sop  = h_sop;
         end
     endgenerate
 
     genvar lane;
     generate
         for (lane = 0; lane < LANES; lane = lane + 1) begin : gen_lane
+            // ---- 写入级（B0143）：每 lane 一份 {data, keep, last} 寄存器，贴着本 lane 的 FIFO。
+            // B0142 mac_clk：u_rx_demux|skid_data → gen_lane[3].u_fifo 的 M20K 输入寄存器 −0.114（lv1，skid_data X191 →
+            // fifo_wdata 的 lo 选择 X218 → M20K X219,Y157，两段走线 1.309 + 0.821 ns），skid_last → u_fifo −0.046（240 条）：
+            // 一份 skid 数据广播到 4 个 lane、各 58 个 M20K。现在广播只到 4 份写入级寄存器（寄存器到寄存器的长线，可重定时），
+            // 写入级到本 lane M20K 是本地短线。
+            // st_ready = 空、或本拍 FIFO 正取走当前这拍：1 拍/拍满吞吐。数据装载使能 = st_ready，只看本 lane 的两个寄存器
+            // （st_valid 与 FIFO 的 s_ready_reg），与队头 / 其它 lane 无关；装进去的不是本 lane 的拍时 st_valid = 0，没人读。
+            wire                fifo_ready;
+            reg                 st_valid;
+            reg  [OUT_DW-1:0]   st_data;
+            reg  [OUT_DW/8-1:0] st_keep;
+            reg                 st_last;
+            assign st_ready[lane] = !st_valid || fifo_ready;
+            always @(posedge mac_clk) begin
+                if (mac_rst)              st_valid <= 1'b0;
+                else if (st_ready[lane])  st_valid <= st_load[lane];
+            end
+            always @(posedge mac_clk) begin
+                if (st_ready[lane]) begin
+                    st_data <= fifo_wdata;
+                    st_keep <= fifo_wkeep;
+                    st_last <= h_last;
+                end
+            end
+
             // 每 lane 一份跨域 FIFO：s 侧 mac_clk、m 侧 core_clk。
             // FRAME_FIFO=0：本模块保证一帧只会进同一个 lane，不会跨 lane 打断。
             // 实例路径 gen_lane[n].u_fifo 被 roce.sdc 的 CDC 偏斜约束按名字引用，不能改名。
-            // S_READY_REG=1：fifo_ready 是寄存器输出。B0138 mac_clk 第二差的一组（+0.002，499 条）是
-            // wr_ptr_gray_reg → full（2 级）→ fifo_ready[skid_lane] → in_ready → u_loopback|u_skb2 main_data 使能，4 级；
-            // 改后 full 的比较挪到 s_ready_reg 之前，in_ready 只剩寄存器 → 4 选 1 → 或门。代价：FIFO 满→不满时 ready 晚 1 拍
-            // （读指针用晚一拍的同步值，只会更保守），lane_stall 计数在满的时候多算这 1 拍。
+            // S_READY_REG=1：fifo_ready 是寄存器输出（满 → 不满晚 1 拍，读指针用晚一拍的同步值，只会更保守）。
+            // B0143 起它只进本 lane 写入级的 st_ready（再到输入缓冲的读指针），不再经 in_ready 出模块。
             axis_async_fifo #(
                 .DEPTH(DEPTH*OUT_DW/8), .DATA_WIDTH(OUT_DW), .KEEP_ENABLE(1), .KEEP_WIDTH(OUT_DW/8),
                 .LAST_ENABLE(1), .USER_ENABLE(0), .S_READY_REG(1)
             ) u_fifo (
                 .s_clk(mac_clk), .s_rst(mac_rst),
-                .s_axis_tdata(fifo_wdata), .s_axis_tkeep(fifo_wkeep),
-                .s_axis_tvalid(fifo_valid[lane]), .s_axis_tready(fifo_ready[lane]),
-                .s_axis_tlast(skid_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
+                .s_axis_tdata(st_data), .s_axis_tkeep(st_keep),
+                .s_axis_tvalid(st_valid), .s_axis_tready(fifo_ready),
+                .s_axis_tlast(st_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
                 .m_clk(clk), .m_rst(rst),
                 .m_axis_tdata(lane_data[lane*OUT_DW +: OUT_DW]), .m_axis_tkeep(lane_keep[lane*OUT_DW/8 +: OUT_DW/8]),
                 .m_axis_tvalid(lane_valid[lane]), .m_axis_tready(lane_ready[lane]),

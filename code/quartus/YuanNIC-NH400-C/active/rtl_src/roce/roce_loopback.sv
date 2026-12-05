@@ -354,7 +354,12 @@ module roce_loopback import roce_pkg::*; #(
 
     wire           a_valid, a_ready, b_valid, b_ready;
     wire [RXW-1:0] a_beat, b_beat;
-    roce_skid #(.WIDTH(RXW)) u_ska (
+    // B0143：u_ska / u_skb2（合流两路的末级）开 RING（端口逐拍不变，见 roce_skid.sv）。B0142 mac_clk：rx_demux 的 ready
+    // （原来是 4 个 lane FIFO s_ready_reg 的组合 4 选 1）经 a_ready / b_ready 驱动这两级 1153 位 main_data 的装载使能，
+    // u_ska −0.103（402 条，末跳 LUT X190 → main_data X177 0.674 ns）、u_skb2 −0.063 / 经 retimer 推进 rx_demux sop 译码的 −0.128。
+    // RING 下 a_ready / b_ready 只进读指针与两个占用位；rx_demux 的 in_ready 也改成了寄存器（它的输入缓冲同样是 RING）。
+    // 代价：a_beat / b_beat 到 rx_demux 多一级 2 选 1（读指针），与 sel_q 的合流选择相邻，rx_demux 侧只把它们存进缓冲项。
+    roce_skid #(.WIDTH(RXW), .RING(1'b1)) u_ska (
         .clk(mac_clk), .rst(mac_rst),
         .s_valid(rx_in_valid), .s_ready(rx_in_ready),
         .s_data({rx_in_last, rx_in_keep, rx_in_data}),
@@ -373,7 +378,7 @@ module roce_loopback import roce_pkg::*; #(
         .m_valid(b0_valid), .m_ready(b0_ready),
         .m_data(b0_beat)
     );
-    roce_skid #(.WIDTH(RXW)) u_skb2 (
+    roce_skid #(.WIDTH(RXW), .RING(1'b1)) u_skb2 (
         .clk(mac_clk), .rst(mac_rst),
         .s_valid(b0_valid), .s_ready(b0_ready),
         .s_data(b0_beat),

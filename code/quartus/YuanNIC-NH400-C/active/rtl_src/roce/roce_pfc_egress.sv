@@ -17,12 +17,25 @@
 // 时序（415 MHz）：输出走 roce_skid，m_valid/m_data 是寄存器；s_ready 是 skid 的寄存器输出与
 //   hold 的与。hold = SOP && valid && blocked，其中 blocked 只依赖 s_data 的 3 位与寄存后的 pause，
 //   一级 8:1 选择 + 与门。
+//
+// B0143（mac_clk）：B0142 最差的一组之一是上游 u_tx_out|u_split_skid 的自环（-0.113～-0.119，545 条，lv3）：
+//   split_skid 队头的优先级边带 → 本模块 8 选 1（Mux_0）→ hold → s_ready → split_skid 1051 位 main_data 的装载使能，
+//   末跳 LUT → 远端 ENA 0.886 ns。改法分三处，端口行为逐拍不变（test/sim/tx_egress_chain：REF = 7df8cf0 的 roce_tx_out + 本模块）：
+//   - pv_q：gate 与 pause 先合成每优先级一位再寄存（pv_q[p] = gate_q && (pause_q[8] || pause_q[p]) 的同拍值，直接从 gate_enable /
+//     pause_p 算，不多延迟）。blocked = !cnp && pv_q[prio]，少了 gate / 802.3x 两个输入，8 选 1 之后一级就出 hold；
+//   - CNP_IN = 1：CNP 旁路判据由上游 roce_tx_out 在拆拍之前按同一拍数据算好（s_cnp，与 s_data 同拍），
+//     不再在这里做 32 位比较——上游 skid 开 RING 后 s_data 多一级 2 选 1，比较若还在这里，这条环要 5～6 级；
+//   - SKID_RING = 1：本模块输出 skid 用 2 项环形缓冲（roce_skid RING），hold 只进它的写指针 / 占用位，
+//     不再去驱动 1051 位的装载使能（原结构 main_data 的使能里有 s_valid = 上游 valid && !hold）。
+//   三个参数默认 0 时 CNP 仍按 s_data 比较、skid 仍是原结构；pv_q 不带参数（与原 blocked 逐拍等价，见下）。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_pfc_egress #(
     parameter int DATA_W  = 1024,
     parameter int USERF_W = 7,
-    parameter int PRIO_SB_LSB = -1            // ≥ 0 时出口优先级取 s_last_bytes[PRIO_SB_LSB +: 3]，否则取 TOS[7:5]
+    parameter int PRIO_SB_LSB = -1,           // ≥ 0 时出口优先级取 s_last_bytes[PRIO_SB_LSB +: 3]，否则取 TOS[7:5]
+    parameter bit CNP_IN      = 1'b0,         // B0143：1 = CNP 旁路判据取 s_cnp（上游按同一拍 s_data 算好），0 = 本模块比较 s_data
+    parameter bit SKID_RING   = 1'b0          // B0143：输出 skid 用 roce_skid 的 RING 实现（端口逐拍等价）
 )(
     input  wire                 clk,          // mac_clk
     input  wire                 rst,
@@ -31,6 +44,7 @@ module roce_pfc_egress #(
     input  wire                 s_valid,
     output wire                 s_ready,
     input  wire  [DATA_W-1:0]   s_data,
+    input  wire                 s_cnp,        // CNP_IN = 1 时用：本拍 s_data 是不是 CNP 帧头（IPv4 + UDP + opcode 0x81）
     input  wire  [USERF_W-1:0]  s_last_bytes,
     input  wire                 s_last,
     output wire                 m_valid,
@@ -45,12 +59,16 @@ module roce_pfc_egress #(
     // 多一级后两段各走一半（pause_p 可被放到中途或推进超级寄存器）。代价：pause 生效晚 1 个 mac_clk 拍（2.4 ns），
     // 802.3bs 要求 905 quanta ≈ 1.16 µs 内停发，可以忽略。端口行为 = 改前模块的 pause 输入延迟 1 拍（test/sim/pfc_egress_delay 逐拍核对）。
     reg  [8:0] pause_p;
-    reg  [8:0] pause_q;
-    reg        gate_q;
+    // B0143：原来第二级是 pause_q / gate_q 两组寄存器，blocked = gate_q && !cnp && (pause_q[8] || pause_q[prio])。
+    // 现在第二级直接寄存每优先级的「挡不挡」：pv_q[p] <= gate_enable && (pause_p[8] || pause_p[p])。
+    // pv_q(t) 用的是 t-1 拍的 gate_enable / pause_p，正是原来 gate_q(t) / pause_q(t) 的值，所以 pv_q[p] 恒等于
+    // gate_q && (pause_q[8] || pause_q[p])，blocked 逐拍不变；8 选 1 的数据输入从「pause_q 8 位 + pause_q[8] + gate_q」
+    // 变成 pv_q 8 位，hold 少一级。
+    reg  [7:0] pv_q;
     always @(posedge clk) begin
         pause_p <= pause;
-        pause_q <= pause_p;
-        gate_q  <= gate_enable;
+        for (int p = 0; p < 8; p++)
+            pv_q[p] <= gate_enable && (pause_p[8] || pause_p[p]);
     end
 
     reg  in_packet;                                     // 已放行当前帧的首拍
@@ -68,11 +86,12 @@ module roce_pfc_egress #(
     // 对端在 CNP 自己的优先级（默认 DSCP 48 → prio6）上按住 PFC 或 802.3x 时，
     // 本端 CNP 永远出不去，对端收不到降速信号、PFC 也不会撤，正反馈锁死。
     // 判据：IPv4（EtherType 0x0800）+ UDP（proto 17）+ BTH opcode 0x81，三段都在首拍内。
+    // CNP_IN = 1 时这三段比较由上游 roce_tx_out 在拆拍前做（同一个式子、同一拍数据），这里只取结果。
     wire is_ipv4   = (s_data[12*8 +: 16] == 16'h0008);
     wire is_udp    = (s_data[23*8 +: 8]  == 8'h11);
     wire is_cnp    = (s_data[42*8 +: 8]  == 8'h81);   // BTH opcode CNP（roce_pkg::OP_CNP）
-    wire cnp_bypass = is_ipv4 && is_udp && is_cnp;
-    wire blocked  = gate_q && !cnp_bypass && (pause_q[8] || pause_q[head_prio]);
+    wire cnp_bypass = CNP_IN ? s_cnp : (is_ipv4 && is_udp && is_cnp);
+    wire blocked  = !cnp_bypass && pv_q[head_prio];
     assign hold   = s_valid && !in_packet && blocked;
 
     wire skid_ready;
@@ -83,7 +102,7 @@ module roce_pfc_egress #(
         else if (take) in_packet <= !s_last;
     end
 
-    roce_skid #(.WIDTH(DATA_W + USERF_W + 1)) u_skid (
+    roce_skid #(.WIDTH(DATA_W + USERF_W + 1), .RING(SKID_RING)) u_skid (
         .clk(clk), .rst(rst),
         .s_valid(s_valid && !hold), .s_ready(skid_ready),
         .s_data({s_last, s_last_bytes, s_data}),

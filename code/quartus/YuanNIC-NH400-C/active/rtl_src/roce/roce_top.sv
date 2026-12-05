@@ -313,7 +313,9 @@ module roce_top
     wire [27:0] csr_address;
     wire        csr_read, csr_write, csr_wait, csr_read_valid, csr_write_response;
     wire [31:0] csr_write_data, csr_read_data;
-    roce_avm_cdc u_avm_cdc (
+    // B0143 ADDR_LEAD：地址先于读 / 写脉冲一拍给出，外部读拆两级（见下方 csr_ext_read 与 roce_avm_cdc.sv 文件头）。
+    wire        csr_read_lead;
+    roce_avm_cdc #(.ADDR_LEAD(1'b1)) u_avm_cdc (
         .upstream_clk(clk), .upstream_rst_n(rst_n),
         .upstream_address(roce_address), .upstream_read(roce_read), .upstream_write(roce_write),
         .upstream_write_data(roce_write_data), .upstream_wait(roce_wait), .upstream_read_data(roce_read_data),
@@ -321,6 +323,7 @@ module roce_top
         .upstream_write_response(roce_write_response),
         .downstream_clk(core_clk), .downstream_rst_n(core_rst_n),
         .downstream_address(csr_address), .downstream_read(csr_read), .downstream_write(csr_write),
+        .downstream_read_lead(csr_read_lead),
         .downstream_write_data(csr_write_data), .downstream_wait(csr_wait), .downstream_read_data(csr_read_data),
         .downstream_read_valid(csr_read_valid), .downstream_write_response(csr_write_response)
     );
@@ -608,16 +611,45 @@ module roce_top
                 .s_valid(pay_valid), .s_ready(pay_ready), .s_data({pay_last, pay_keep, pay_data}),
                 .m_valid(pay_mid_valid), .m_ready(pay_mid_ready), .m_data(pay_mid_flat)
             );
+            // B0143：u_pay_eng_skid 开 RING（2 项环形缓冲，端口逐拍等价，见 roce_skid.sv），旁边并一个同握手的 1 位常规 skid
+            // u_pay_eng_last 只装 last，引擎看到的 valid / last 取它的寄存器输出。
+            // B0142 core_clk 最差组（−0.118，lv5）就在这里：lane 3 的 u_write_data_skid（s_ready）→ u_arb → u_resp payload_forward →
+            // u_disp busy_owner → rx_payload_ready → 本 skid 的 2305 位 main_data 装载使能，使能 LUT 被拖到数据中间（X228,Y138），
+            // 离控制寄存器（X348,Y105）一百多格；反方向（main_valid → disp → resp → arb → u_write_data_skid）同样 −0.103。
+            // RING 里 rx_payload_ready 只进读指针 / 两个占用位 / 两个端口寄存器。代价是 m_data 多一级 2 选 1：
+            //   - 数据（RX_DW 位）经 resp / req 直通、u_arb 按 owner 选到 u_write_data_skid（它也开 RING，数据项装载不再有 2 选 1），
+            //     寄存器到寄存器的级数不变；
+            //   - last 进 u_req / u_resp 状态机（main_data[2304] → u_req|payload_consumed，B0142 +0.034，lv3），不能多一级，
+            //     所以 last 走 u_pay_eng_last：它与 u_pay_eng_skid 收同一个 s_valid / m_ready，两种实现逐拍同态（skid_equiv 已证），
+            //     m_valid / m_data 都是寄存器，m_ready 只驱动 1 位数据的使能。下面的仿真断言逐拍核对两者一致；
+            //   - keep 在引擎里没有读者（lane_rx_payload_keep 只接出来），综合时连同环形缓冲里那 256 位一起删掉。
             wire [RX_FRAME_W-1:0]  pay_out_flat;
-            roce_skid #(.WIDTH(RX_FRAME_W)) u_pay_eng_skid (
+            wire                   pay_ring_valid, pay_last_ready;
+            roce_skid #(.WIDTH(RX_FRAME_W), .RING(1'b1)) u_pay_eng_skid (
                 .clk(core_clk), .rst(dp_rst_parse[rx_lane]),
                 .s_valid(pay_mid_valid), .s_ready(pay_mid_ready), .s_data(pay_mid_flat),
-                .m_valid(lane_rx_payload_valid[rx_lane]), .m_ready(lane_rx_payload_ready[rx_lane]),
+                .m_valid(pay_ring_valid), .m_ready(lane_rx_payload_ready[rx_lane]),
                 .m_data(pay_out_flat)
             );
+            roce_skid #(.WIDTH(1)) u_pay_eng_last (
+                .clk(core_clk), .rst(dp_rst_parse[rx_lane]),
+                .s_valid(pay_mid_valid), .s_ready(pay_last_ready), .s_data(pay_mid_flat[RX_FRAME_W-1]),
+                .m_valid(lane_rx_payload_valid[rx_lane]), .m_ready(lane_rx_payload_ready[rx_lane]),
+                .m_data(lane_rx_payload_last[rx_lane])
+            );
+            // synthesis translate_off
+            // 只在见过一次复位之后查：上电初值下 RING 的 s_ready 是 0、常规 skid 的 s_ready 是 1，复位前两者本来就不同。
+            reg pay_rst_seen = 1'b0;
+            always @(posedge core_clk) if (dp_rst_parse[rx_lane]) pay_rst_seen <= 1'b1;
+            always @(posedge core_clk) begin
+                if (pay_rst_seen && !dp_rst_parse[rx_lane] && ((pay_last_ready != pay_mid_ready) || (lane_rx_payload_valid[rx_lane] != pay_ring_valid) ||
+                    (pay_ring_valid && (lane_rx_payload_last[rx_lane] != pay_out_flat[RX_FRAME_W-1]))))
+                    $fatal(1, "roce_top: lane %0d u_pay_eng_skid / u_pay_eng_last 失步（s_ready %0d/%0d m_valid %0d/%0d）", rx_lane,
+                           pay_mid_ready, pay_last_ready, pay_ring_valid, lane_rx_payload_valid[rx_lane]);
+            end
+            // synthesis translate_on
             assign lane_rx_payload_data[rx_lane*RX_DW +: RX_DW]     = pay_out_flat[0 +: RX_DW];
             assign lane_rx_payload_keep[rx_lane*RX_DW/8 +: RX_DW/8] = pay_out_flat[RX_DW +: RX_DW/8];
-            assign lane_rx_payload_last[rx_lane]                    = pay_out_flat[RX_FRAME_W-1];
         end
     endgenerate
 
@@ -829,7 +861,8 @@ module roce_top
     wire [2:0]         lane_mux_debug_state;
     // 第二级输入侧开 IN_SKID（两级 mux 之间的 valid / ready 环，B0138 mac_clk 最差 +0.000，见 roce_tx_mux.sv）。
     // RoCE 发送多 1 个 mac_clk 拍；第一级与 u_tx_mux（与 QDMA 合流）不变。
-    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(TXU_W), .IN_SKID(1'b1)) u_lane_tx_mux (
+    // B0143：输入 skid 用 RING（见 roce_tx_mux IN_SKID_RING）。
+    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(TXU_W), .IN_SKID(1'b1), .IN_SKID_RING(1'b1)) u_lane_tx_mux (
         .clk(mac_clk), .rst_n(~dp_mac_rst_lmux),
         .in_valid({pair23_tx_valid, pair01_tx_valid}),
         .in_data({pair23_tx_data, pair01_tx_data}),
@@ -1008,7 +1041,7 @@ module roce_top
 
     roce_debug #(.SNAP_WORDS(16), .LANES(LANES)) u_debug (
         .clk(core_clk), .rst(dp_rst_misc),
-        .reg_read_enable(csr_read), .reg_read_offset(csr_address[19:0]),
+        .reg_read_enable(csr_read_lead), .reg_read_offset(csr_address[19:0]),   // B0143：读清零与外部读第一级取值同拍
         .reg_read_value(debug_read_value),
         .resp_sticky_clear_pulse(debug_resp_clear_pulse),
         .reg_write_enable(debug_write_enable), .reg_write_offset(debug_write_offset),
@@ -1073,7 +1106,6 @@ module roce_top
     wire  [LANES*8*32-1:0] acc_snapshot;
     reg                    acc_snapshot_clr;
     wire        cc_acc_hit = (csr_address[19:0] >= REG_ACC_BASE) && (csr_address[19:0] <= REG_ACC_END);
-    wire [31:0] acc_read_value = acc_snapshot[csr_address[6:5]*8*32 + csr_address[4:2]*32 +: 32];
     always @(posedge core_clk) begin
         acc_snapshot_clr <= debug_write_enable &&
                             (debug_write_offset >= REG_ACC_BASE) && (debug_write_offset < REG_ACC_BASE + 20'd4);
@@ -1086,12 +1118,38 @@ module roce_top
     // u_rx_demux 的 sop_stall 计数 → 同一终点（8 级，+0.005），都是「各模块读 mux → 这里的 4 选 1 → CSR 读寄存器」挤在一拍。
     // 依据与 roce_csr 的 cnt_value_q 相同：csr_address 就是 roce_csr 的 upstream_address，register_enable 那一拍
     // 地址至少已保持一拍（roce_csr 里有仿真断言逐拍检查），所以这里寄存的正是本次访问地址选出的值，只是取上一拍的快照。
-    // 唯一的读副作用是 roce_debug 0x0538 的读清零（时钟块里由 csr_read 触发），提前一拍取值返回的是清零前的值，语义不变。
-    wire        csr_ext_read_hit_c   = debug_read_hit | cc_pfc_hit | cc_cnp_hit | cc_dcqcn_hit | cc_acc_hit;
-    wire [31:0] csr_ext_read_value_c = cc_pfc_hit ? pfc_read_value :
-                                       cc_cnp_hit ? cnp_read_value :
-                                       cc_dcqcn_hit ? dcqcn_read_value :
-                                       cc_acc_hit ? acc_read_value : debug_read_value;
+    //
+    // B0143：拆成两级。B0142 core_clk u_avm_cdc|downstream_address → csr_ext_read_value_q −0.058（lv4-7，两个工况 101 条）：
+    // 地址 1.45 ns 走到 lane 3 一带的 access 快照 32 选 1（Select_543，62 条）/ u_dcqcn 读 mux（53 条）/ u_pfc（21 条）/ u_debug（7 条），
+    // 再 1.19 + 0.62 ns 回到这里的 5 选 1。u_avm_cdc 开 ADDR_LEAD 后地址比 register_enable 早两拍（e0 装地址、e1 读脉冲、e2 reg_en），
+    // 第一级（*_s1）在 e0→e1 按地址把各读源的值与命中位寄存在各自旁边（access 快照先在每个 lane 内 8 选 1），
+    // 第二级在 e1→e2 只做「寄存器 → 5 选 1（access 再 4 选 1）→ csr_ext_read_value_q」。两级取的都是 e0 拍的地址与读源，
+    // register_enable（e2）那拍交给 roce_csr 的值 = 改前「e0 取、e1 交」的同一个函数，只是整笔访问晚一拍。
+    // 读副作用（roce_debug 0x0538 读清零）改由 csr_read_lead（e0 那拍的读脉冲）触发，与第一级取值同拍，语义同改前。
+    reg         dbg_hit_s1, pfc_hit_s1, cnp_hit_s1, dcqcn_hit_s1, acc_hit_s1;
+    reg  [31:0] dbg_rv_s1, pfc_rv_s1, cnp_rv_s1, dcqcn_rv_s1;
+    reg  [LANES*32-1:0] acc_lane_s1;
+    reg  [1:0]  acc_lsel_s1;
+    always @(posedge core_clk) begin
+        dbg_hit_s1   <= debug_read_hit;
+        pfc_hit_s1   <= cc_pfc_hit;
+        cnp_hit_s1   <= cc_cnp_hit;
+        dcqcn_hit_s1 <= cc_dcqcn_hit;
+        acc_hit_s1   <= cc_acc_hit;
+        dbg_rv_s1    <= debug_read_value;
+        pfc_rv_s1    <= pfc_read_value;
+        cnp_rv_s1    <= cnp_read_value;
+        dcqcn_rv_s1  <= dcqcn_read_value;
+        acc_lsel_s1  <= csr_address[6:5];
+        for (int al = 0; al < LANES; al++)
+            acc_lane_s1[al*32 +: 32] <= acc_snapshot[al*8*32 + csr_address[4:2]*32 +: 32];
+    end
+    wire [31:0] acc_read_value_s2 = acc_lane_s1[acc_lsel_s1*32 +: 32];
+    wire        csr_ext_read_hit_c   = dbg_hit_s1 | pfc_hit_s1 | cnp_hit_s1 | dcqcn_hit_s1 | acc_hit_s1;
+    wire [31:0] csr_ext_read_value_c = pfc_hit_s1 ? pfc_rv_s1 :
+                                       cnp_hit_s1 ? cnp_rv_s1 :
+                                       dcqcn_hit_s1 ? dcqcn_rv_s1 :
+                                       acc_hit_s1 ? acc_read_value_s2 : dbg_rv_s1;
     reg         csr_ext_read_hit_q;
     reg  [31:0] csr_ext_read_value_q;
     always @(posedge core_clk) begin

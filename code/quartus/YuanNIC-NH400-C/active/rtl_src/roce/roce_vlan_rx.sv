@@ -22,8 +22,11 @@
 //   输入没有反压、一拍至多来一拍；H 不能送出的唯一情形是「带 tag、非末拍、下一拍没来」，这时也没有新拍要进 H，所以不会溢出。
 //   末拍只有 1..4 字节时它整个并进上一拍（输出少一拍），它的 MAC 错误位并进去。
 //
-// 流水（全部寄存）：in → P（寄存输入；目的 IP / VID 分段比较）→ H（前瞻；17 项命中向量、优先级）→ O（输出拍；17 输入或）。
-//   不带 tag 的帧固定 3 拍延迟，带 tag 的帧多等下一拍。两路结构相同、延迟相同，帧间先后与 rx_path_avst 的交替关系不变。
+// 流水（全部寄存）：in → I（纯输入寄存，B0143）→ P（目的 IP / VID 分段比较）→ H（前瞻；17 项命中向量、优先级）→ O（输出拍；17 输入或）。
+//   不带 tag 的帧固定 4 拍延迟，带 tag 的帧多等下一拍。两路结构相同、延迟相同，帧间先后与 rx_path_avst 的交替关系不变。
+//   I 级（B0143）：B0142 mac_clk 第 6 组 u6_rx_path|data_concat1_u|Mux_65 → u_vlan_rx|reduce_nor（−0.099，99 条，lv2）——
+//   data_concat 的输出选择器直接进 P 级 17 项 × 4 段比较，选择器在 rx_path、比较器在 rx_front，两级 LUT + 长线。
+//   I 级只寄存、不做逻辑：rx_path → I 是寄存器到寄存器，比较挪到 I → P 之间（本模块内）。代价：每路 1037 个触发器、整帧晚 1 拍。
 //   每级逻辑 ≤ 2 级 LUT：P 级每个 32 位相等比较拆成两个 16 位（各 2 级）寄存；H 级「两段与 + VID 条件 + 选偏移」2 级；O 级 17 输入或 2 级。
 //
 // 复位：只接 mac_seq_rst（与 rx_path_avst 同一个 MAC 复位），不接 RoCE 软复位——本模块不丢帧、不拆帧，每帧恰好一个末拍，
@@ -59,7 +62,7 @@ module roce_vlan_rx import roce_pkg::*; #(
     output reg                   out_gid_hit,
     output reg   [2:0]           out_prio,
     output reg                   out_tagged,      // 观测：本帧剥过 tag
-    output wire                  busy             // P / H 里还有拍（rx_front 空闲判定用）
+    output wire                  busy             // I / P / H 里还有拍（rx_front 空闲判定用）
 );
     localparam int NE = GID_N + 1;                // + REG_IPV4
     // synthesis translate_off
@@ -85,12 +88,25 @@ module roce_vlan_rx import roce_pkg::*; #(
         trust_pcp_q <= cfg_trust_pcp;
     end
 
-    // ---------------- P：寄存输入 + 分段比较
-    reg              in_pkt;                      // 输入侧：处在一帧中间
-    wire             in_sop = in_valid && !in_pkt;
+    // ---------------- I：纯输入寄存（B0143，见文件头）。valid 与原 P 级一样在复位期间清零，其余不复位。
+    reg              i_valid, i_last;
+    reg  [1023:0]    i_data;
+    reg  [6:0]       i_lb;
+    reg  [2:0]       i_err;
     always @(posedge clk) begin
-        if (rst)           in_pkt <= 1'b0;
-        else if (in_valid) in_pkt <= !in_last;
+        i_valid <= in_valid && !rst;
+        i_last  <= in_last;
+        i_data  <= in_data;
+        i_lb    <= in_last_bytes;
+        i_err   <= in_error;
+    end
+
+    // ---------------- P：寄存 I + 分段比较（B0143 前 P 直接寄存输入，下面的逻辑只把 in_* 换成 i_*）
+    reg              in_pkt;                      // 输入侧（I 级）：处在一帧中间
+    wire             in_sop = i_valid && !in_pkt;
+    always @(posedge clk) begin
+        if (rst)          in_pkt <= 1'b0;
+        else if (i_valid) in_pkt <= !i_last;
     end
 
     reg              p_valid, p_last, p_sop, p_small;
@@ -102,28 +118,28 @@ module roce_vlan_rx import roce_pkg::*; #(
     reg              p_vid_zero;
     reg  [2:0]       p_pcp, p_tos0, p_tos1;
     always @(posedge clk) begin
-        p_valid <= in_valid && !rst;
-        p_last  <= in_last;
+        p_valid <= i_valid && !rst;
+        p_last  <= i_last;
         p_sop   <= in_sop;
-        p_data  <= in_data;
-        p_lb    <= in_last_bytes;
-        p_lbp   <= in_last_bytes + 7'd124;
-        p_lbm   <= in_last_bytes - 7'd4;
-        p_small <= (in_last_bytes != 7'd0) && (in_last_bytes <= 7'd4);
-        p_err   <= in_error;
-        p_tag   <= rx_en_q && (in_data[12*8 +: 16] == 16'h0081);      // 字节 12..13 = 0x81 0x00
-        p_vid_zero <= ({in_data[14*8 +: 4], in_data[15*8 +: 8]} == 12'd0);
-        p_pcp      <= in_data[14*8 + 5 +: 3];
-        p_tos0     <= in_data[15*8 + 5 +: 3];
-        p_tos1     <= in_data[19*8 + 5 +: 3];
+        p_data  <= i_data;
+        p_lb    <= i_lb;
+        p_lbp   <= i_lb + 7'd124;
+        p_lbm   <= i_lb - 7'd4;
+        p_small <= (i_lb != 7'd0) && (i_lb <= 7'd4);
+        p_err   <= i_err;
+        p_tag   <= rx_en_q && (i_data[12*8 +: 16] == 16'h0081);      // 字节 12..13 = 0x81 0x00
+        p_vid_zero <= ({i_data[14*8 +: 4], i_data[15*8 +: 8]} == 12'd0);
+        p_pcp      <= i_data[14*8 + 5 +: 3];
+        p_tos0     <= i_data[15*8 + 5 +: 3];
+        p_tos1     <= i_data[19*8 + 5 +: 3];
     end
     for (genvar k = 0; k < NE; k++) begin : gen_cmp
         always @(posedge clk) begin
-            p_ip0_lo[k] <= (in_data[30*8 +: 16] == e_ip[k*32 +: 16]);    // 不带 tag：目的 IP 在 30..33
-            p_ip0_hi[k] <= (in_data[32*8 +: 16] == e_ip[k*32+16 +: 16]);
-            p_ip1_lo[k] <= (in_data[34*8 +: 16] == e_ip[k*32 +: 16]);    // 带 tag：34..37
-            p_ip1_hi[k] <= (in_data[36*8 +: 16] == e_ip[k*32+16 +: 16]);
-            p_vid_eq[k] <= ({in_data[14*8 +: 4], in_data[15*8 +: 8]} == e_vid[k*12 +: 12]);
+            p_ip0_lo[k] <= (i_data[30*8 +: 16] == e_ip[k*32 +: 16]);    // 不带 tag：目的 IP 在 30..33
+            p_ip0_hi[k] <= (i_data[32*8 +: 16] == e_ip[k*32+16 +: 16]);
+            p_ip1_lo[k] <= (i_data[34*8 +: 16] == e_ip[k*32 +: 16]);    // 带 tag：34..37
+            p_ip1_hi[k] <= (i_data[36*8 +: 16] == e_ip[k*32+16 +: 16]);
+            p_vid_eq[k] <= ({i_data[14*8 +: 4], i_data[15*8 +: 8]} == e_vid[k*12 +: 12]);
         end
     end
 
@@ -199,6 +215,6 @@ module roce_vlan_rx import roce_pkg::*; #(
         end
     end
 
-    assign busy = p_valid || h_valid;
+    assign busy = i_valid || p_valid || h_valid;
 endmodule
 `default_nettype wire
