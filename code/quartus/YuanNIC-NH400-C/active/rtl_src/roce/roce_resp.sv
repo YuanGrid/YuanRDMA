@@ -8,6 +8,9 @@
 //   这是 IBTA 的规定（与 Linux rxe 的 sent_psn_nak、hfi1 的 r_nak_state 同语义），go-back-N 重发首包又丢时
 //   也不在这里补发 NAK。
 // ACK 合并：AckReq、Last/Only 或每 ACK_EVERY 包回一次。
+// 本机环回的 READ 响应（LB_RESP_GATE）：目的是本机（QPC 的 dmac / dip 等于本机 MAC / IP）的回包进单独的 lb FIFO；
+//   输出状态机对 lb 的 READ 每个 chunk 先看 lb_xoff（环回 FIFO 过 XOFF 水位），挡住时不出这个 chunk、线路回包照走。
+//   见下方「回包 FIFO」与「输出状态机」两段的说明。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_resp
@@ -20,11 +23,20 @@ module roce_resp
     // RX payload 拍宽（1024 / 2048）。WRITE/SEND 的 payload 原样转给 DMA 写客户端，所以 dma_write_data
     // 与 rx_payload_data 同宽、同拍数（ceil(len / (RX_DW/8))），每拍收一个 payload 拍；
     // 本模块不按字节数数拍，只看 last，目的地址对齐与 wstrb 都在 roce_dma 里做。
-    parameter int RX_DW = 1024
+    parameter int RX_DW = 1024,
+    // LB_RESP_GATE：本机环回 READ 响应受环回信用（lb_xoff）门控。1 = 本机目的的回包走 lb FIFO、READ 响应逐 chunk 看 lb_xoff；
+    // 0 = 改前行为（只有一条回包 FIFO、不门控），只给台子做阴性对照。
+    parameter bit LB_RESP_GATE = 1'b1,
+    // lb FIFO 深度（条目）。请求方每 lane 本机目的 QP 的在途 READ 总数封顶 16（roce_req LB_RD_LANE_MAX），4 个请求 lane
+    // 最坏全打到同一个应答 lane 也只有 64 条 READ 条目；另一半留给排在被挡 READ 后面的 ACK / NAK（READ 与 WRITE / SEND 混合时）。
+    // 真满了才走逃生（会丢帧，见输出状态机）。条目 347 位、RAM 指定 M20K（512 × 40），深度 ≤ 512 都是每 lane 9 块，128 不比 64 多占。
+    parameter int LB_FIFO_DEPTH = 128
 )(
     input  wire                    clk,
     input  wire                    rst,
     input  wire  [31:0]            local_ip,       // S3：回包任务的 IP 校验和静态部分要用
+    input  wire  [47:0]            local_mac,      // 判回包目的是不是本机，判据与 roce_loopback / roce_req 的 qp_lb_q 相同
+    input  wire                    lb_xoff,        // 环回 FIFO 过 XOFF 水位（core 域，roce_loopback 已两级同步）
     // S3：当前包已装载的 QPC 工作副本。约定：头部握手那一拍（rx_header_ready=1）它一定已是本包的
     // QPC——MAIN_IDLE 装载与拉 ready 同拍，握手在下一拍。roce_engine 在那一拍锁存 CNP 的组头字段。
     output wire  [511:0]           qp_context_o,
@@ -541,16 +553,45 @@ module roce_resp
     // 本模块自己压进回包 FIFO、尚未被接收的条目。FINISH 快路径会在回包还没走掉时就回到 IDLE，
     // 所以 MAIN_ACK 不能再靠 response_in_valid 判断「是不是我的回包」——那可能是上一包的在途响应。
     reg         resp_pending;
-    wire        response_in_ready, response_out_valid;
+    // ---- 回包 FIFO（两条：线路与本机环回）
+    // 线路回包进 u_response_fifo（原来那条），本机目的（环回）回包进 u_lb_response_fifo。为什么拆：
+    //   本机环回的 READ 响应要受环回信用门控（输出状态机每个 chunk 看 lb_xoff）。只有一条 FIFO 时，被挡住的环回 READ
+    //   会让排在后面的线路 QP 回包一起等（HOL），线路 QP 就被环回信用挡住了；拆开后输出状态机可以在环回 READ 被挡时
+    //   先服务线路 FIFO。同一个 QP 的回包只会进同一条 FIFO（判据只看 QPC），各自按序，PSN 顺序不变。
+    // response_in_lb：本条目是否本机目的，与 response_in 的字段同一个装载块、同样只在 response_in_valid = 0 时跟随，
+    //   valid 期间保持，所以 response_in_ready 选哪条 FIFO 在整个握手期间不变。
+    reg         response_in_lb;
+    wire        line_in_ready, lb_in_ready;
+    wire        response_in_ready = response_in_lb ? lb_in_ready : line_in_ready;
+    wire        response_out_valid;
     reg         response_out_ready;
     axis_async_fifo #(
         .DEPTH(32), .DATA_WIDTH($bits(response_entry_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
     ) u_response_fifo (
         .s_clk(clk), .s_rst(rst),
-        .s_axis_tdata(response_in), .s_axis_tkeep('0), .s_axis_tvalid(response_in_valid), .s_axis_tready(response_in_ready),
+        .s_axis_tdata(response_in), .s_axis_tkeep('0), .s_axis_tvalid(response_in_valid && !response_in_lb), .s_axis_tready(line_in_ready),
         .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
         .m_clk(clk), .m_rst(rst),
         .m_axis_tdata(response_out), .m_axis_tkeep(), .m_axis_tvalid(response_out_valid), .m_axis_tready(response_out_ready),
+        .m_axis_tlast(), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(),
+        .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
+        .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
+        .s_status_bad_frame(), .s_status_good_frame(),
+        .m_status_depth(), .m_status_depth_commit(), .m_status_overflow(),
+        .m_status_bad_frame(), .m_status_good_frame()
+    );
+    // lb FIFO：条目在做完之前一直留在队头（输出状态机做完才弹出，见 lb_out_ready），READ 做到一半让给线路时只另存进度。
+    response_entry_t       lb_out;
+    wire        lb_out_valid;
+    reg         lb_out_ready;
+    axis_async_fifo #(
+        .DEPTH(LB_FIFO_DEPTH), .DATA_WIDTH($bits(response_entry_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
+    ) u_lb_response_fifo (
+        .s_clk(clk), .s_rst(rst),
+        .s_axis_tdata(response_in), .s_axis_tkeep('0), .s_axis_tvalid(response_in_valid && response_in_lb), .s_axis_tready(lb_in_ready),
+        .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
+        .m_clk(clk), .m_rst(rst),
+        .m_axis_tdata(lb_out), .m_axis_tkeep(), .m_axis_tvalid(lb_out_valid), .m_axis_tready(lb_out_ready),
         .m_axis_tlast(), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(),
         .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
         .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
@@ -746,6 +787,8 @@ module roce_resp
             response_in.dip             <= qpc_dip(qp_context);
             response_in.sport           <= qpc_sport(qp_context);
             response_in.dqpn            <= qpc_dqpn(qp_context);
+            // 80 位等值（qp_context 寄存器 vs 准静态的本机 MAC / IP，3 级 LUT）直接进寄存器，与上面各字段并列。
+            response_in_lb              <= LB_RESP_GATE && (qpc_dmac(qp_context) == local_mac) && (qpc_dip(qp_context) == local_ip);
         end
     end
 
@@ -1315,6 +1358,37 @@ module roce_resp
     reg  [63:0]  out_physical_address0, out_physical_page1;
     reg  [QP_NUM-1:0] qp_set_error_out;
     assign qp_set_error = qp_set_error_main | qp_set_error_out;
+    // ---- 本机环回 READ 响应的环回信用
+    // 为什么要挡：本机环回的 READ 响应流由应答方按 TX 速率生成，而落地（请求方写主机）慢得多，环回 FIFO 满则丢；
+    //   请求方的环回准入（roce_req LB_ADMIT）只挡本机目的的**请求**派发，一个 READ 请求带出整条消息的响应，挡不住（B0138 板上环回 read 1 QP
+    //   LB_DROP 3302 万 / 10 s）。CX7 本机自环无损。
+    // 怎么挡：lb FIFO 来的 READ，每个 chunk 在 OUT_READ_CHUNK 看 lb_hold（= lb_xoff 寄存一拍、且不在逃生），挡住就不出这个 chunk，
+    //   等环回 FIFO 排到 XON 以下；已经交给 roce_tx 的 chunk 照常发完（与请求方准入同一个水位、同一份余量 LB_HI − LB_XOFF）。
+    //   ACK / NAK（单拍帧）不挡。线路 FIFO 的回包不看 lb_xoff。
+    // 线路回包不被挡（不 HOL）：lb 的 READ 被挡住时线路 FIFO 有条目，就把进度（地址 / 剩余 / PSN / 是否首包）存进 lbp_*、
+    //   回 OUT_IDLE 先服务线路；lb 条目留在 lb FIFO 队头不弹出，恢复时从队头重装 entry、从 lbp_* 取进度。
+    //   两边都能走时按条目轮流（out_last_lb），不让一边饿死；不被挡的 lb READ 与线路 READ 一样一口气发完。
+    // 死锁与逃生：挡住的 lb READ 等环回 FIFO 排空，排空要 RX 收下环回帧；RX 是按到达顺序的一条路（rx_demux 输入、
+    //   每 lane 的 rx_disp 都会 HOL），若主状态机正等着往满的 lb FIFO 压条目，RX 就停了，环回 FIFO 永远排不到 XON——
+    //   形成依赖环。这时（lb_esc_q）不挡，lb READ 照 TX 速率发（可能溢出丢帧，由 RC 重传恢复），只为活性。
+    //   正常情况下走不到：请求方每 lane 本机目的 QP 的在途 READ 总数 ≤ 16（roce_req LB_RD_LANE_MAX），lb FIFO 128 条。
+    // 信用不另记账：门控只看 lb_xoff（环回 FIFO 的实时占用），没有要归还的东西——续读、重传、QP 出错 / flush 都不涉及信用回收。
+    reg          out_is_lb;          // 当前上下文来自 lb FIFO（条目还在 lb FIFO 队头）
+    reg          lbp_valid;          // lb 队头的 READ 做了一半、让给线路回包时存下的进度
+    reg  [63:0]  lbp_address;
+    reg  [31:0]  lbp_remaining;
+    reg  [23:0]  lbp_psn;
+    reg          lbp_first;
+    reg          out_last_lb;        // 上一个开始服务的条目来自 lb（两边都能走时轮流）
+    reg          lb_xoff_q, lb_esc_q;
+    wire         lb_hold = lb_xoff_q && !lb_esc_q;
+    // OUT_IDLE 的选择（全是寄存器输入：两条 FIFO 的 m_axis_tvalid、lbp_valid、lb_hold、out_last_lb）：
+    //   lb 能走 = lb 队头有条目，且不是「做了一半、仍被挡」；线路能走 = 线路 FIFO 有条目，且轮到它或 lb 不能走。
+    //   lb 队头没开始的 READ 即使被挡也装进来（到 OUT_READ_CHUNK 再等），这样线路来了能当场让。
+    wire         lb_go     = lb_out_valid && !(lbp_valid && lb_hold);
+    wire         pick_line = response_out_valid && (out_last_lb || !lb_go);
+    response_entry_t out_src;
+    assign out_src = pick_line ? response_out : lb_out;
     // B6439：READ RESP 的 opcode 与派生长度共用（out_first/out_last_chunk 只在本状态机里改）
     wire [7:0]   out_emit_opcode = (out_first && out_last_chunk) ? OP_READ_RESP_ONLY :
                                    out_first ? OP_READ_RESP_FIRST :
@@ -1345,20 +1419,39 @@ module roce_resp
     always @(posedge clk) begin
         qp_set_error_out   <= '0;
         response_out_ready <= 1'b0;
+        lb_out_ready       <= 1'b0;
+        // lb_xoff 先在本模块寄存一拍（顶层同步器只扇出到各 lane 的 lb_xoff_q）；逃生 = 主状态机正等着往满的 lb FIFO 压条目。
+        lb_xoff_q <= !rst && LB_RESP_GATE && lb_xoff;
+        lb_esc_q  <= !rst && response_in_valid && response_in_lb && !lb_in_ready;
         if (rst) begin
             out_state      <= OUT_IDLE;
             tx_job_valid <= 1'b0;
+            out_is_lb    <= 1'b0;
+            lbp_valid    <= 1'b0;
+            out_last_lb  <= 1'b0;
         end else case (out_state)
-            OUT_IDLE: if (response_out_valid && !response_out_ready) begin
-                        response_out_ready <= 1'b1;
-                        entry      <= response_out;
-                        out_path_mtu  <= pmtu_bytes(response_out.pmtu);
-                        out_protection_domain    <= response_out.pd;
-                        out_address    <= response_out.virtual_address;
-                        out_remaining   <= response_out.payload_length;
-                        out_psn   <= response_out.psn;
+            // 两条 FIFO 的弹出脉冲都是寄存的：脉冲那一拍队头还是刚做完 / 刚装走的条目，不能再用（!xx_ready）。
+            // 线路条目装进来当拍就弹出（与改前相同）；lb 条目做完才弹出（OUT_ACK / OUT_NAK 握手、最后一个 chunk 握手）。
+            OUT_IDLE: if (!response_out_ready && !lb_out_ready && (pick_line || lb_go)) begin
+                        response_out_ready <= pick_line;
+                        out_is_lb    <= !pick_line;
+                        out_last_lb  <= !pick_line;
+                        entry      <= out_src;
+                        out_path_mtu  <= pmtu_bytes(out_src.pmtu);
+                        out_protection_domain    <= out_src.pd;
+                        out_address    <= out_src.virtual_address;
+                        out_remaining   <= out_src.payload_length;
+                        out_psn   <= out_src.psn;
                         out_first <= 1'b1;
-                        out_state     <= response_out.is_read ? OUT_READ_CHUNK : OUT_ACK;
+                        out_state     <= out_src.is_read ? OUT_READ_CHUNK : OUT_ACK;
+                        // 恢复做了一半的 lb READ：entry 仍取 lb 队头（没弹出），进度取 lbp_*。
+                        if (!pick_line && lbp_valid) begin
+                            lbp_valid     <= 1'b0;
+                            out_address   <= lbp_address;
+                            out_remaining <= lbp_remaining;
+                            out_psn       <= lbp_psn;
+                            out_first     <= lbp_first;
+                        end
                     end
             OUT_ACK, OUT_NAK: begin
                         tx_job_valid        <= 1'b1;
@@ -1372,9 +1465,20 @@ module roce_resp
                         if (tx_job_valid && tx_job_ready) begin
                             tx_job_valid <= 1'b0;
                             out_state      <= OUT_IDLE;
+                            lb_out_ready   <= out_is_lb;          // lb 条目做完才弹出
                         end
                     end
-            OUT_READ_CHUNK:  begin
+            OUT_READ_CHUNK:  if (out_is_lb && lb_hold) begin
+                        // 环回信用不够，这个 chunk 先不出。线路 FIFO 有回包就存下进度、先去服务线路（不 HOL）。
+                        if (response_out_valid) begin
+                            lbp_valid     <= 1'b1;
+                            lbp_address   <= out_address;
+                            lbp_remaining <= out_remaining;
+                            lbp_psn       <= out_psn;
+                            lbp_first     <= out_first;
+                            out_state     <= OUT_IDLE;
+                        end
+                    end else begin
                         out_chunk_length <= (out_remaining > {19'd0, out_path_mtu}) ? out_path_mtu : out_remaining[12:0];
                         out_last_chunk <= (out_remaining <= {19'd0, out_path_mtu});
                         out_physical_address0  <= '0;
@@ -1410,6 +1514,7 @@ module roce_resp
                             out_psn    <= out_psn + 24'd1;
                             out_first  <= 1'b0;
                             out_state      <= out_last_chunk ? OUT_IDLE : OUT_READ_CHUNK;
+                            lb_out_ready   <= out_last_chunk && out_is_lb;   // lb 条目做完才弹出
                         end
                     end
             default: out_state <= OUT_IDLE;

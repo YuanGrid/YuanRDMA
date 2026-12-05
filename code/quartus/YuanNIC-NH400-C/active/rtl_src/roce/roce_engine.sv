@@ -86,7 +86,8 @@ module roce_engine
     //   egress_gate    CTRL.EGRESS_GATE（mac 域）
     input  wire  [8:0]            rx_pfc,
     input  wire                   pfc_gate_enable,
-    // 本机环回准入：环回 FIFO 过 XOFF 水位（core 域，roce_loopback 已同步）——只交给 roce_req 挡本机目的 QP 的派发
+    // 本机环回准入：环回 FIFO 过 XOFF 水位（core 域，roce_loopback 已同步）——交给 roce_req 挡本机目的 QP 的派发，
+    // 也交给 roce_resp 挡本机目的的 READ 响应（逐 chunk）
     input  wire                   lb_xoff,
     input  wire                   resp_gate,
     input  wire  [8:0]            pause_mac,
@@ -652,6 +653,7 @@ module roce_engine
     // S4：LANE_ID 让每个实例只持有自己 1/4 的每 QP 阵列（应答方 32 项而不是 128 项）
     roce_resp #(.LANE_ID(LANE_ID), .RX_DW(RX_DW)) u_resp (
         .clk(core_clk), .rst(rst_resp), .local_ip(local_ip), .qp_context_o(resp_qp_context),
+        .local_mac(local_mac), .lb_xoff(lb_xoff),      // 本机环回 READ 响应的环回信用
         .qpc_rd_addr(qpc_rdp_addr[2*16 +: 16]), .qpc_rd_data(qpc_rdp_data[2*509 +: 509]),
         .qpc_rd_addr_q(qpc_rdp_addr_q[2*16 +: 16]), .qpc_rd_fresh(qpc_rdp_fresh[2]),
         .qpc_last_write(qpc_last_write), .qp_state_i(qp_state_flat),

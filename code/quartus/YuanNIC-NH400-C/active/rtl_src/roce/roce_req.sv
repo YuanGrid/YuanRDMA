@@ -9,6 +9,8 @@
 //    RNR NAK 等 RNR 定时器到期后重发。重试次数耗尽 -> 错误 CQE，QP 置 ERR（retry_count 语义同 IBTA / mlx5 QPC）。
 //  - 本机环回准入（LB_ADMIT）：环回 FIFO 过 XOFF 水位时，目的是本机的 QP 不派发新请求包（与 PFC 同一道闸），
 //    XON 后放行；ACK / NAK / READ RESP 由 roce_resp 出，不经这道闸（不会形成依赖环）。
+//    READ 的响应由应答方 roce_resp 按环回信用逐 chunk 门控；这里另给本 lane 本机目的 QP 的在途 READ 总数封顶（LB_RD_LANE_MAX），
+//    让应答方排队的 READ 条目装得下；本机目的 QP 不走下面的 ADP 短超时档（LB_NO_ADP）。
 //  - ADP 自适应短超时（CSR REG_ADP）：每 QP 一个超时档 lvl（4.096 µs × 2^lvl），重传定时器按 min(lvl, QP ack_timeout) 到期；
 //    进展（retry_left 回满的三处）回到最小档，连续超时每次升 STEP 档、封顶 ack_timeout。短超时不扣 retry，只有升到 ack_timeout
 //    的那一次扣 1 次（累计约 1 个 Ttr），所以对端永不应答时报 RETRY_EXC 的时刻与关掉 ADP 时相同（retry_count 语义不变）。
@@ -39,7 +41,19 @@ module roce_req
     // LB_ADMIT：本机环回准入。lb_xoff（环回 FIFO 过 XOFF 水位，roce_loopback 已同步到 core 域）为 1 时，
     // 目的是本机（QPC 的 dmac / dip 等于本机 MAC / IP）的 QP 不派发新请求包，与 PFC 同一道闸（tx_pfc_blocked_q）。
     // 0 = 改前行为（只靠环回 FIFO 满则丢），只给台子做阴性对照。
-    parameter bit LB_ADMIT = 1'b1
+    parameter bit LB_ADMIT = 1'b1,
+    // LB_RD_LANE_MAX：本 lane 目的是本机的 QP（qp_lb_q）在途 READ 总数上限。应答方把本机目的的 READ 响应按环回信用逐 chunk
+    // 挡住，READ 条目在应答方的 lb FIFO（roce_resp LB_FIFO_DEPTH = 128 条）里排队；不封顶时 16 QP × 每 QP 16 个在途 = 256 条，
+    // 应答 QP 集中在一个 lane 时会把 lb FIFO 塞满、走逃生（丢帧）。4 个请求 lane 各 ≤ 16，最坏全打到同一个应答 lane 也只有 64 条，
+    // 留一半给 ACK / NAK。单 QP 与改前相同（max_rd 16）。
+    // 0 = 不封顶（改前行为），只给台子做阴性对照。
+    parameter int LB_RD_LANE_MAX = 16,
+    // LB_NO_ADP：目的是本机的 QP（qp_lb_q）不走 ADP 短超时档，定时器只按 QP ack_timeout 到期。
+    // 环回 READ 响应按环回信用门控后，应答 lane 里多个 QP 的 READ 条目按 FIFO 一个做完再做下一个，某 QP 两次进展间隔
+    // ≈ 同 lane 排在前面的 READ 字节 / 落地速率（板上 16 QP × 1 MiB 约 0.4 ms），大于 ADP 最小档（262 µs）→ 没丢帧也短超时、
+    // go-back-N 重发 READ、应答方重做。环回已无损（请求派发的环回准入 + READ 响应的环回信用），短超时没有可加速恢复的丢包。线路 QP 不受影响。
+    // 0 = 本机目的 QP 也走 ADP（加本参数前的行为），只给台子做阴性对照。
+    parameter bit LB_NO_ADP = 1'b1
 )(
     input  wire                    clk,
     input  wire                    rst,
@@ -790,13 +804,16 @@ module roce_req
     reg  [4:0]  qp_adp_lvl [LANE_QPS];
     reg  [4:0]  qp_rto_exp [LANE_QPS];
     wire [LANE_QPS*5-1:0] tmo_clamped_v;      // 每 QP 的 Q（gen_timer 里由 qp_timeout_i 钳位得出）
+    //   LB_NO_ADP：本机目的 QP（qp_lb_q，寄存器，赋值在下面 LB_ADMIT 段）不取 ADP 档，有效指数恒为 Q。
+    //   D 端只多一个寄存器输入（进 EN 与比较结果的那个与门），不加级；qp_lb_q 只在主机写 QPC 时变，晚一拍无影响。
+    reg  [LANE_QPS-1:0] qp_lb_q;
     always @(posedge clk) begin
         adp_en_q   <= adp_enable;
         adp_min_q  <= (adp_min_exp == 5'd0) ? 5'd1 : adp_min_exp;     // 0 档 = 下一个 tick 就到期（0～4 µs），不允许
         adp_step_q <= (adp_step == 2'd0) ? 2'd1 : adp_step;
         for (int lq = 0; lq < LANE_QPS; lq++)
-            qp_rto_exp[lq] <= (adp_en_q && (qp_adp_lvl[lq] < tmo_clamped_v[lq*5 +: 5])) ? qp_adp_lvl[lq]
-                                                                                       : tmo_clamped_v[lq*5 +: 5];
+            qp_rto_exp[lq] <= (adp_en_q && !(LB_NO_ADP && qp_lb_q[lq]) && (qp_adp_lvl[lq] < tmo_clamped_v[lq*5 +: 5]))
+                              ? qp_adp_lvl[lq] : tmo_clamped_v[lq*5 +: 5];
     end
     always @(posedge clk) begin
         tick_divider <= (rst || tick_divider == 12'(TICK_CYCLES - 1)) ? 12'd0 : tick_divider + 12'd1;
@@ -886,7 +903,7 @@ module roce_req
     reg                 lb_match_q;
     reg                 lb_xoff_q;
     reg  [LANE_QPS-1:0] lb_chg_d;
-    reg  [LANE_QPS-1:0] qp_lb_q;
+    // qp_lb_q 的声明在上面 ADP 段（LB_NO_ADP 要用）
     always @(posedge clk) begin
         lb_match_q <= (qpc_dmac(qpc_last_write) == local_mac) && (qpc_dip(qpc_last_write) == local_ip);
         lb_xoff_q  <= LB_ADMIT && lb_xoff;
@@ -895,6 +912,31 @@ module roce_req
             if (rst)               qp_lb_q[lq] <= 1'b0;
             else if (lb_chg_d[lq]) qp_lb_q[lq] <= lb_match_q;
         end
+    end
+    // 本 lane 本机目的 QP 的在途 READ 总数（LB_RD_LANE_MAX 用）：Σ qp_lb_q[lq] ? qp_reads_outstanding[lq] : 0，
+    //   三级加法树各级寄存（32 → 16 个 6 位 → 4 个 8 位 → 10 位），再与常量比较寄存成 lbrd_full_q。
+    //   不另记信用：直接由每 QP 的 qp_reads_outstanding 现加——它在 READ 发出（+1）、READ 响应收完（−1）、go-back-N / 续读
+    //   重发（清 0 后逐个再加）、超时、QP 状态变化 / 出错（清 0）时都已由现有逻辑维护，所以不会泄漏、也不会重复归还。
+    //   时序：qp_reads_outstanding 在 WRITE_BACK 那一沿（E0）写入 → E1 进 lbrd_s1 → E2 进 lbrd_s2 → E3 进 lbrd_full_q（末级 4 个 8 位相加
+    //   + 与常量比较，两级加法 + 2 级 LUT）。READ 发完必经 WRITE_BACK → IDLE → LOAD → TX_ADDRESS，下一个 READ 最早在 E3 之后的
+    //   COMPUTE 拍判上限，看到的已经含刚发出的那个，不会超。READ 请求是单包（packet_last），包间流水（tx_pipe_ok 要 !packet_last）
+    //   不会绕过 WRITE_BACK 连发两个 READ。
+    reg  [5:0]  lbrd_s1 [LANE_QPS/2];
+    reg  [7:0]  lbrd_s2 [LANE_QPS/8];
+    reg  [9:0]  lbrd_sum;
+    reg         lbrd_full_q;
+    always_comb begin
+        lbrd_sum = '0;
+        for (int j = 0; j < LANE_QPS/8; j++)
+            lbrd_sum = lbrd_sum + 10'(lbrd_s2[j]);
+    end
+    always @(posedge clk) begin
+        for (int i = 0; i < LANE_QPS/2; i++)
+            lbrd_s1[i] <= (qp_lb_q[2*i]   ? 6'(qp_reads_outstanding[2*i])   : 6'd0) +
+                          (qp_lb_q[2*i+1] ? 6'(qp_reads_outstanding[2*i+1]) : 6'd0);
+        for (int j = 0; j < LANE_QPS/8; j++)
+            lbrd_s2[j] <= 8'(lbrd_s1[4*j]) + 8'(lbrd_s1[4*j+1]) + 8'(lbrd_s1[4*j+2]) + 8'(lbrd_s1[4*j+3]);
+        lbrd_full_q <= !rst && (LB_RD_LANE_MAX != 0) && (lbrd_sum >= 10'(LB_RD_LANE_MAX));
     end
     always @(posedge clk) begin
         if (rst) tx_pfc_blocked_q <= '0;
@@ -943,6 +985,9 @@ module roce_req
     reg  [QP_LW-1:0] qp_lidx;
     // 全局号只在端口/编码边界出现一次：QPC 读口地址、tx_job、UD deth_src_qp、CQE、debug。
     wire [QP_W-1:0]  qp_index = {qp_lidx, LANE_IDX};
+    // 当前 QP 是不是本机目的（qp_lb_q 32 选 1 先寄存；qp_lidx 在 IDLE 定下、处理期间不变，COMPUTE 时早已稳定）
+    reg          qp_lb_cur;
+    always @(posedge clk) qp_lb_cur <= qp_lb_q[qp_lidx];
     reg  [511:0] qp_context;
     // S3：qp_context 仍是「本包处理期间不变」的 QPC 快照，装载分两段：
     //   REQ_LOAD 拍装 [2:0]（state，寄存器镜像，与原组合读同拍同值）并置 ctx_pending；
@@ -1480,8 +1525,9 @@ module roce_req
                     qp_set_error_l[qp_lidx] <= 1'b1;
                     cqe_return_state <= REQ_WRITE_BACK;
                     state   <= REQ_CQE;
-                end else if (!tx_started && wqe_is_read && reads_outstanding >= {1'b0, qpc_max_rd(qp_context)} + 5'd1) begin
-                    state <= REQ_WRITE_BACK;                                  // 在途 READ 已满
+                end else if (!tx_started && wqe_is_read && (reads_outstanding >= {1'b0, qpc_max_rd(qp_context)} + 5'd1 ||
+                                                            (qp_lb_cur && lbrd_full_q))) begin
+                    state <= REQ_WRITE_BACK;                                  // 在途 READ 已满（本机目的另受本 lane 总数上限）
                 end else begin
                     wqe_psn_start <= tx_started ? meta_psn_start : next_psn;
                     wqe_packet_count   <= tx_started ? meta_packet_count  : first_packet_count;
