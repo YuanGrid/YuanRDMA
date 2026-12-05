@@ -42,6 +42,8 @@ module roce_req
     // 目的是本机（QPC 的 dmac / dip 等于本机 MAC / IP）的 QP 不派发新请求包，与 PFC 同一道闸（tx_pfc_blocked_q）。
     // 0 = 改前行为（只靠环回 FIFO 满则丢），只给台子做阴性对照。
     parameter bit LB_ADMIT = 1'b1,
+    // RSP_FAST：READ 响应快路径（同一 READ 的按序 MIDDLE 跳过 WALK、命中两页缓存时也跳过翻译）。0 = 改前行为，只给台子做阴性对照。
+    parameter bit RSP_FAST = 1'b1,
     // LB_RD_LANE_MAX：本 lane 目的是本机的 QP（qp_lb_q）在途 READ 总数上限。应答方把本机目的的 READ 响应按环回信用逐 chunk
     // 挡住，READ 条目在应答方的 lb FIFO（roce_resp LB_FIFO_DEPTH = 128 条）里排队；不封顶时 16 QP × 每 QP 16 个在途 = 256 条，
     // 应答 QP 集中在一个 lane 时会把 lb FIFO 塞满、走逃生（丢帧）。4 个请求 lane 各 ≤ 16，最坏全打到同一个应答 lane 也只有 64 条，
@@ -1017,6 +1019,7 @@ module roce_req
     reg  [23:0]  meta_psn_end_q;        // 同上，起始 PSN + 包数（已在 WAIT2 算好）
     reg  [7:0]   nak_syndrome;
     reg          payload_consumed, handling_rx;
+    reg          rsp_done_sent;          // 本轮的 done 已在 REQ_RESP_FINISH 给过（WRITE_BACK 不再给）
     // 工作副本
     reg  [15:0]  tx_index, unacked_index;
     reg  [23:0]  next_psn, unacked_psn;
@@ -1315,6 +1318,93 @@ module roce_req
     // 填缓存时：同一 WQE 的范围校验结果沿用，换了 WQE 就要重新校验。
     wire             xc_same_wqe = xc_valid && (xc_qp == qp_lidx) && (xc_index == tx_index);
 
+    // ------------------------------------------------------------ READ 响应快路径
+    // 问题（板上 B0141 单 QP client read_bw 93.06 Gb/s = 250 MHz 下 22.0 拍 / 响应包；定向台子 test/sim/req_rx_resp_pipeline
+    //   复现 20.85 拍）：每个 READ 响应都走完整的慢路径 IDLE ×2 → LOAD → RX_CLASSIFY → WALK_START / WAIT1 / WAIT2 / DECIDE
+    //   （读 WQE 与 meta 环，算本包目的 VA）→ RESP_TRANSLATE + TRANSLATE_WAIT（lkey 翻译，板上约 6.8 拍）→ WRITE_REQUEST ×2
+    //   → WRITE_DATA ×4 → FINISH → WRITE_BACK。同一个 READ 的续包目的地址线性推进、WQE 不变，WALK 与翻译是重复劳动。
+    // 做法（每 lane 一项，记「正在收响应的那个 READ」）：
+    //   * 慢路径收到某 READ 的一个按序响应、且后面至少还有一个中间包时填项：{QP, WQE 序号, PSN 起止, 下一包 PSN / VA, lkey,
+    //     MTU, 本包翻译给出的第 0 / 1 页物理基址}。换 WQE 填项时（只在 WQE 的首包或项空时接管）补一次「末字节」翻译
+    //     （VA = local + length − 1，长度 1，LOCAL_WRITE），校验 WQE 终点也在 MR 内——MR 虚拟区间连续，两端都在则整段都在，
+    //     之后命中的包都落在已校验区间内（与发送页缓存 xc_* 同一论证）。末字节越界只是不开快路径（rc_range_ok = 0），
+    //     不报错：逐包慢路径会在真正越界的那个包上报 LOC_PROT_ERR，语义与改前逐位相同。
+    //   * 快路径（RX_CLASSIFY 直接到 RESP_WRITE_REQUEST，且 DMA 写请求在 RX_CLASSIFY 就拉起）：本包是该 READ 的下一个按序
+    //     MIDDLE、长度 = MTU、不是最后一包、目的 VA 落在缓存的两页内（第 1 页项要求不跨页）。
+    //   * 中路径（RX_CLASSIFY 直接到 RESP_TRANSLATE）：同上但页没命中——跳过 WALK，只做一次翻译，翻译结果重填两页。
+    //   * 其余（首包、末包、乱序、重复、recovering、长度不是 MTU、不是 MIDDLE …）照旧走慢路径，行为逐位不变。
+    //   * 一致性：命中要求每 QP 阵列里该 QP 的 unacked_index / unacked_psn 正好等于项里记的 WQE 序号 / 下一包 PSN、
+    //     不在 recovering、无 local_error、该 WQE 已发出（tx_index ≠ 序号）。这一判定（rc_coh_q）按项里的 QP 号读阵列、
+    //     每拍寄存，不经过 qp_lidx 的选路；阵列只在 REQ_WRITE_BACK 与主机改状态时变：WRITE_BACK 沿写入 → 至少经过 REQ_IDLE、
+    //     REQ_LOAD 两拍才到下一包的 RX_CLASSIFY（RX_CLASSIFY 的仿真断言逐次与现算值核对）；
+    //     主机改状态那一拍同时作废本项（xc_inval），不会用到清零前的寄存值。
+    //   * 作废：复位、MPT 表写、任何 QP 状态变化（同 xc_inval）、REQ_RESTART、翻译出错、该 READ 收完最后一包。
+    //     作废时在途的翻译（rc_xlat_stale）不填项，作废之后第一次新发出的翻译才能填（MPT 表写之后不再沿用旧映射）。
+    //   * 包间不做前视：u_req 与 disp 之间隔着 roce_engine 的透传 skid（空时 route_header_ready[1] 恒 1），disp 给 port 1
+    //     提前 valid 会让 skid 先存下这个头、disp 却没握手，u_req 取走后 skid 又把同一个头存一遍（重复处理）。
+    //     disp 在 done 之后的下一拍才握手、u_req 同拍在 REQ_IDLE 接，每包 WRITE_BACK + IDLE 各 1 拍。
+    //   * FINISH 对「本包正是项里的下一包」的情形（不论走的哪条路）把下一包 PSN +1、VA + MTU。
+    // RSP_FAST = 0：不填项、不命中，等于改前（台子做阴性对照用）。
+    reg              rc_valid, rc_range_ok, rc_endchk;
+    // 作废之后、下一次 REQ_RESP_TRANSLATE 发出之前在途的那次翻译是作废前的结果：本包照用（与改前同语义），
+    // 但不能拿它填项（否则 MPT 表写之后同一 READ 的后续包还在用旧映射）。复位 / 作废置 1，RESP_TRANSLATE 发出时清。
+    reg              rc_xlat_stale;
+    reg  [QP_LW-1:0] rc_qp;
+    reg  [15:0]      rc_index;                // WQE 序号（unacked_index）
+    reg  [23:0]      rc_psn_end;              // WQE 的结束 PSN（起点 + 包数）
+    reg  [23:0]      rc_psn_start;
+    reg  [23:0]      rc_psn_next;             // 下一个期望的响应 PSN
+    reg  [63:0]      rc_va_next;              // 下一包的目的 VA = local + (rc_psn_next − 起点) × MTU
+    reg  [31:0]      rc_lkey, rc_len;
+    reg  [12:0]      rc_mtu;
+    reg  [51:0]      rc_page_va;              // 第 0 页项的虚拟页号
+    reg  [51:0]      rc_page_va_p1;           // rc_page_va + 1（每拍跟着算，用的时候早已稳定）
+    reg  [51:0]      rc_pa0, rc_pa1;          // 第 0 / 1 页物理基址
+    // 每拍寄存的判定（只看寄存器，RX_CLASSIFY 只读这几个触发器）
+    reg              rc_pg0_q, rc_pg1_q;      // 下一包落在第 0 页（可跨进第 1 页）/ 第 1 页且不跨页
+    reg              rc_nl_q;                 // 下一包不是 WQE 的最后一包
+    reg              rc_coh_q;                // 每 QP 阵列与项一致（见上）
+    reg              fp_hdr_q;                // REQ_LOAD 算好：本包头与项吻合（QP、PSN、MIDDLE、长度 = MTU、头合法）
+    reg              rc_tag_q;                // REQ_RESP_WRITE_DATA 算好：本包正是项里的下一包（FINISH 推进项）
+    reg              rc_same_q, rc_take_q, rc_multi_q;   // REQ_RESP_TRANSLATE 算好（慢路径填项用）
+    reg              rc_fast_rd;              // 本轮走的是快 / 中路径（只给仿真断言与调试）
+    reg  [23:0]      rc_psn_inc_q;            // rc_psn_next + 1（每拍跟着算，快 / 中路径在 RX_CLASSIFY 一次推进项用）
+    reg  [63:0]      rc_va_inc_q;             // rc_va_next + MTU
+    always @(posedge clk) begin
+        rc_psn_inc_q  <= rc_psn_next + 24'd1;
+        rc_va_inc_q   <= rc_va_next + {51'd0, rc_mtu};
+        rc_page_va_p1 <= rc_page_va + 52'd1;
+        rc_pg0_q <= (rc_va_next[63:12] == rc_page_va);
+        rc_pg1_q <= (rc_va_next[63:12] == rc_page_va_p1) && ({1'b0, rc_va_next[11:0]} + rc_mtu <= 13'd4096);
+        rc_nl_q  <= (rc_psn_next + 24'd1 != rc_psn_end);
+        rc_coh_q <= (qp_unacked_index[rc_qp] == rc_index) && (qp_unacked_psn[rc_qp] == rc_psn_next) &&
+                    !qp_recovering[rc_qp] && !qp_local_error[rc_qp] && (qp_tx_index[rc_qp] != rc_index);
+    end
+    wire rc_hit_base = RSP_FAST && rc_valid && rc_range_ok && fp_hdr_q && rc_coh_q && rc_nl_q;
+    // synthesis translate_off
+    // 仿真核对：命中那拍所有「寄存的判定」与现算一致，且命中的包确实就是 WALK 会走到「按序 READ 响应」分支的那一个；
+    // 项里的 VA 与「WQE 本地地址 + (PSN − 起点) × MTU」一致（rc_local_sim 是填项时的 WQE 本地地址，只在仿真里存）。
+    reg [63:0] rc_local_sim;
+    always @(posedge clk) begin
+        if (!rst && (state == REQ_RESP_TRANSLATE_WAIT) && translate_response && !rc_endchk && !rc_fast_rd)
+            rc_local_sim <= wqe_local_address;
+        if (!rst && state == REQ_RX_CLASSIFY && rc_hit_base && !(header.bad || !header.qp_valid || qpc_state(qp_context) != QPS_RTS)) begin
+            if (rc_pg0_q != (rc_va_next[63:12] == rc_page_va) ||
+                rc_pg1_q != ((rc_va_next[63:12] == rc_page_va + 52'd1) && ({1'b0, rc_va_next[11:0]} + rc_mtu <= 13'd4096)) ||
+                rc_nl_q  != (rc_psn_next + 24'd1 != rc_psn_end))
+                $fatal(1, "roce_req 快路径：RX_CLASSIFY 那拍寄存的页 / 末包判定与现算不一致");
+            if (header.psn != unacked_psn || rc_index != unacked_index || recovering || local_error ||
+                tx_index == unacked_index || rc_qp != qp_lidx || header.opcode != OP_READ_RESP_MID ||
+                header.payload_length != path_mtu)
+                $fatal(1, "roce_req 快路径：快路径命中了不该命中的包（psn %0h/%0h idx %0d/%0d rec %0d err %0d tx %0d）",
+                       header.psn, unacked_psn, rc_index, unacked_index, recovering, local_error, tx_index);
+            if (rc_va_next != rc_local_sim + ({40'd0, 24'(header.psn - rc_psn_start)} << path_mtu_shift))
+                $fatal(1, "roce_req 快路径：项里的 VA 0x%0h 与 local + (psn − 起点) × MTU = 0x%0h 不一致", rc_va_next,
+                       rc_local_sim + ({40'd0, 24'(header.psn - rc_psn_start)} << path_mtu_shift));
+        end
+    end
+    // synthesis translate_on
+
     // ------------------------------------------------------------ 处理中被主机改状态
     // 主状态机从 REQ_LOAD 读出某 QP 的每 QP 状态到工作副本，到 REQ_WRITE_BACK 再写回。期间主机若改了这个
     //   QP 的状态（destroy_qp / modify_qp 写 QPC，qp_state_change 打一拍、每 QP 状态清零），改前的写回会把
@@ -1394,6 +1484,8 @@ module roce_req
             cqe_valid  <= 1'b0;
             dma_write_request_valid <= 1'b0;
             xc_endchk   <= 1'b0;
+            rc_endchk   <= 1'b0;          // 只在复位清（作废不能清它，见文件下方「作废」）
+            rsp_done_sent <= 1'b0;
             // 每 QP 状态必须在这里清，不能只靠 qp_state_change。
             // qp_state_change 只在主机写 QPC 且状态**发生变化**时打一拍；kill -9 之后
             // 新进程重建 QP 时 roce_tbl 的 qp_state_store 已被复位成 RESET，主机再写
@@ -1466,6 +1558,12 @@ module roce_req
                 adp_lvl     <= qp_adp_lvl[qp_lidx];
                 adp_rto     <= qp_rto_exp[qp_lidx];
                 rsp_back_q  <= 1'b0;                     // 只有 REQ_RX_CLASSIFY 的 READ 响应会置它（超时 / RNR 到期不经过那里）
+                // 本包头与快路径项是否吻合（header / qp_lidx 在 IDLE 已寄存，rc_* 在 FINISH / TRANSLATE_WAIT 之后不再变）
+                fp_hdr_q    <= (dispatch_reason == 2'd1) && (rc_qp == qp_lidx) && (header.psn == rc_psn_next) &&
+                               (header.opcode == OP_READ_RESP_MID) && (header.payload_length == rc_mtu) &&
+                               !header.bad && header.qp_valid;
+                rc_tag_q    <= 1'b0;
+                rc_fast_rd  <= 1'b0;
                 handling_rx  <= (dispatch_reason == 2'd1);
                 payload_consumed <= (dispatch_reason != 2'd1) || (header.payload_length == 13'd0);
                 case (dispatch_reason)
@@ -1719,7 +1817,42 @@ module roce_req
                     if (rx_event_kind == EVENT_ACK) event_rx_ack <= 1'b1;
                     else if (rx_event_kind == EVENT_RNR_NAK) event_rx_rnr <= 1'b1;
                     else if (rx_event_kind != EVENT_READ_RESPONSE) event_rx_nak <= 1'b1;
-                    state <= REQ_WALK_START;
+                    // READ 响应快 / 中路径（见「READ 响应快路径」）。命中只看寄存器：rc_hit_base（LOAD 与每拍寄存的判定）、
+                    //   两个页命中位；rc_hit_base 已含「MIDDLE、PSN = 下一包 = unacked_psn、WQE = 队头」，
+                    //   所以 WALK 会走到的必然是 DECIDE 的「按序 READ 响应 → 翻译」分支，这里直接接上，跳过 WALK。
+                    if (rc_hit_base && (rc_pg0_q || rc_pg1_q)) begin
+                        // 快路径：地址由两页缓存拼出，DMA 写请求本拍就拉起（RESP_WRITE_REQUEST 第一拍即可握手）
+                        physical_address0         <= {rc_pg0_q ? rc_pa0 : rc_pa1, rc_va_next[11:0]};
+                        physical_page1            <= {rc_pa1, 12'd0};          // 只有第 0 页项会用到（包跨进第 1 页）
+                        dma_write_request_valid   <= 1'b1;
+                        dma_write_request_address <= {rc_pg0_q ? rc_pa0 : rc_pa1, rc_va_next[11:0]};
+                        dma_write_request_page1   <= {rc_pa1, 12'd0};
+                        dma_write_request_length  <= header.payload_length;
+                        meta_psn_start_q <= rc_psn_start;
+                        meta_psn_end_q   <= rc_psn_end;
+                        rc_fast_rd       <= 1'b1;
+                        rc_psn_next      <= rc_psn_inc_q;      // 项推进到下一包（本包不是末包，见 rc_nl_q）
+                        rc_va_next       <= rc_va_inc_q;
+                        state <= REQ_RESP_WRITE_REQUEST;
+                    end else if (rc_hit_base) begin
+                        // 中路径：页没命中，跳过 WALK、只翻译本包（结果在 TRANSLATE_WAIT 重填两页）
+                        translate_key             <= rc_lkey;
+                        translate_virtual_address <= rc_va_next;
+                        translate_length          <= header.payload_length;
+                        translate_access          <= ACC_LOCAL_WRITE;
+                        meta_psn_start_q <= rc_psn_start;
+                        meta_psn_end_q   <= rc_psn_end;
+                        // 翻译出错时的 CQE 字段（慢路径由 DECIDE 填）
+                        cqe_opcode    <= WC_RDMA_READ;
+                        cqe_length    <= rc_len;
+                        cqe_wqe_index <= unacked_index;
+                        cqe_signaled  <= 1'b1;
+                        rc_fast_rd       <= 1'b1;
+                        rc_psn_next      <= rc_psn_inc_q;      // 翻译用的是推进前的 rc_va_next（同沿非阻塞）
+                        rc_va_next       <= rc_va_inc_q;
+                        state <= REQ_RESP_TRANSLATE;
+                    end else
+                        state <= REQ_WALK_START;
                 end
             end
             // ---------------- 从队头依次退休
@@ -1882,6 +2015,7 @@ module roce_req
             end
             // ---------------- go-back-N：从队头 WQE 内的 PSN retire_psn 重发（READ 从 unacked_psn 续读）
             REQ_RESTART: begin
+                rc_valid   <= 1'b0;                     // go-back-N 后快路径项作废，等下一次慢路径重填
                 recovering <= 1'b1;
                 tx_index   <= unacked_index;
                 ack_counter <= 6'd0;
@@ -1914,17 +2048,78 @@ module roce_req
                 state <= REQ_WRITE_BACK;
             end
             // ---------------- READ RESP 数据写回本地 MR
-            REQ_RESP_TRANSLATE:  if (translate_ready) state <= REQ_RESP_TRANSLATE_WAIT;
+            REQ_RESP_TRANSLATE:  begin
+                       // 慢路径填项的判定先寄存（TRANSLATE_WAIT 只读寄存器）：
+                       //   rc_same_q  项里就是这个 WQE、且末字节已校验过 → 只刷新，不再校验；
+                       //   rc_take_q  项空，或本包是 WQE 的首包 → 可以接管（换 WQE 要补末字节校验）；
+                       //   rc_multi_q 本包之后至少还有一个中间包（end − psn ≥ 3），否则填了也命中不了。
+                       rc_same_q  <= rc_valid && rc_range_ok && (rc_qp == qp_lidx) && (rc_index == unacked_index);
+                       rc_take_q  <= !rc_valid || (retire_psn == meta_psn_start_q);
+                       rc_multi_q <= (24'(meta_psn_end_q - retire_psn) > 24'd2);
+                       if (translate_ready) begin
+                           state         <= REQ_RESP_TRANSLATE_WAIT;
+                           rc_xlat_stale <= 1'b0;          // 同拍作废时块末尾再置 1（作废优先）
+                       end
+                   end
             REQ_RESP_TRANSLATE_WAIT: if (translate_response) begin
+                       if (rc_endchk) begin
+                           // 末字节校验的结果不是本包地址，不覆盖 physical_address0 / page1（本包地址是上一次翻译填的）；
+                           // 越界只是不开快路径，不报错——逐包慢路径会在真正越界的那个包上报 LOC_PROT_ERR。
+                           rc_endchk <= 1'b0;
+                           if (!translate_error) rc_range_ok <= 1'b1;
+                           state <= REQ_RESP_WRITE_REQUEST;
+                       end else begin
                        physical_address0 <= translate_physical_address0;
                        physical_page1 <= translate_physical_page1;
                        if (translate_error) begin
+                           rc_valid <= 1'b0;
                            cqe_status <= WCS_LOC_PROT_ERR; cqe_signaled <= 1'b1; local_error <= 1'b1;
                            qp_set_error_l[qp_lidx] <= 1'b1; cqe_return_state <= REQ_DRAIN; state <= REQ_CQE;
+                       end else if (RSP_FAST && rc_fast_rd) begin
+                           // 中路径：本包的真翻译结果重填两页（项的其余字段不变）
+                           rc_page_va <= translate_virtual_address[63:12];
+                           rc_pa0     <= translate_physical_address0[63:12];
+                           rc_pa1     <= translate_physical_page1[63:12];
+                           state <= REQ_RESP_WRITE_REQUEST;
+                       end else if (RSP_FAST && !rc_xlat_stale && rc_multi_q && (rc_same_q || rc_take_q)) begin
+                           // 慢路径填项：本包 = 项里的「下一包」，FINISH 收完本包后推进到下一包
+                           rc_valid     <= 1'b1;
+                           rc_qp        <= qp_lidx;
+                           rc_index     <= unacked_index;
+                           rc_psn_start <= meta_psn_start_q;
+                           rc_psn_end   <= meta_psn_end_q;
+                           rc_psn_next  <= retire_psn;
+                           rc_va_next   <= translate_virtual_address;
+                           rc_lkey      <= wqe_lkey;
+                           rc_len       <= wqe_length;
+                           rc_mtu       <= path_mtu;
+                           rc_page_va   <= translate_virtual_address[63:12];
+                           rc_pa0       <= translate_physical_address0[63:12];
+                           rc_pa1       <= translate_physical_page1[63:12];
+                           if (rc_same_q)
+                               state <= REQ_RESP_WRITE_REQUEST;
+                           else begin
+                               // 换了 WQE：先补一次末字节翻译（key / access / PD 不变），校验通过才开快路径
+                               rc_range_ok <= 1'b0;
+                               rc_endchk   <= 1'b1;
+                               translate_virtual_address <= wqe_local_address + {32'd0, wqe_length} - 64'd1;
+                               translate_length          <= 13'd1;
+                               state <= REQ_RESP_TRANSLATE;
+                           end
                        end else
                            state <= REQ_RESP_WRITE_REQUEST;
+                       end
                    end
             REQ_RESP_WRITE_REQUEST: begin
+                       // 快 / 中路径不进 REQ_RESP_FINISH：本包一定是按序、非末包、WQE 已发出且不在 recovering（rc_hit_base），
+                       // FINISH 里只剩这几项（与 FINISH 逐项相同；qp_context 在本态已装齐，重复赋同值无副作用）。
+                       if (rc_fast_rd) begin
+                           unacked_psn <= retire_psn + 24'd1;
+                           retry_left  <= qpc_retry(qp_context);
+                           recovering  <= 1'b0; rto_hold <= 1'b0;
+                           timer_restart[qp_lidx] <= 1'b1;
+                           adp_lvl     <= adp_min_q;
+                       end
                        dma_write_request_valid <= 1'b1;
                        dma_write_request_address  <= physical_address0;
                        dma_write_request_page1 <= physical_page1;
@@ -1935,12 +2130,33 @@ module roce_req
                            payload_forward <= 1'b1;
                        end
                    end
-            REQ_RESP_WRITE_DATA: if (rx_payload_valid && dma_write_ready && rx_payload_last) begin
+            REQ_RESP_WRITE_DATA: begin
+                   // 本包是不是项里的「下一包」（不论走的哪条路），FINISH 据此推进项（这几个寄存器在本态内不变）
+                   rc_tag_q <= !rc_fast_rd && rc_valid && (rc_qp == qp_lidx) && (rc_index == unacked_index) && (rc_psn_next == retire_psn);
+                   if (rx_payload_valid && dma_write_ready && rx_payload_last) begin
                        payload_consumed <= 1'b1;
-                       state       <= REQ_RESP_FINISH;
                        payload_forward <= 1'b0;
+                       if (rc_fast_rd) begin
+                           // 快 / 中路径：FINISH 的事已在 WRITE_REQUEST 做完，末拍就放 disp、直接写回
+                           done          <= 1'b1;
+                           rsp_done_sent <= 1'b1;
+                           state         <= REQ_WRITE_BACK;
+                       end else
+                           state       <= REQ_RESP_FINISH;
+                   end
                    end
             REQ_RESP_FINISH: begin
+                // payload 已收完（WRITE_DATA 末拍或零长度），这里就放 disp 去取下一个头，省掉 WRITE_BACK 之后 IDLE 白等的一拍
+                // （原来 done 在 WRITE_BACK 才给）。WRITE_BACK 看 rsp_done_sent 不再重复给。
+                done          <= RSP_FAST && handling_rx;
+                rsp_done_sent <= RSP_FAST && handling_rx;
+                if (rc_tag_q) begin
+                    if (retire_psn + 24'd1 == meta_psn_end_q) rc_valid <= 1'b0;          // 收完最后一包
+                    else begin
+                        rc_psn_next <= retire_psn + 24'd1;
+                        rc_va_next  <= rc_va_next + {51'd0, rc_mtu};
+                    end
+                end
                 unacked_psn <= retire_psn + 24'd1;
                 retry_left <= qpc_retry(qp_context);
                 recovering <= 1'b0; rto_hold <= 1'b0;
@@ -2001,7 +2217,8 @@ module roce_req
                     // 每 QP 状态的写回在块末尾的循环里做（与主机改状态的清零逐项二选一，见 wb_go 的说明）。
                     // 本轮处理期间主机改过这个 QP 的状态 → 不写回（清零后的值保留）。
                     wb_go = !proc_abort_q;
-                    done <= handling_rx;
+                    done <= handling_rx && !rsp_done_sent;     // FINISH 已经给过的不再给
+                    rsp_done_sent <= 1'b0;
                     state   <= REQ_IDLE;
                 end
             end
@@ -2039,6 +2256,14 @@ module roce_req
         if (rst || xc_inval) begin
             xc_valid    <= 1'b0;
             xc_range_ok <= 1'b0;
+        end
+        // READ 响应快路径项作废：判据同发送页缓存（MPT 表写 / 任何 QP 状态变化），作废优先于同拍的填项。
+        // rc_endchk 不在这里清：末字节校验在途时清掉它，TRANSLATE_WAIT 会把校验结果当成本包地址写进 physical_address0。
+        // 校验回来后置 rc_range_ok 也无害——命中先要 rc_valid，而下一次填项（接管）会先把 rc_range_ok 清掉。
+        if (rst || xc_inval) begin
+            rc_valid      <= 1'b0;
+            rc_range_ok   <= 1'b0;
+            rc_xlat_stale <= 1'b1;
         end
     end
     assign debug_state = {tx_offset, 18'd0, ack_counter, unacked_psn, next_psn, 4'(qp_index),   // [23:20] 只 4 位
