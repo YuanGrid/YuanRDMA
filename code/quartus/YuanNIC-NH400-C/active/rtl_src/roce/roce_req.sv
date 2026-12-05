@@ -1538,10 +1538,11 @@ module roce_req
     end
     // 仿真核对：命中那拍所有「寄存的判定」与现算一致，且命中的包确实就是 WALK 会走到「按序 READ 响应」分支的那一个；
     // 项里的 VA 与「WQE 本地地址 + (PSN − 起点) × MTU」一致（rc_local_sim 是填项时的 WQE 本地地址，只在仿真里存）。
-    reg [63:0] rc_local_sim;
+    // 按 QP 各存一份：同一 lane 有多个 READ 请求方 QP 时，别的 QP 走慢路径翻译不能覆盖项所属 QP 的参照值。
+    reg [63:0] rc_local_sim [LANE_QPS];
     always @(posedge clk) begin
         if (!rst && (state == REQ_RESP_TRANSLATE_WAIT) && translate_response && !rc_endchk && !rc_fast_rd)
-            rc_local_sim <= wqe_local_address;
+            rc_local_sim[qp_lidx] <= wqe_local_address;
         if (!rst && state == REQ_RX_CLASSIFY && rc_hit_base && !(header.bad || !header.qp_valid || qpc_state(qp_context) != QPS_RTS)) begin
             if (rc_pg0_q != (rc_va_next[63:12] == rc_page_va) ||
                 rc_pg1_q != ((rc_va_next[63:12] == rc_page_va + 52'd1) && ({1'b0, rc_va_next[11:0]} + rc_mtu <= 13'd4096)) ||
@@ -1552,9 +1553,9 @@ module roce_req
                 header.payload_length != path_mtu)
                 $fatal(1, "roce_req 快路径：快路径命中了不该命中的包（psn %0h/%0h idx %0d/%0d rec %0d err %0d tx %0d）",
                        header.psn, unacked_psn, rc_index, unacked_index, recovering, local_error, tx_index);
-            if (rc_va_next != rc_local_sim + ({40'd0, 24'(header.psn - rc_psn_start)} << path_mtu_shift))
+            if (rc_va_next != rc_local_sim[rc_qp] + ({40'd0, 24'(header.psn - rc_psn_start)} << path_mtu_shift))
                 $fatal(1, "roce_req 快路径：项里的 VA 0x%0h 与 local + (psn − 起点) × MTU = 0x%0h 不一致", rc_va_next,
-                       rc_local_sim + ({40'd0, 24'(header.psn - rc_psn_start)} << path_mtu_shift));
+                       rc_local_sim[rc_qp] + ({40'd0, 24'(header.psn - rc_psn_start)} << path_mtu_shift));
         end
     end
     // synthesis translate_on
