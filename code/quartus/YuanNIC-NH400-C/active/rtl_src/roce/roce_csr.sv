@@ -32,6 +32,14 @@ module roce_csr
     output reg                  adp_enable,
     output reg   [4:0]          adp_min_exp,
     output reg   [1:0]          adp_step,
+    output reg   [1:0]          adp_dec_mode,   // REG_ADP[21:20]
+    output reg   [1:0]          adp_init_span,  // REG_ADP[25:24]
+    output reg                  adp_lb_no_adp,  // REG_ADP[1]
+    // REG_ACK_TMO_MIN[4:0]（ack timeout 下限指数，0 = 关）：同样再打一拍
+    output reg   [4:0]          ack_tmo_min,
+    // REG_DBG_RX_DROP（收方向按类型丢 ACK / NAK 的调试开关）：同样再打一拍
+    output reg   [2:0]          dbg_rx_drop_type,
+    output reg   [15:0]         dbg_rx_drop_rate,
     output reg                  soft_rst,       // 单拍
     output reg   [47:0]         local_mac,      // [7:0] 为线上第 0 字节
     output reg   [31:0]         local_ip,       // [7:0] 为线上第 0 字节
@@ -128,11 +136,18 @@ module roce_csr
     // 写 CTRL 后晚一拍生效，读回仍读存储位，软件不可见。
     reg         pfc_gate_cfg;
     reg         lb_dis_cfg;                  // REG_CTRL[3] 的存储位
-    // REG_ADP 的存储位（复位 EN=1、MIN_EXP=6、STEP=1，对齐 CX7 默认开 ADP；MIN 取值见 roce_pkg）。对外副本同 pfc_gate_enable 再打一拍：
-    // 准静态配置，roce_req 里还会再寄存一拍，写后晚两拍生效，读回读存储位。
+    // REG_ADP 的存储位（复位 EN=1、MIN_EXP=10、STEP=1、DEC_MODE=3、INIT_SPAN=3 = CX7 实测默认；取值见 roce_pkg）。
+    // 对外副本同 pfc_gate_enable 再打一拍：准静态配置，roce_req 里还会再寄存一拍，写后晚两拍生效，读回读存储位。
+    // REG_ACK_TMO_MIN 同样（复位 17 = CX7 min_ack_timeout_limit 默认开）。
     reg         adp_en_cfg;
     reg  [4:0]  adp_min_cfg;
     reg  [1:0]  adp_step_cfg;
+    reg  [1:0]  adp_dec_cfg;
+    reg  [1:0]  adp_span_cfg;
+    reg         adp_lbna_cfg;                    // REG_ADP[1] LB_NO_ADP（复位 1）
+    reg  [4:0]  ack_tmo_min_cfg;
+    reg  [2:0]  dbg_drop_type_cfg;
+    reg  [15:0] dbg_drop_rate_cfg;
     always @(posedge clk) begin
         if (!rst_n) pfc_gate_enable <= 1'b1;
         else        pfc_gate_enable <= pfc_gate_cfg;
@@ -141,6 +156,12 @@ module roce_csr
         adp_enable  <= adp_en_cfg;
         adp_min_exp <= adp_min_cfg;
         adp_step    <= adp_step_cfg;
+        adp_dec_mode  <= adp_dec_cfg;
+        adp_init_span <= adp_span_cfg;
+        adp_lb_no_adp <= adp_lbna_cfg;
+        ack_tmo_min   <= ack_tmo_min_cfg;
+        dbg_rx_drop_type <= dbg_drop_type_cfg;
+        dbg_rx_drop_rate <= dbg_drop_rate_cfg;
     end
 
     // synopsys translate_off
@@ -196,8 +217,14 @@ module roce_csr
             pfc_gate_cfg <= 1'b1;
             lb_dis_cfg  <= 1'b0;
             adp_en_cfg   <= 1'b1;
-            adp_min_cfg  <= 5'd6;
+            adp_min_cfg  <= 5'd10;
             adp_step_cfg <= 2'd1;
+            adp_dec_cfg  <= 2'd3;
+            adp_span_cfg <= 2'd3;
+            adp_lbna_cfg <= 1'b1;
+            ack_tmo_min_cfg <= 5'd17;
+            dbg_drop_type_cfg <= 3'd0;
+            dbg_drop_rate_cfg <= 16'd0;
             local_mac   <= 48'd0;
             local_ip    <= 32'd0;
             dma_test_length      <= 13'd64;
@@ -206,8 +233,12 @@ module roce_csr
             case (register_offset)
                 REG_CTRL:      begin ctrl_enable <= register_write_value[0]; soft_rst <= register_write_value[1];
                                     pfc_gate_cfg <= !register_write_value[2]; lb_dis_cfg <= register_write_value[3]; end
-                REG_ADP:       begin adp_en_cfg <= register_write_value[0]; adp_min_cfg <= register_write_value[12:8];
-                                    adp_step_cfg <= register_write_value[17:16]; end
+                REG_ADP:       begin adp_en_cfg <= register_write_value[0]; adp_lbna_cfg <= register_write_value[1];
+                                    adp_min_cfg <= register_write_value[12:8];
+                                    adp_step_cfg <= register_write_value[17:16];
+                                    adp_dec_cfg <= register_write_value[21:20]; adp_span_cfg <= register_write_value[25:24]; end
+                REG_ACK_TMO_MIN: ack_tmo_min_cfg <= register_write_value[4:0];
+                REG_DBG_RX_DROP: begin dbg_drop_type_cfg <= register_write_value[2:0]; dbg_drop_rate_cfg <= register_write_value[31:16]; end
                 REG_MAC_LO:    local_mac[31:0]  <= register_write_value;
                 REG_MAC_HI:    local_mac[47:32] <= register_write_value[15:0];
                 REG_IPV4:      local_ip         <= register_write_value;
@@ -332,7 +363,10 @@ module roce_csr
                 REG_STATUS:     register_read_value <= {31'd0, link_up};
                 REG_CORE_CLOCK: register_read_value <= 32'(CORE_CLOCK_MHZ);
                 REG_CAPS2:      register_read_value <= CAPS2_VALUE;
-                REG_ADP:        register_read_value <= {14'd0, adp_step_cfg, 3'd0, adp_min_cfg, 7'd0, adp_en_cfg};
+                REG_ADP:        register_read_value <= {6'd0, adp_span_cfg, 2'd0, adp_dec_cfg, 2'd0, adp_step_cfg, 3'd0, adp_min_cfg,
+                                                        6'd0, adp_lbna_cfg, adp_en_cfg};
+                REG_ACK_TMO_MIN: register_read_value <= {27'd0, ack_tmo_min_cfg};
+                REG_DBG_RX_DROP: register_read_value <= {dbg_drop_rate_cfg, 13'd0, dbg_drop_type_cfg};
                 REG_MAC_LO:     register_read_value <= local_mac[31:0];
                 REG_MAC_HI:     register_read_value <= {16'd0, local_mac[47:32]};
                 REG_IPV4:       register_read_value <= local_ip;

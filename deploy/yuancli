@@ -127,7 +127,16 @@ REG_CORE_CLOCK = 0x0020
 REG_CAPS2 = 0x0024               # RO 扩展能力位；老镜像读回 0xdeadbeef（按 0 处理）
 CAPS2_ABSENT = 0xDEADBEEF
 CAPS2_ADP = 1 << 1               # REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO 存在
-REG_ADP = 0x0028                 # RW [0] EN（复位 1）[12:8] MIN_EXP（复位 6）[17:16] STEP（复位 1）
+CAPS2_ADP_DEC = 1 << 2           # REG_ADP 有 DEC_MODE / INIT_SPAN（ADP 开时 retry 总时长 ≈ retry_cnt × Ttr；ADP_RETX_TO 恒 0）
+CAPS2_ACK_TMO_MIN = 1 << 3       # REG_ACK_TMO_MIN 存在
+REG_ADP = 0x0028                 # RW [0] EN [1] LB_NO_ADP [12:8] MIN_EXP [17:16] STEP [21:20] DEC_MODE [25:24] INIT_SPAN
+                                 #    复位 0x03310A03（CAPS2[7] = 0 的镜像 0x03310A01，CAPS2[2] = 0 的镜像 0x00010601）
+REG_ACK_TMO_MIN = 0x002C         # RW [4:0] ack timeout 下限指数（复位 17，0 = 关）
+CAPS2_DBG_RX_DROP = 1 << 5       # REG_DBG_RX_DROP 与计数器 DBG_RX_DROP 存在
+CAPS2_LB_NO_ADP = 1 << 7         # REG_ADP[1] LB_NO_ADP 存在（复位 1 = 本机目的 QP 不走 ADP 短档；0 = 也走）
+REG_DBG_RX_DROP = 0x0034         # RW 调试：[0] 丢 ACK [1] 丢 NAK-SEQ [2] 丢 RNR NAK，[31:16] RATE（概率 RATE/65535），复位 0 = 关
+DBG_DROP_TYPES = {"ack": 1, "nak_seq": 2, "rnr": 4}
+ADP_DEC_NAMES = {0: "降 2 档", 1: "降 1 档", 2: "回 MIN", 3: "不回落"}
 REG_CMD_DATA = 0x0100            # 16 x 32 bit
 REG_CMD = 0x0140
 REG_CMD_STATUS = 0x0144
@@ -400,11 +409,14 @@ COUNTERS = [
     "RESP_CYCLES", "PAGE_HIT", "PAGE_MISS",
     # 请求方 ADP 自适应短超时（CAPS2[1]；老镜像读回 0）：ADP 短超时触发的重发、ADP 连续超时升到 QP ack_timeout 的次数
     "ADP_RETX", "ADP_RETX_TO",
+    # 调试开关 REG_DBG_RX_DROP 丢掉的对端 ACK / NAK 个数（CAPS2[5]；老镜像读回 0）
+    "DBG_RX_DROP",
 ]
 
 DIAG_HINTS = {
     "ADP_RETX": "ADP 短超时重发：重发首包又丢或 ACK 晚于最小档（REG_ADP.MIN_EXP）；无丢包时应为 0",
-    "ADP_RETX_TO": "ADP 连续超时升到 QP ack_timeout（每次扣一个 retry）：对端长时间无进展",
+    "ADP_RETX_TO": "CAPS2[2] 镜像恒 0（与 CX7 roce_adp_retrans_to 一致）；更早的镜像：ADP 连续超时升到 QP ack_timeout，对端长时间无进展",
+    "DBG_RX_DROP": "调试开关（roce_acceleration --debug_rx_drop_types）故意丢掉的 ACK / NAK；正常运行应为 0，非 0 先确认开关已关",
     "RX_DROP": "RX 前端暂存满整帧丢弃（roce_rx_front.sv drop_event）：收端过载或下游卡死",
     "RX_DUP": "重复 PSN：对端超时重传，说明我方 ACK 没回去或回去太晚",
     "RX_SEQ_ERR": "PSN 不连续：丢包或包乱序",
@@ -905,13 +917,27 @@ ROCE_ACCL_PARAMS = [
     Param("--ack_aggregation_rsp_window", "<1-4095>", None, ""),
     Param("--ack_aggregation_rsp_timeout", "<1-1000>", None, "微秒"),
     Param("--rto_ack_timeout", "<0-22>", None,
-          "超时来自 QPC dw7[4:0] timeout，不是全局寄存器"),
+          "超时来自 QPC dw7[4:0] timeout，不是全局寄存器（全局只有下限，见 --min_ack_timeout_exp）"),
     Param("--adp_retrans_en", "<0|1>", "adp_en",
-          "ADP 自适应短超时（REG_ADP[0]，复位 1）：重传定时器按每 QP 超时档到期，封顶 QP ack_timeout"),
+          "ADP 自适应短超时（REG_ADP[0]，复位 1）：重传定时器按每 QP 超时档到期，封顶有效 ack timeout"),
+    Param("--adp_retrans_lb_no_adp", "<0|1>", "adp_lb",
+          "目的是本机（QPC dmac / dip 等于本卡）的 QP 不走 ADP 短档（REG_ADP[1]，复位 1）：本机环回无损，"
+          "短超时只会空发；0 = 本机目的 QP 也走 ADP"),
     Param("--adp_retrans_min_exp", "<1-20>", "adp_min",
-          "ADP 最小档 4.096 us × 2^N（REG_ADP[12:8]，复位 6 = 262 us；要大于每 QP 的 ACK 间隔，QP 少时可调小）"),
+          "ADP 最小档 4.096 us × 2^N（REG_ADP[12:8]，复位 10 = 4.19 ms；要大于每 QP 的 ACK 间隔）"),
     Param("--adp_retrans_step", "<1-3>", "adp_step",
           "ADP 连续超时每次升几档（REG_ADP[17:16]，复位 1）"),
+    Param("--adp_retrans_dec_mode", "<0-3>", "adp_dec",
+          "ADP 进展后回落（REG_ADP[21:20]，复位 3）：0 降 2 档、1 降 1 档、2 回最小档、3 不回落；下限都是最小档"),
+    Param("--adp_retrans_init_span", "<0-3>", "adp_span",
+          "ADP 初值随机范围（REG_ADP[25:24]，复位 3）：QP 建立时档位 = 最小档 + (随机 & N)"),
+    Param("--min_ack_timeout_exp", "<0-20>", "ack_tmo_min",
+          "ack timeout 下限 4.096 us × 2^N（REG_ACK_TMO_MIN，复位 17 ≈ 537 ms）：QP 值更小时按它算；0 = 关"),
+    Param("--debug_rx_drop_types", "<none|ack,nak_seq,rnr>", "dbg_drop_types",
+          "调试：按类型丢对端发来的 ACK / NAK（REG_DBG_RX_DROP[2:0]，复位 none = 关），用来造「只能等超时」的场景、量 ADP"),
+    Param("--debug_rx_drop_rate", "<0-65535|N%>", "dbg_drop_rate",
+          "调试：匹配包的丢弃概率 RATE/65535（REG_DBG_RX_DROP[31:16]，复位 0）；0xFFFF 或 100% = 全丢。"
+          "伪随机序列按匹配包走步、types 设 none 时回种子：每次从 none 打开，丢包序列相同"),
     Param("--veroce_enable", "<0|1>", None, "本引擎无 veRoCE"),
     Param("--veroce_dst_port", "<1-65535>", None, ""),
     Param("--veroce_bth_rsv7", "<0|1>", None, ""),
@@ -935,7 +961,7 @@ PARAMS = {"qos": QOS_PARAMS, "flexcc": FLEXCC_PARAMS, "roce_accl": ROCE_ACCL_PAR
 def add_params(parser, params):
     for p in params:
         parser.add_argument(p.opt, metavar=p.meta, default=None,
-                            help=(p.note or "硬件未实现"))
+                            help=(p.note or "硬件未实现").replace("%", "%%"))   # argparse 对 help 做 % 格式化（「100%」会抛 ValueError）
 
 
 def collect_given(args, params):
@@ -1260,25 +1286,105 @@ def h_dcqcn_max_hai(card, value):
     return 0
 
 
+def read_caps2(card):
+    caps2 = card.roce(REG_CAPS2)
+    return 0 if caps2 == CAPS2_ABSENT else caps2
+
+
 def adp_state(card):
     """返回 (有无 ADP, REG_ADP 原值, EN, MIN_EXP, STEP)；老镜像（CAPS2[1] = 0）返回 (False, None, ...)。"""
-    caps2 = card.roce(REG_CAPS2)
-    caps2 = 0 if caps2 == CAPS2_ABSENT else caps2
-    if not caps2 & CAPS2_ADP:
+    if not read_caps2(card) & CAPS2_ADP:
         return False, None, None, None, None
     raw = card.roce(REG_ADP)
     return True, raw, raw & 1, (raw >> 8) & 0x1F, (raw >> 16) & 0x3
 
 
-def _adp_update(card, opt, mask, value):
-    has, raw, *_ = adp_state(card)
+def fmt_tmo(exp):
+    us = 4.096 * (1 << exp)
+    return f"{us / 1000:.2f} ms" if us >= 1000 else f"{us:.1f} us"
+
+
+def adp_line(card):
+    """ADP 当前配置的一行描述；没有 ADP 的镜像返回 None。"""
+    has, raw, en, mn, st = adp_state(card)
     if not has:
-        print(f"  {opt}: 当前镜像没有 ADP（CAPS2[1] = 0）——需要带 ADP 的镜像。")
+        return None
+    text = f"{'on' if en else 'off'}  MIN_EXP={mn}（{fmt_tmo(max(mn, 1))}）  STEP={max(st, 1)}"
+    if read_caps2(card) & CAPS2_ADP_DEC:
+        dec, span = (raw >> 20) & 0x3, (raw >> 24) & 0x3
+        text += f"  DEC_MODE={dec}（{ADP_DEC_NAMES[dec]}）  INIT_SPAN={span}"
+    if read_caps2(card) & CAPS2_LB_NO_ADP:
+        lb = (raw >> 1) & 1
+        text += f"  LB_NO_ADP={lb}（本机目的 QP {'不走' if lb else '也走'} ADP）"
+    return text + f"  （REG_ADP=0x{raw:08x}）"
+
+
+def ack_tmo_min_line(card):
+    """ack timeout 下限的一行描述；没有这个寄存器的镜像返回 None。"""
+    if not read_caps2(card) & CAPS2_ACK_TMO_MIN:
+        return None
+    v = card.roce(REG_ACK_TMO_MIN) & 0x1F
+    if v == 0:
+        return "off（只按 QP ack_timeout）"
+    return f"2^{min(v, 20)}（{fmt_tmo(min(v, 20))}）：QP ack_timeout 非 0 且更小时按它算"
+
+
+def dbg_drop_line(card):
+    """收方向调试丢包的一行描述；没有这个寄存器的镜像返回 None。"""
+    if not read_caps2(card) & CAPS2_DBG_RX_DROP:
+        return None
+    raw = card.roce(REG_DBG_RX_DROP)
+    types = [n for n, b in DBG_DROP_TYPES.items() if raw & b]
+    rate = (raw >> 16) & 0xFFFF
+    cnt = card.roce(REG_CNT + 4 * COUNTERS.index("DBG_RX_DROP"))
+    if not types:
+        return f"off  （已丢 {cnt}）"
+    warn = "" if rate else "  （RATE 0：一个也不丢）"
+    return (f"丢 {','.join(types)}  RATE=0x{rate:04x}（≈{rate / 65535 * 100:.2f}%）  已丢 {cnt}{warn}"
+            f"  （REG_DBG_RX_DROP=0x{raw:08x}）")
+
+
+def _dbg_drop_write(card, opt, mask, value):
+    if not read_caps2(card) & CAPS2_DBG_RX_DROP:
+        print(f"  {opt}: 当前镜像没有收方向调试丢包（CAPS2=0x{read_caps2(card):x}，需要第 5 位）。")
+        return 4
+    raw = card.roce(REG_DBG_RX_DROP)
+    card.roce_write(REG_DBG_RX_DROP, (raw & ~mask & 0xFFFF0007) | value)
+    print(f"  调试丢包: {dbg_drop_line(card)}")
+    return 0
+
+
+def h_dbg_drop_types(card, value):
+    v = 0
+    if value.strip().lower() not in ("none", "off", "0"):
+        for t in value.lower().replace(" ", "").split(","):
+            if t not in DBG_DROP_TYPES:
+                raise SystemExit(f"--debug_rx_drop_types 只认 none 或 {','.join(DBG_DROP_TYPES)} 的组合：{value}")
+            v |= DBG_DROP_TYPES[t]
+    return _dbg_drop_write(card, "--debug_rx_drop_types", 0x7, v)
+
+
+def h_dbg_drop_rate(card, value):
+    text = value.strip()
+    if text.endswith("%"):
+        pct = float(text[:-1])
+        if not 0 <= pct <= 100:
+            raise SystemExit(f"--debug_rx_drop_rate 百分比要在 0..100：{value}")
+        rate = round(pct / 100 * 65535)
+    else:
+        rate = int(text, 0)
+        if not 0 <= rate <= 0xFFFF:
+            raise SystemExit(f"--debug_rx_drop_rate 要在 0..65535（概率 RATE/65535）或写成 N%：{value}")
+    return _dbg_drop_write(card, "--debug_rx_drop_rate", 0xFFFF << 16, rate << 16)
+
+
+def _adp_update(card, opt, mask, value, need=CAPS2_ADP):
+    has, raw, *_ = adp_state(card)
+    if not has or not read_caps2(card) & need:
+        print(f"  {opt}: 当前镜像没有这个字段（CAPS2=0x{read_caps2(card):x}，需要第 {need.bit_length() - 1} 位）。")
         return 4
     card.roce_write(REG_ADP, (raw & ~mask) | value)
-    _, raw, en, mn, st = adp_state(card)
-    print(f"  ADP: {'on' if en else 'off'}  MIN_EXP={mn}（{4.096 * (1 << max(mn, 1)):.1f} us）  STEP={max(st, 1)}"
-          f"  （REG_ADP=0x{raw:08x}）")
+    print(f"  ADP: {adp_line(card)}")
     return 0
 
 
@@ -1287,6 +1393,13 @@ def h_adp_en(card, value):
     if on not in (0, 1):
         raise SystemExit(f"--adp_retrans_en 要是 0 或 1：{value}")
     return _adp_update(card, "--adp_retrans_en", 0x1, on)
+
+
+def h_adp_lb(card, value):
+    on = int(value, 0)
+    if on not in (0, 1):
+        raise SystemExit(f"--adp_retrans_lb_no_adp 要是 0 或 1：{value}")
+    return _adp_update(card, "--adp_retrans_lb_no_adp", 0x2, on << 1, CAPS2_LB_NO_ADP)
 
 
 def h_adp_min(card, value):
@@ -1303,10 +1416,42 @@ def h_adp_step(card, value):
     return _adp_update(card, "--adp_retrans_step", 0x3 << 16, v << 16)
 
 
+def h_adp_dec(card, value):
+    v = int(value, 0)
+    if not 0 <= v <= 3:
+        raise SystemExit(f"--adp_retrans_dec_mode 要在 0..3（0 降 2 档、1 降 1 档、2 回最小档、3 不回落）：{value}")
+    return _adp_update(card, "--adp_retrans_dec_mode", 0x3 << 20, v << 20, CAPS2_ADP_DEC)
+
+
+def h_adp_span(card, value):
+    v = int(value, 0)
+    if not 0 <= v <= 3:
+        raise SystemExit(f"--adp_retrans_init_span 要在 0..3：{value}")
+    return _adp_update(card, "--adp_retrans_init_span", 0x3 << 24, v << 24, CAPS2_ADP_DEC)
+
+
+def h_ack_tmo_min(card, value):
+    v = int(value, 0)
+    if not 0 <= v <= 20:
+        raise SystemExit(f"--min_ack_timeout_exp 要在 0..20（0 = 关，否则 4.096 us × 2^N）：{value}")
+    if not read_caps2(card) & CAPS2_ACK_TMO_MIN:
+        print(f"  --min_ack_timeout_exp: 当前镜像没有 ack timeout 下限（CAPS2=0x{read_caps2(card):x}，需要第 3 位）。")
+        return 4
+    card.roce_write(REG_ACK_TMO_MIN, v)
+    print(f"  ack timeout 下限: {ack_tmo_min_line(card)}")
+    return 0
+
+
 PARAM_HANDLERS = {
     "adp_en": h_adp_en,
+    "adp_lb": h_adp_lb,
     "adp_min": h_adp_min,
     "adp_step": h_adp_step,
+    "adp_dec": h_adp_dec,
+    "adp_span": h_adp_span,
+    "ack_tmo_min": h_ack_tmo_min,
+    "dbg_drop_types": h_dbg_drop_types,
+    "dbg_drop_rate": h_dbg_drop_rate,
     "pfc_wd_en": h_pfc_wd_en,
     "pfc_wd_period": h_pfc_wd_period,
     "pfc_wd_warn": h_pfc_wd_warn,
@@ -2088,12 +2233,16 @@ def show_roce_accl(card):
     print(f"  RoCE UDP 端口: 4791（硬编码，roce_rx_front.sv:86 / roce_tx.sv:125）")
     print(f"  本端 MAC/IP  : {fmt_mac(card.roce(REG_MAC_LO), card.roce(REG_MAC_HI))}"
           f" / {fmt_ip(card.roce(REG_IPV4))}")
-    has, raw, en, mn, st = adp_state(card)
-    if has:
-        print(f"  ADP 短超时   : {'on' if en else 'off'}  MIN_EXP={mn}（{4.096 * (1 << max(mn, 1)):.1f} us）"
-              f"  STEP={max(st, 1)}  （REG_ADP=0x{raw:08x}；封顶 QP ack_timeout）")
+    line = adp_line(card)
+    if line:
+        print(f"  ADP 短超时   : {line}")
     else:
         print("  ADP 短超时   : 当前镜像没有（CAPS2[1] = 0），只按 QP ack_timeout 超时")
+    line = ack_tmo_min_line(card)
+    print(f"  ack 超时下限 : {line if line else '当前镜像没有（CAPS2[3] = 0）'}")
+    line = dbg_drop_line(card)
+    if line:
+        print(f"  调试丢包     : {line}")
     print()
     print("  未实现：veRoCE、NDP、ACK 聚合、可配目的端口、SACK；RTO 基准仍来自 QPC ack_timeout。")
     return 0
@@ -4209,7 +4358,13 @@ CTRL 位
         epilog="""示例
   yuancli roce_acceleration --show                       # 引擎/链路/资源/MAC/IP/ADP
   yuancli roce_acceleration --adp_retrans_en 0           # 关 ADP 自适应短超时（只按 QP ack_timeout）
-  yuancli roce_acceleration --adp_retrans_min_exp 4      # ADP 最小档 4.096 us × 2^4 = 65.5 us（QP ≤ 约 38 时）
+  yuancli roce_acceleration --adp_retrans_lb_no_adp 0    # 本机目的 QP 也走 ADP（默认 1 = 不走）
+  yuancli roce_acceleration --adp_retrans_min_exp 6      # ADP 最小档 4.096 us × 2^6 = 262 us
+  yuancli roce_acceleration --adp_retrans_dec_mode 2     # 进展后回到最小档（默认 3 = 不回落）
+  yuancli roce_acceleration --adp_retrans_init_span 0    # 初值固定为最小档（默认 3 = 最小档 + 0..3 随机）
+  yuancli roce_acceleration --min_ack_timeout_exp 0      # 关 ack timeout 下限（默认 17 ≈ 537 ms）
+  yuancli roce_acceleration --debug_rx_drop_types ack --debug_rx_drop_rate 1%   # 调试：按 1% 丢对端发来的 ACK
+  yuancli roce_acceleration --debug_rx_drop_types none   # 关调试丢包（DBG_RX_DROP 计数保留）
   yuancli roce_acceleration --roce_dst_port 4791         # 返回码 4：端口硬编码
   yuancli roce_acceleration --rto_ack_timeout 14         # 返回码 4：来自 QPC，不是全局寄存器
   yuancli roce_acceleration --ndp_enable 1               # 返回码 4：无 NDP

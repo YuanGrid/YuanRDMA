@@ -11,9 +11,15 @@
 //    XON 后放行；ACK / NAK / READ RESP 由 roce_resp 出，不经这道闸（不会形成依赖环）。
 //    READ 的响应由应答方 roce_resp 按环回信用逐 chunk 门控；这里另给本 lane 本机目的 QP 的在途 READ 总数封顶（LB_RD_LANE_MAX），
 //    让应答方排队的 READ 条目装得下；本机目的 QP 不走下面的 ADP 短超时档（LB_NO_ADP）。
-//  - ADP 自适应短超时（CSR REG_ADP）：每 QP 一个超时档 lvl（4.096 µs × 2^lvl），重传定时器按 min(lvl, QP ack_timeout) 到期；
-//    进展（retry_left 回满的三处）回到最小档，连续超时每次升 STEP 档、封顶 ack_timeout。短超时不扣 retry，只有升到 ack_timeout
-//    的那一次扣 1 次（累计约 1 个 Ttr），所以对端永不应答时报 RETRY_EXC 的时刻与关掉 ADP 时相同（retry_count 语义不变）。
+//  - ADP 自适应短超时（CSR REG_ADP）：每 QP 一个超时档 lvl（4.096 µs × 2^lvl），重传定时器按 min(lvl, 有效 Q) 到期；
+//    QP 新建 / 改状态 / 软复位时 lvl = MIN + 随机（INIT_SPAN），连续超时每次升 STEP 档、封顶有效 Q；进展（retry_left 回满的三处，
+//    一次派发算一次）按 DEC_MODE 回落（复位 = 不回落，CX7 实测）。短超时不扣 retry，升到有效 Q 的那一次扣 2 次，
+//    所以对端永不应答时报 RETRY_EXC 的时刻 ≈ retry_cnt × Ttr（对齐 CX7 实测与 NVIDIA qp_total_timeout；ADP 关时按 IBTA 是 (retry_cnt+1) × Ttr）。
+//  - ack timeout 下限（CSR REG_ACK_TMO_MIN）：有效 Q = max(min(QP ack_timeout, 20), 下限)，QP ack_timeout = 0（定时器关）不抬；
+//    IBTA C9-140 允许厂商定最小值，CX7 默认 2^17（约 537 ms）。ADP 开关都生效。
+//    LB_NO_ADP（另受 REG_ADP[1] 运行时控制，复位开）：本机目的 QP 的 qp_rto_exp 恒为有效 Q（含下限），
+//    ADP 的短超时 / 免扣 retry / ADP_RETX 判定都从它来，等同 EN=0；
+//    INIT_SPAN / DEC_MODE / 升档只改 qp_adp_lvl，对本机目的 QP 不起作用。
 // 状态划分：取指相关（pi/fi/fd）只由取指逻辑写；定时器只由定时逻辑写；其余由主状态机写。
 `default_nettype none
 `timescale 1ns/1ps
@@ -66,6 +72,18 @@ module roce_req
     input  wire                    adp_enable,
     input  wire  [4:0]             adp_min_exp,
     input  wire  [1:0]             adp_step,
+    // REG_ADP 的 DEC_MODE（进展后怎么回落：0 降 2 档、1 降 1 档、2 回 MIN、3 不变）与 INIT_SPAN（初值随机范围），
+    // REG_ACK_TMO_MIN（ack timeout 下限指数，0 = 关）；同样准静态、本模块再寄存一拍
+    input  wire  [1:0]             adp_dec_mode,
+    input  wire  [1:0]             adp_init_span,
+    input  wire  [4:0]             ack_tmo_min,
+    // REG_ADP[1] LB_NO_ADP：1（复位）= 本机目的 QP 不走 ADP 短档；0 = 也走。编译期参数 LB_NO_ADP = 0 时不起作用。
+    // 准静态，本模块再寄存一拍。没接（单元台子）时为 0 = 本机目的 QP 也走 ADP（与 LB_NO_ADP 合入前相同）
+    input  wire                    adp_lb_no_adp,
+    // REG_DBG_RX_DROP：收方向按类型丢对端发来的 ACK / NAK（[0] ACK、[1] NAK-SEQ、[2] RNR NAK），每个匹配包按 RATE / 65535 的概率丢；
+    // 0 = 关。准静态，本模块再寄存一拍。没接（单元台子）时为 0 = 关
+    input  wire  [2:0]             dbg_rx_drop_type,
+    input  wire  [15:0]            dbg_rx_drop_rate,
     // S3：QPC 不再以 QP_NUM×512 位组合总线输入，改读 roce_tbl 的 M20K 寄存读口（每口：给地址，
     // 下一拍出数据 + 产生数据的地址 + 读那一沿是否无写入）。口 0 = 主状态机，口 1 = 取指。
     output wire  [15:0]            qpc_rd0_addr,
@@ -177,10 +195,11 @@ module roce_req
     output reg                     event_rx_rnr,
     output reg                     event_retransmit_timeout,   // 标准超时（按 QP ack_timeout 到期）触发的重发
     output reg                     event_retransmit_nak,
-    // ADP 短超时触发的重发（对齐 CX7 roce_adp_retrans）；ADP 连续超时升到 QP ack_timeout（累计约 1 个 Ttr、扣一次 retry，
-    // 对齐 CX7 roce_adp_retrans_to「reached timeout due to adaptive retransmission」）
+    // ADP 短超时触发的重发（对齐 CX7 roce_adp_retrans，含升到有效 Q 的那一次）。event_adp_retx_to 原为「ADP 连续超时升到
+    // QP ack_timeout」；按 CX7 实测口径（升到最高档时 roce_adp_retrans_to 仍 +0）不再计，恒 0。
     output reg                     event_adp_retx,
-    output reg                     event_adp_retx_to,
+    output reg                     event_adp_retx_to,         // 恒 0（CX7 口径：升到有效 Q 不计 roce_adp_retrans_to），端口与计数器地址保留
+    output reg                     event_dbg_rx_drop,         // 调试开关丢掉一个 ACK / NAK（单拍）
     // ECN / CNP（阶段 2）：本 QP 收到一个 CNP（BTH opcode 0x81）。CNP 不是 ACK，
     // 不改 PSN / 不动退休逻辑，只报告给 RP 侧（阶段 3 用它降速）；这里只做计数与拒绝非法 QP。
     output reg                     event_rx_cnp,
@@ -796,26 +815,88 @@ module roce_req
     reg  [LANE_QPS-1:0] rnr_load;
     reg  [17:0] rnr_load_value;
     wire [LANE_QPS-1:0] timer_expired, rnr_expired;
-    // ADP：每 QP 一个超时档 qp_adp_lvl（主状态机 REQ_LOAD 读、REQ_WRITE_BACK 写，复位 / 改状态置最小档）。
-    //   定时器比较用的有效指数 qp_rto_exp = (EN && lvl < Q) ? lvl : Q（Q = qp_timeout_i 钳到 20）每拍寄存一次：
-    //   比较路径从「qp_timeout_i → 钳位 → 移位比较」变成「寄存器 → 移位比较」，比改前少一级；lvl / Q / EN 变化后晚一拍生效，
-    //   而 lvl 只在 REQ_WRITE_BACK 变，那时定时器要么刚被进展重启、要么被 rto_hold 按在 0，晚一拍不会误判。
+    // ADP：每 QP 一个超时档 qp_adp_lvl（主状态机 REQ_LOAD 读、REQ_WRITE_BACK 写，复位 / 改状态置初值 adp_init_q）。
+    //   定时器比较用的有效指数 qp_rto_exp = (EN && lvl < Q) ? lvl : Q 每拍寄存一次：比较路径是「寄存器 → 移位比较」；
+    //   lvl / Q / EN 变化后晚一拍生效，而 lvl 只在 REQ_WRITE_BACK 变，那时定时器要么刚被进展重启、要么被 rto_hold 按在 0，晚一拍不会误判。
+    // Q 改成每 QP 寄存的有效值 qp_q_eff = (QP ack_timeout == 0) ? 0 : max(min(QP ack_timeout, 20), 下限)，
+    //   钳位与下限从 qp_rto_exp 的锥里挪出去，qp_rto_exp 的 D 端只剩「两个寄存器比较 + 二选一」。qp_q_eff 比 QP ack_timeout 晚一拍、
+    //   qp_rto_exp 再晚一拍：QP ack_timeout 只在主机写 QPC（改状态）时变，那时 unacked_psn == next_psn、定时器按在 0，不会误判；
+    //   下限是准静态 CSR，改它的那几拍最多让正在跑的定时器按新旧值之一到期。QP ack_timeout = 0 的定时器由 gen_timer 里的
+    //   (timeout_exponent != 0) 关掉（IBTA C9-140：0 = 定时器关），下限不把它抬起来。
     reg         adp_en_q;
     reg  [4:0]  adp_min_q;
     reg  [1:0]  adp_step_q;
+    reg  [1:0]  adp_dec_q;
+    reg  [1:0]  adp_span_q;
+    reg  [4:0]  ack_min_q;                    // 下限指数（0 = 关，> 20 当 20）
     reg  [4:0]  qp_adp_lvl [LANE_QPS];
     reg  [4:0]  qp_rto_exp [LANE_QPS];
-    wire [LANE_QPS*5-1:0] tmo_clamped_v;      // 每 QP 的 Q（gen_timer 里由 qp_timeout_i 钳位得出）
-    //   LB_NO_ADP：本机目的 QP（qp_lb_q，寄存器，赋值在下面 LB_ADMIT 段）不取 ADP 档，有效指数恒为 Q。
+    reg  [4:0]  qp_q_eff   [LANE_QPS];        // 每 QP 有效 Q
+    wire [LANE_QPS*5-1:0] tmo_raw_v;          // 每 QP 的 QP ack_timeout 原值（gen_timer 里由 qp_timeout_i 切出）
+    // 初值随机化：每 lane 一个自由运行的 16 位 LFSR（x^16 + x^14 + x^13 + x^11 + 1，周期 65535，不挂复位；全 0 锁死态装种子），
+    //   各 lane 种子不同。adp_init_q = MIN + (LFSR[1:0] & SPAN)，饱和到 31，每拍寄存；主机建 QP 的时刻与时钟无关，所以每个 QP
+    //   拿到的随机位互不相关（CX7 的 timeout_init_low_bound / range_size 同理：错开各 QP 的首次超时，避免一起重发）。
+    localparam logic [15:0] ADP_LFSR_SEED = 16'hACE1 ^ 16'((LANE_ID & 3) * 16'h1F35);
+    reg  [15:0] adp_lfsr;
+    reg  [4:0]  adp_init_q;
+    // 收方向调试丢包。丢不丢由开关专用的 16 位 LFSR（x^16 + x^15 + x^13 + x^4 + 1，取值 1..65535）决定：
+    //   - 只在「接收了一个类型匹配的包」时前进（dbg_step_q），与包到达的时刻无关；TYPE = 0（关）时一直装种子。
+    //     所以每次从关到开，第 k 个匹配包丢不丢是确定的，板上同样的流量能复现同样的丢包序列。
+    //   - 每个匹配包前进 16 步（dbg_lfsr_leap16，纯异或网络），相邻两次比较用的是 m 序列里不重叠的 16 位窗口。
+    //     只走一步时相邻状态是移位关系：LFSR ≤ RATE（高若干位为 0）之后下一个状态高位仍多半为 0，小比例时丢包成串
+    //     （RATE 0x0400 整周期 1024 次丢里有 512 对相邻，独立应约 16 对）。gcd(16, 65535) = 1，跳 16 步仍走遍全部 65535 个状态。
+    //   - dbg_arm_q = (LFSR ≤ RATE) 每拍寄存：RATE 0 = 不丢、0xFFFF = 全丢，概率 RATE / 65535。
+    //   - REQ_IDLE 接收报头那拍把 dbg_arm_q 与类型匹配寄存成 dbg_drop_q；REQ_RX_CLASSIFY 只看这一个寄存器。
+    //   走一步到 dbg_arm_q 更新要 2 拍，两次接收之间至少隔 LOAD / CLASSIFY / DRAIN 等 4 拍，仿真里逐次核对（sim_dbg_arm_bad）。
+    localparam logic [15:0] DBG_LFSR_SEED = 16'h1D0F ^ 16'((LANE_ID & 3) * 16'h0B55);
+    reg  [2:0]  dbg_type_q;
+    reg  [15:0] dbg_rate_q;
+    reg  [15:0] dbg_lfsr;
+    reg         dbg_step_q;
+    reg         dbg_arm_q;
+    reg         dbg_drop_q;
+    function automatic logic [15:0] dbg_lfsr_leap16(input logic [15:0] v);
+        logic [15:0] t;
+        t = v;
+        for (int k = 0; k < 16; k++) t = {t[14:0], t[15] ^ t[14] ^ t[12] ^ t[3]};
+        return t;
+    endfunction
+    function automatic logic dbg_type_hit(input rx_hdr_t h, input logic [2:0] m);
+        dbg_type_hit = (h.opcode == OP_ACK) &&
+                       ((m[0] && h.aeth_syndrome[7:5] == 3'b000) ||
+                        (m[1] && h.aeth_syndrome == AETH_NAK_SEQ) ||
+                        (m[2] && h.aeth_syndrome[7:5] == 3'b001));
+    endfunction
+    wire [5:0]  adp_init_sum = {1'b0, adp_min_q} + {4'd0, adp_lfsr[1:0] & adp_span_q};
+    //   LB_NO_ADP：本机目的 QP（qp_lb_q，寄存器，赋值在下面 LB_ADMIT 段）不取 ADP 档，有效指数恒为有效 Q（qp_q_eff，含下限）。
     //   D 端只多一个寄存器输入（进 EN 与比较结果的那个与门），不加级；qp_lb_q 只在主机写 QPC 时变，晚一拍无影响。
     reg  [LANE_QPS-1:0] qp_lb_q;
+    // 运行时开关 REG_ADP[1]：判定为 LB_NO_ADP（编译期，功能是否编进去）&& adp_lbna_q（CSR，先寄存）&& qp_lb_q[lq]。
+    //   adp_lbna_q 与 adp_en_q 同为准静态寄存器，在 qp_rto_exp 的 D 端和它们进同一个与门，不加级。
+    reg                 adp_lbna_q;
     always @(posedge clk) begin
         adp_en_q   <= adp_enable;
+        adp_lbna_q <= adp_lb_no_adp;
         adp_min_q  <= (adp_min_exp == 5'd0) ? 5'd1 : adp_min_exp;     // 0 档 = 下一个 tick 就到期（0～4 µs），不允许
         adp_step_q <= (adp_step == 2'd0) ? 2'd1 : adp_step;
-        for (int lq = 0; lq < LANE_QPS; lq++)
-            qp_rto_exp[lq] <= (adp_en_q && !(LB_NO_ADP && qp_lb_q[lq]) && (qp_adp_lvl[lq] < tmo_clamped_v[lq*5 +: 5]))
-                              ? qp_adp_lvl[lq] : tmo_clamped_v[lq*5 +: 5];
+        adp_dec_q  <= adp_dec_mode;
+        adp_span_q <= adp_init_span;
+        ack_min_q  <= (ack_tmo_min > 5'd20) ? 5'd20 : ack_tmo_min;
+        adp_lfsr   <= (adp_lfsr == 16'd0) ? ADP_LFSR_SEED
+                                          : {adp_lfsr[14:0], adp_lfsr[15] ^ adp_lfsr[13] ^ adp_lfsr[12] ^ adp_lfsr[10]};
+        adp_init_q <= adp_init_sum[5] ? 5'd31 : adp_init_sum[4:0];
+        dbg_type_q <= dbg_rx_drop_type;
+        dbg_rate_q <= dbg_rx_drop_rate;
+        dbg_lfsr   <= (dbg_type_q == 3'd0 || dbg_lfsr == 16'd0) ? DBG_LFSR_SEED :
+                      dbg_step_q ? dbg_lfsr_leap16(dbg_lfsr) : dbg_lfsr;
+        dbg_arm_q  <= (dbg_lfsr <= dbg_rate_q);
+        for (int lq = 0; lq < LANE_QPS; lq++) begin
+            // ack_min_q ≤ 20，所以 QP 值 > 20 时有效 Q = 20 已不小于下限
+            qp_q_eff[lq]   <= (tmo_raw_v[lq*5 +: 5] == 5'd0)     ? 5'd0 :
+                              (tmo_raw_v[lq*5 +: 5] > 5'd20)     ? 5'd20 :
+                              (tmo_raw_v[lq*5 +: 5] < ack_min_q) ? ack_min_q : tmo_raw_v[lq*5 +: 5];
+            qp_rto_exp[lq] <= (adp_en_q && !(LB_NO_ADP && adp_lbna_q && qp_lb_q[lq]) && (qp_adp_lvl[lq] < qp_q_eff[lq])) ? qp_adp_lvl[lq] : qp_q_eff[lq];
+        end
     end
     always @(posedge clk) begin
         tick_divider <= (rst || tick_divider == 12'(TICK_CYCLES - 1)) ? 12'd0 : tick_divider + 12'd1;
@@ -836,15 +917,15 @@ module roce_req
             // 局部下标 qp_gen ↔ 全局 QP 号 (qp_gen << LANE_BITS) | LANE_ID，编译期常量
             localparam int GLOBAL_QP = (qp_gen << LANE_BITS) | LANE_ID;
             wire [4:0] timeout_exponent = qp_timeout_i[GLOBAL_QP*5 +: 5];
-            wire [4:0] timeout_exponent_clamped = (timeout_exponent > 5'd20) ? 5'd20 : timeout_exponent;
-            assign tmo_clamped_v[qp_gen*5 +: 5] = timeout_exponent_clamped;
+            assign tmo_raw_v[qp_gen*5 +: 5] = timeout_exponent;     // 钳位与下限在 qp_q_eff 里做（寄存）
             // 已出错（local_error）的 QP 不再跑重传定时器。改前重试耗尽那条分支只写错误 CQE、置
             //   local_error，unacked_psn != next_psn 与 qp_timer 都不动，timer_expired 一直为 1：IDLE 每 9 拍
             //   派发一次超时 → WALK → retry_left == 0 → 再写一条 status 12 的 CQE 并置错，无流量时以
             //   250 MHz / 9 ≈ 2780 万条/s 写 CQE（板上 CQ_OVERFLOW 约 2860 万/s），同 lane 的发送与其它 QP
             //   的超时全被它饿住（IDLE 里超时优先于发送）。定向台子 test/sim/req_err_flush 场景 S1/S2。
             //   这里只是最后那个与门多一个寄存器输入，不加级。
-            // 到期门限改用寄存的有效指数 qp_rto_exp（ADP 关时恒等于钳位后的 Q，与改前同值、晚一拍）。
+            // 到期门限改用寄存的有效指数 qp_rto_exp（ADP 关时恒等于有效 Q；有效 Q 含下限）。
+            // (timeout_exponent != 0) 仍看 QP 原值——0 = 定时器关（IBTA C9-140），下限不抬它。
             assign timer_expired[qp_gen] = (timeout_exponent != 5'd0) && (qp_unacked_psn[qp_gen] != qp_next_psn[qp_gen]) &&
                               (qp_timer[qp_gen] >= (21'd1 << qp_rto_exp[qp_gen])) && !qp_rnr_waiting[qp_gen] &&
                               !qp_local_error[qp_gen];
@@ -1035,18 +1116,46 @@ module roce_req
     // ADP 工作副本与 WAIT2 预算的判定（DECIDE 只看寄存器）
     reg  [4:0]   adp_lvl;               // 本 QP 的 ADP 档位（REQ_LOAD 装、REQ_WRITE_BACK 写回）
     reg  [4:0]   adp_rto;               // REQ_LOAD 装：本 QP 定时器当前的有效指数（超时派发时 = 刚到期的那一档）
-    reg          adp_short_q;           // 这次超时是 ADP 短超时（有效指数 < QP ack_timeout）
-    reg          adp_promote_q;         // 超时且短超时升 STEP 档后到达 ack_timeout：扣一次 retry、计 ADP_RETX_TO
+    reg  [4:0]   adp_q;                 // REQ_LOAD 装：本 QP 的有效 Q（qp_q_eff，含下限与钳位）
+    reg          adp_short_q;           // 这次超时是 ADP 短超时（有效指数 < 有效 Q）
     reg  [4:0]   adp_lvl_up_q;          // 超时后的新档位 min(lvl + STEP, Q)
-    // DECIDE 的 NAK / 超时分支只看这两个寄存器（WAIT2 算好），输入比改前的 retry_left == 0（3 位）还少，不加级：
-    reg          rty_exc_q;             // 报 RETRY_EXC：retry_left == 0 且不是 ADP 免扣的短超时
+    // DECIDE 的 NAK / 超时分支只看这几个寄存器（WAIT2 算好），输入比改前的 retry_left == 0（3 位）还少，不加级：
+    reg          rty_exc_q;             // 报 RETRY_EXC：retry_left == 0 且不是 ADP 免扣的短超时；升到 Q 的那一次是 retry_left ≤ 1
     reg          rty_dec_q;             // 扣 retry：不是「recovering 中采纳更新的洞」的 NAK，也不是 ADP 免扣的短超时
-    wire [4:0]   adp_q_now   = (qpc_timeout(qp_context) > 5'd20) ? 5'd20 : qpc_timeout(qp_context);
+    reg  [2:0]   rty_next_q;            // 扣完之后的 retry_left（升到 Q 的那一次扣 2，其余扣 1），DECIDE 直接装
+    wire [4:0]   adp_q_now   = adp_q;
     wire [5:0]   adp_lvl_sum = {1'b0, adp_lvl} + {4'd0, adp_step_q};
     wire         adp_short_now = (adp_rto < adp_q_now);
     wire         adp_reach_now = (adp_lvl_sum >= {1'b0, adp_q_now});
     // 超时且短超时、升 STEP 档后仍未到 ack_timeout：不扣 retry，retry_left = 0 也照常重发
     wire         adp_free_now  = (event_kind == EVENT_TIMEOUT) && adp_short_now && !adp_reach_now;
+    // 超时且短超时、这一次升到有效 Q：CX7 的总时长 ≈ retry_cnt × Ttr（NVIDIA qp_total_timeout = ack_timeout × retry_num），
+    //   短档一路升上来约用掉 1 个 Ttr（STEP 1 时 Σ = 2^Q − 2^lvl0），所以这一次扣 2（短档那 1 个 Ttr + 本次），之后标准超时
+    //   扣到 0 再来一次报错：总 = Σ短档 + (retry_cnt − 1) × Ttr ≈ retry_cnt × Ttr。retry_left ≤ 1 时这一次直接报 RETRY_EXC。
+    //   CX7 实测（-u 14、retry 7，有效 Ttr 537 ms）：ADP 重发 5～8 次（共约 0.44～0.52 s）、标准重发 5 次、第 6 次标准超时报错，
+    //   报错时刻 3.66～3.73 s；这里同一参数是标准重发 5 次、第 6 次报错，时刻 7 × 537 ms − 2^lvl0 × 4.096 µs ≈ 3.72～3.75 s。
+    wire         adp_promote_now = (event_kind == EVENT_TIMEOUT) && adp_short_now && adp_reach_now;
+    // 进展后的档位：DEC_MODE 0 降 2 档（NVIDIA TO_DIV_4）、1 降 1 档（TO_DIV_2）、2 回 MIN（TO_LOW_BOUND，原行为）、
+    //   3 不变（CX7 默认 profile 实测：1 / 2 / 4 / 16 / 256 个 ACK、空闲 0.1～5 s 之后首次超时都还在原档）；下限都是 MIN。
+    function automatic [4:0] adp_prog_f(input [4:0] x, input [1:0] dec, input [4:0] mn);
+        logic [5:0] dn;
+        begin
+            dn = {1'b0, x} - ((dec == 2'd0) ? 6'd2 : (dec == 2'd1) ? 6'd1 : 6'd0);
+            if (dec == 2'd2 || dn[5] || dn[4:0] < mn) adp_prog_f = mn;
+            else                                     adp_prog_f = dn[4:0];
+        end
+    endfunction
+    // 进展点（WALK 退休整条 WQE、ACK 推进 unacked、READ 响应落地）装的是寄存好的 adp_lvl_prog_q，不在 DECIDE 里现算：
+    //   adp_lvl_prog_q 每拍 = adp_prog_f(adp_lvl_ld)，adp_lvl_ld 只在 REQ_LOAD 装（= 本轮派发开始时的档位），派发内不变。
+    //   用 adp_lvl_ld 而不是 adp_lvl：一个 ACK 退休好几条 WQE 时 WALK 循环会经过好几次进展点，按 adp_lvl 现算就会一个 ACK 降好几次；
+    //   用装载值则一次派发（一个 ACK / 一个 READ 响应）只算一次进展，与 NVIDIA「On Forward Progress (e.g., ACK received)」一致。
+    //   依据（至少隔 1 拍）：REQ_LOAD 那拍末装 adp_lvl_ld，下一拍末 adp_lvl_prog_q 才是新值；最早的进展点 REQ_WALK_DECIDE 是
+    //   LOAD → WALK_START → WAIT1 → WAIT2 → DECIDE（距 LOAD 4 拍），REQ_RESP_FINISH 前面还有 RX_CLASSIFY / RESP_TRANSLATE 等更多拍，
+    //   ctx_pending 停拍只会更晚；派发内的超时升档（DECIDE 写 adp_lvl）之后不会再有进展点。下面的仿真断言逐拍核对，
+    //   并记下进展点距 REQ_LOAD 的最小拍数（sim_adp_prog_min_age，台子打印，要求 ≥ 2）。
+    reg  [4:0]   adp_lvl_ld;
+    reg  [4:0]   adp_lvl_prog_q;
+    always @(posedge clk) adp_lvl_prog_q <= adp_prog_f(adp_lvl_ld, adp_dec_q, adp_min_q);
     reg  [4:0]   reads_outstanding;
     reg  [5:0]   ack_counter;
     // 当前包
@@ -1196,6 +1305,30 @@ module roce_req
     reg    payload_forward;
     reg    payload_drain;
     // synthesis translate_off
+    // 进展点（REQ_WALK_DECIDE / REQ_RESP_FINISH / 快路径的 REQ_RESP_WRITE_REQUEST 执行的那拍）距上一次 REQ_LOAD 执行的拍数；最小值给台子打印
+    wire   sim_adp_exec    = !rst && !(ctx_pending && !ctx_ready);
+    wire   sim_adp_prog_pt = sim_adp_exec && (state == REQ_WALK_DECIDE || state == REQ_RESP_FINISH);   // 快路径的进展点另在 rc_fast_rd 声明之后查
+    int    sim_adp_ld_age = 1000;
+    int    sim_adp_prog_min_age = 1000;
+    reg    [1:0] sim_adp_dec_d = 2'd0;
+    reg    [4:0] sim_adp_min_d = 5'd0;
+    wire   sim_adp_cfg_stable = (sim_adp_dec_d == adp_dec_q) && (sim_adp_min_d == adp_min_q);
+    // 接收匹配包那拍，dbg_arm_q 必须已经是当前 LFSR 的比较结果（上一步已走完）；不符的次数给台子查
+    int    sim_dbg_arm_bad = 0;
+    int    sim_dbg_take = 0;
+    always @(posedge clk) begin
+        if (sim_adp_exec && state == REQ_IDLE && rx_header_valid && !rx_header_ready && !(tx_any && prefer_tx) &&
+            dbg_type_q != 3'd0 && dbg_type_hit(rx_header, dbg_type_q)) begin
+            sim_dbg_take <= sim_dbg_take + 1;
+            if (dbg_step_q || dbg_arm_q != (dbg_lfsr <= dbg_rate_q)) sim_dbg_arm_bad <= sim_dbg_arm_bad + 1;
+        end
+    end
+    always @(posedge clk) begin
+        sim_adp_ld_age <= (sim_adp_exec && state == REQ_LOAD) ? 1 : ((sim_adp_ld_age < 1000) ? sim_adp_ld_age + 1 : 1000);
+        if (sim_adp_prog_pt && sim_adp_ld_age < sim_adp_prog_min_age) sim_adp_prog_min_age <= sim_adp_ld_age;
+        sim_adp_dec_d <= adp_dec_q;
+        sim_adp_min_d <= adp_min_q;
+    end
     always @(posedge clk) begin
         if (!rst && (payload_forward != (state == REQ_RESP_WRITE_DATA)))
             $fatal(1, "roce_req: payload_forward=%0d 与 state=%0d 不一致", payload_forward, state);
@@ -1204,6 +1337,13 @@ module roce_req
         if (!rst && (state == REQ_WALK_DECIDE) && (walk_psn_off_q != 24'(retire_psn - meta_psn_start_q)))
             $fatal(1, "roce_req: walk_psn_off_q=%0h 与 retire_psn - meta_psn_start_q=%0h 不一致",
                    walk_psn_off_q, 24'(retire_psn - meta_psn_start_q));
+        // 进展点用的 adp_lvl_prog_q 必须已是本轮装载值的回落结果（DEC / MIN 改动当拍与下一拍不查）
+        if (!rst && sim_adp_prog_pt && sim_adp_cfg_stable &&
+            (adp_lvl_prog_q != adp_prog_f(adp_lvl_ld, adp_dec_q, adp_min_q)))
+            $fatal(1, "roce_req: adp_lvl_prog_q=%0d 与 f(adp_lvl_ld=%0d)=%0d 不一致", adp_lvl_prog_q, adp_lvl_ld,
+                   adp_prog_f(adp_lvl_ld, adp_dec_q, adp_min_q));
+        if (!rst && sim_adp_prog_pt && (sim_adp_ld_age < 2))
+            $fatal(1, "roce_req: 进展点距 REQ_LOAD 只有 %0d 拍（adp_lvl_prog_q 还没跟上 adp_lvl_ld）", sim_adp_ld_age);
         // WAIT2 寄存的 old_nak_q 在 DECIDE 那拍必须等于现算值（WAIT2 → DECIDE 之间 retire_psn / recover_psn 不变）
         if (!rst && (state == REQ_WALK_DECIDE) &&
             (old_nak_q != ($signed(retire_psn - recover_psn) <= 0)))
@@ -1382,6 +1522,20 @@ module roce_req
     end
     wire rc_hit_base = RSP_FAST && rc_valid && rc_range_ok && fp_hdr_q && rc_coh_q && rc_nl_q;
     // synthesis translate_off
+    // 快 / 中路径在 REQ_RESP_WRITE_REQUEST 装进展档位（adp_lvl_prog_q），与 WALK_DECIDE / RESP_FINISH 同样要求
+    //   adp_lvl_prog_q 已是本轮装载值的回落结果、距 REQ_LOAD ≥ 2 拍（LOAD → RX_CLASSIFY → WRITE_REQUEST 正好 2 拍）。
+    //   sim_adp_prog_fast_n 记执行次数给台子打印（+XRD 用它确认快路径真的走到了）。
+    int sim_adp_prog_fast_n = 0;
+    always @(posedge clk) begin
+        if (sim_adp_exec && state == REQ_RESP_WRITE_REQUEST && rc_fast_rd) begin
+            if (dma_write_request_valid && dma_write_request_ready) sim_adp_prog_fast_n <= sim_adp_prog_fast_n + 1;
+            if (sim_adp_cfg_stable && (adp_lvl_prog_q != adp_prog_f(adp_lvl_ld, adp_dec_q, adp_min_q)))
+                $fatal(1, "roce_req 快路径：快路径进展点 adp_lvl_prog_q=%0d 与 f(adp_lvl_ld=%0d)=%0d 不一致", adp_lvl_prog_q, adp_lvl_ld,
+                       adp_prog_f(adp_lvl_ld, adp_dec_q, adp_min_q));
+            if (sim_adp_ld_age < 2)
+                $fatal(1, "roce_req 快路径：快路径进展点距 REQ_LOAD 只有 %0d 拍", sim_adp_ld_age);
+        end
+    end
     // 仿真核对：命中那拍所有「寄存的判定」与现算一致，且命中的包确实就是 WALK 会走到「按序 READ 响应」分支的那一个；
     // 项里的 VA 与「WQE 本地地址 + (PSN − 起点) × MTU」一致（rc_local_sim 是填项时的 WQE 本地地址，只在仿真里存）。
     reg [63:0] rc_local_sim;
@@ -1462,6 +1616,8 @@ module roce_req
         event_retransmit_nak     <= 1'b0;
         event_adp_retx           <= 1'b0;
         event_adp_retx_to        <= 1'b0;
+        event_dbg_rx_drop        <= 1'b0;
+        dbg_step_q               <= 1'b0;
         rtx_epoch_valid          <= 1'b0;     // B6461：只在 REQ_RESTART 那拍拉高
         tx_writeback_d <= !rst && (state == REQ_WRITE_BACK);
         if (!rst && ctx_pending && ctx_ready) begin
@@ -1509,7 +1665,7 @@ module roce_req
                 rto_hold_q[lq]         <= 1'b0;
                 qp_recover_psn[lq]     <= 24'd0;
                 qp_rtx_epoch[lq]       <= '0;      // B6461：软复位要等效于一次 JTAG 重烧
-                qp_adp_lvl[lq]         <= adp_min_q;   // CSR 不随数据通路软复位，adp_min_q 有效
+                qp_adp_lvl[lq]         <= adp_init_q;  // 初值（CSR 不随数据通路软复位，adp_init_q 有效；同 lane 同一拍取同一值）
                 // qp_sq_producer / qp_fetch_issued / qp_fetch_done 不在这里清：
                 // 它们只由上面的取指块驱动，两个时钟块同时赋值会触发
                 // Error (13264) Can't resolve multiple constant drivers。
@@ -1521,6 +1677,8 @@ module roce_req
                 if (rx_header_valid && !rx_header_ready && !(tx_any && prefer_tx)) begin
                     rx_header_ready <= 1'b1;
                     header       <= rx_header;
+                    dbg_drop_q   <= dbg_arm_q && dbg_type_hit(rx_header, dbg_type_q);
+                    dbg_step_q   <= dbg_type_hit(rx_header, dbg_type_q);
                     qp_lidx       <= rx_header.qp_index[QP_W-1:LANE_BITS];
                     dispatch_reason     <= 2'd1;
                     prefer_tx    <= 1'b1;
@@ -1556,7 +1714,9 @@ module roce_req
                 recover_psn <= qp_recover_psn[qp_lidx];
                 rsp_last    <= qp_rsp_last[qp_lidx];
                 adp_lvl     <= qp_adp_lvl[qp_lidx];
+                adp_lvl_ld  <= qp_adp_lvl[qp_lidx];      // 本轮派发开始时的档位（进展回落按它算，见 adp_lvl_prog_q）
                 adp_rto     <= qp_rto_exp[qp_lidx];
+                adp_q       <= qp_q_eff[qp_lidx];        // 有效 Q（含下限）
                 rsp_back_q  <= 1'b0;                     // 只有 REQ_RX_CLASSIFY 的 READ 响应会置它（超时 / RNR 到期不经过那里）
                 // 本包头与快路径项是否吻合（header / qp_lidx 在 IDLE 已寄存，rc_* 在 FINISH / TRANSLATE_WAIT 之后不再变）
                 fp_hdr_q    <= (dispatch_reason == 2'd1) && (rc_qp == qp_lidx) && (header.psn == rc_psn_next) &&
@@ -1803,6 +1963,11 @@ module roce_req
                     event_rx_cnp_qp_l <= LANE_QPS'(1) << qp_lidx;
                     state <= REQ_DRAIN;
                     payload_drain <= 1'b1;
+                end else if (dbg_drop_q) begin
+                    // 调试开关：当作线上丢了——不计 RX_ACK / RX_NAK / RX_RNR_NAK，不碰 PSN、retry、定时器，只计 DBG_RX_DROP
+                    event_dbg_rx_drop <= 1'b1;
+                    state <= REQ_DRAIN;
+                    payload_drain <= 1'b1;
                 end else if (rx_retire_stale) begin
                     state <= REQ_DRAIN;                                   // 过期或越界
                     payload_drain <= 1'b1;
@@ -1890,12 +2055,12 @@ module roce_req
                 // 超时的 ADP 分类也在这里寄存（adp_rto / adp_lvl / qp_context 在 WAIT2 → DECIDE 之间不变）。
                 //   短超时 ⇔ 有效指数 < Q（此时有效指数 = lvl）；升 STEP 档到 Q 的那一次视为「累计满 1 个 Ttr」。
                 adp_short_q         <= adp_short_now;
-                adp_promote_q       <= (event_kind == EVENT_TIMEOUT) && adp_short_now && adp_reach_now;
                 adp_lvl_up_q        <= adp_reach_now ? adp_q_now : adp_lvl_sum[4:0];
                 //   retry_left / recovering / event_kind 在 WAIT2 → DECIDE 之间也不变（DECIDE 只能从本状态进入），
-                //   NAK / 超时分支的两个判定一并寄存。
-                rty_exc_q           <= (retry_left == 3'd0) && !adp_free_now;
+                //   NAK / 超时分支的判定与扣完之后的值一并寄存。§161：升到有效 Q 的那一次扣 2（retry_left ≤ 1 时报错）。
+                rty_exc_q           <= adp_promote_now ? (retry_left <= 3'd1) : ((retry_left == 3'd0) && !adp_free_now);
                 rty_dec_q           <= !(event_kind == EVENT_NAK_SEQUENCE && recovering) && !adp_free_now;
+                rty_next_q          <= retry_left - (adp_promote_now ? 3'd2 : 3'd1);
                 state <= REQ_WALK_DECIDE;
             end
             REQ_WALK_DECIDE: begin
@@ -1924,7 +2089,7 @@ module roce_req
                         retry_left <= qpc_retry(qp_context); recovering <= 1'b0;
                         rto_hold <= 1'b0;
                         timer_restart[qp_lidx] <= 1'b1;
-                        adp_lvl <= adp_min_q;                // 进展回到最小档
+                        adp_lvl <= adp_lvl_prog_q;           // 进展按 DEC_MODE 回落（复位值 = 不回落）
                         cqe_status  <= WCS_SUCCESS;
                         cqe_return_state <= REQ_WALK_START;
                         state   <= wqe_signaled ? REQ_CQE : REQ_WALK_START;
@@ -1934,7 +2099,7 @@ module roce_req
                         if ($signed(retire_psn - unacked_psn) > 0) begin
                             unacked_psn <= retire_psn; retry_left <= qpc_retry(qp_context); timer_restart[qp_lidx] <= 1'b1;
                             recovering <= 1'b0; rto_hold <= 1'b0;
-                            adp_lvl <= adp_min_q;            // 进展回到最小档
+                            adp_lvl <= adp_lvl_prog_q;       // 进展按 DEC_MODE 回落
                         end
                         state <= REQ_WRITE_BACK;
                     end
@@ -1951,18 +2116,16 @@ module roce_req
                         end else if (rty_exc_q) begin                // = retry_left == 0 且非 ADP 免扣（WAIT2 寄存）
                             cqe_status <= WCS_RETRY_EXC; cqe_signaled <= 1'b1; local_error <= 1'b1;
                             qp_set_error_l[qp_lidx] <= 1'b1; cqe_return_state <= REQ_WRITE_BACK; state <= REQ_CQE;
-                            event_adp_retx_to <= adp_promote_q;      // ADP 升到 ack_timeout 时 retry 已用完
                         end else begin
                             // 采纳「更新的洞」的 NAK 属进展信息（对端已收到上一段），不扣重传
                             // 配额；否则一次 16 包突发里对端逐洞回 NAK，7 次配额被烧完、回到
                             // status=12，等于换个方式复现原症状（审查 P2-1）。超时照常扣。
                             // ADP 短超时（未升到 ack_timeout）不扣——retry_count 按「累计约 1 个 Ttr 无进展扣 1 次」计（见文件头）。
-                            if (rty_dec_q)                           // WAIT2 寄存的扣 retry 条件
-                                retry_left <= retry_left - 3'd1;
+                            if (rty_dec_q)                           // WAIT2 寄存的扣 retry 条件与扣完之后的值（升到 Q 那次扣 2）
+                                retry_left <= rty_next_q;
                             if (event_kind == EVENT_TIMEOUT) begin
                                 if (adp_short_q) event_adp_retx <= 1'b1;
                                 else             event_retransmit_timeout <= 1'b1;
-                                event_adp_retx_to <= adp_promote_q;
                                 adp_lvl <= adp_lvl_up_q;             // 连续超时升档（封顶 ack_timeout）
                             end else               event_retransmit_nak <= 1'b1;
                             state <= REQ_RESTART;
@@ -2118,7 +2281,7 @@ module roce_req
                            retry_left  <= qpc_retry(qp_context);
                            recovering  <= 1'b0; rto_hold <= 1'b0;
                            timer_restart[qp_lidx] <= 1'b1;
-                           adp_lvl     <= adp_min_q;
+                           adp_lvl     <= adp_lvl_prog_q;   // 与 FINISH 相同，进展按 DEC_MODE 回落（复位 3 = 不回落；不能写死回 MIN）
                        end
                        dma_write_request_valid <= 1'b1;
                        dma_write_request_address  <= physical_address0;
@@ -2161,7 +2324,7 @@ module roce_req
                 retry_left <= qpc_retry(qp_context);
                 recovering <= 1'b0; rto_hold <= 1'b0;
                 timer_restart[qp_lidx] <= 1'b1;
-                adp_lvl <= adp_min_q;                        // READ 响应落地 = 进展，回到最小档
+                adp_lvl <= adp_lvl_prog_q;                   // READ 响应落地 = 进展，按 DEC_MODE 回落
                 // 重发还没发出（tx_index 仍指向本 READ）时收到了迟到的原响应：重发起点跟着后移，
                 // 本 READ 全部收齐则取消重发，保证 next_psn 不落在 unacked_psn 之前
                 if (tx_index == unacked_index && tx_started) begin
@@ -2242,7 +2405,7 @@ module roce_req
                     qp_unacked_psn[lq] <= qpc_sq_psn(qpc_last_write);
                     qp_retry_left[lq]  <= qpc_retry(qpc_last_write);
                     qp_rnr_retry_left[lq]  <= qpc_rnr_rty(qpc_last_write);
-                    qp_adp_lvl[lq]     <= adp_min_q;             // 新建 / 改状态从最小档起
+                    qp_adp_lvl[lq]     <= adp_init_q;            // 新建 / 改状态从初值起（MIN + 随机 & SPAN）
                 end else if (wb_go && (qp_lidx == QP_LW'(lq))) begin
                     qp_tx_index[lq]   <= tx_index;   qp_unacked_index[lq]  <= unacked_index;  qp_next_psn[lq] <= next_psn; qp_unacked_psn[lq] <= unacked_psn;
                     qp_tx_offset[lq]  <= tx_offset;  qp_tx_started[lq] <= tx_started; qp_retry_left[lq]  <= retry_left;  qp_rnr_retry_left[lq]  <= rnr_retry_left;

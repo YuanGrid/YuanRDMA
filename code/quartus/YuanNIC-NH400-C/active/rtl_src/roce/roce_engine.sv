@@ -166,6 +166,13 @@ module roce_engine
     input  wire                   adp_enable,
     input  wire  [4:0]            adp_min_exp,
     input  wire  [1:0]            adp_step,
+    input  wire  [1:0]            adp_dec_mode,     // REG_ADP[21:20] / [25:24]、REG_ACK_TMO_MIN[4:0]，直通 u_req
+    input  wire  [1:0]            adp_init_span,
+    input  wire  [4:0]            ack_tmo_min,
+    input  wire                   adp_lb_no_adp,    // REG_ADP[1]，直通 u_req
+    input  wire  [2:0]            dbg_rx_drop_type,  // REG_DBG_RX_DROP，直通 u_req
+    input  wire  [15:0]           dbg_rx_drop_rate,
+    output wire                   event_dbg_rx_drop,
     output wire                   event_adp_retx,
     output wire                   event_adp_retx_to,
     output wire                   event_access_error,
@@ -833,7 +840,10 @@ module roce_engine
         .event_retransmit_timeout(event_retransmit_timeout),
         .event_retransmit_nak(event_retransmit_nak),
         .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
+        .adp_dec_mode(adp_dec_mode), .adp_init_span(adp_init_span), .ack_tmo_min(ack_tmo_min),
+        .adp_lb_no_adp(adp_lb_no_adp),
         .event_adp_retx(event_adp_retx), .event_adp_retx_to(event_adp_retx_to),
+        .dbg_rx_drop_type(dbg_rx_drop_type), .dbg_rx_drop_rate(dbg_rx_drop_rate), .event_dbg_rx_drop(event_dbg_rx_drop),
         .event_rx_cnp(event_cnp_handled_lane),
         .event_rx_cnp_qp(event_rx_cnp_qp_lane),
         .debug_state(req_debug_state)

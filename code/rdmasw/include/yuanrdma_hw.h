@@ -28,6 +28,12 @@
  *   9) SQ doorbell record（YNRDMA_REG_CAPS2 / QPC dw13 / YNRDMA_SQ_DBR_*，见下方「SQ doorbell record」）
  *      ↔ roce_pkg.sv 的 REG_CAPS2 / qpc_sq_dbr_en ↔ roce_req.sv 的 sqd_*（record 地址公式写死在
  *      fetch_sq_address 里）↔ 内核 create_qp 的环分配 ↔ provider post_send ↔ test/sim/sq_dbr。
+ *  10) ADP / ack timeout 下限（YNRDMA_REG_ADP / YNRDMA_REG_ACK_TMO_MIN 的位段与复位值、CAPS2[1..3]、CAPS2[7]）
+ *      ↔ roce_pkg.sv 的 REG_ADP / REG_ACK_TMO_MIN / CAPS2_VALUE ↔ roce_csr.sv ↔ roce_req.sv（adp_lb_no_adp）↔ deploy/yuancli
+ *      ↔ test/sim/roce_csr_read、test/sim/common/roce_drv.py（init 里关下限）。
+ *  11) 收方向调试丢包（YNRDMA_REG_DBG_RX_DROP 的位段、CAPS2[5]、计数器 28 号）
+ *      ↔ roce_pkg.sv 的 REG_DBG_RX_DROP / CNT_DBG_RX_DROP ↔ roce_csr.sv ↔ roce_req.sv 的 dbg_* ↔ deploy/yuancli
+ *      ↔ test/sim/roce_csr_read、test/sim/req_retx_recover（场景 D）。
  *
  * 地址：CSR 块位于 PF0 BAR2 偏移 YNRDMA_BAR2_BASE（AVMM slot 0x017），1 MB AVMM 窗口，
  * 只支持 32 bit 访问（BAM -> AXI-Lite 桥只用 wstrb[3:0]）。
@@ -90,18 +96,52 @@
 #define YNRDMA_REG_CAPS2         0x0024
 #define   YNRDMA_CAPS2_SQ_DBR      (1u << 0) /* SQ doorbell record + 空闲 epoch（QPC dw13[0]，见下方） */
 #define   YNRDMA_CAPS2_ADP         (1u << 1) /* 请求方 ADP 自适应短超时：REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO */
+#define   YNRDMA_CAPS2_ADP_DEC     (1u << 2) /* REG_ADP 有 DEC_MODE / INIT_SPAN；ADP 开时 retry 总时长 ≈ retry_cnt × Ttr；ADP_RETX_TO 恒 0 */
+#define   YNRDMA_CAPS2_ACK_TMO_MIN (1u << 3) /* REG_ACK_TMO_MIN（ack timeout 下限）存在 */
+#define   YNRDMA_CAPS2_DBG_RX_DROP (1u << 5) /* REG_DBG_RX_DROP（收方向按类型丢 ACK / NAK 的调试开关）与计数器 DBG_RX_DROP 存在 */
+#define   YNRDMA_CAPS2_LB_NO_ADP   (1u << 7) /* REG_ADP[1] LB_NO_ADP 存在（本机目的 QP 是否走 ADP 短档的运行时开关） */
 #define   YNRDMA_CAPS2_ABSENT      0xdeadbeefu
 /* RW 请求方 ADP 自适应短超时（CAPS2[1] = 1 时存在；没有的镜像读回 0xdeadbeef、写无效）。
- * 每 QP 一个超时档 lvl：重传定时器按 min(lvl, QP ack_timeout) 到期（4.096 us × 2^lvl）；进展（ACK 推进 / READ 响应 /
- * WQE 退休）回到 MIN_EXP，连续超时每次升 STEP 档、封顶 ack_timeout。短超时不扣 retry，升到 ack_timeout 的那一次扣 1，
- * 对端永不应答时报 RETRY_EXC 的时刻在 [retry_cnt × Ttr, (retry_cnt+1) × Ttr) 内。复位值 0x00010601（开、MIN 6、STEP 1）。 */
+ * 每 QP 一个超时档 lvl：重传定时器按 min(lvl, 有效 Q) 到期（4.096 us × 2^lvl），有效 Q 见 REG_ACK_TMO_MIN；
+ * QP 建立 / 改状态时 lvl = MIN_EXP + 随机（INIT_SPAN），连续超时每次升 STEP 档、封顶有效 Q；进展（ACK 推进 /
+ * READ 响应 / WQE 退休，一个 ACK 只算一次）后按 DEC_MODE 回落。短超时不扣 retry。
+ * CAPS2[2] = 1 的镜像：升到有效 Q 的那一次扣 2，对端永不应答时报 RETRY_EXC 的时刻 ≈ retry_cnt × Ttr；
+ * CAPS2[2] = 0 的镜像：那一次扣 1，在 [retry_cnt × Ttr, (retry_cnt+1) × Ttr) 内，进展后一律回到 MIN_EXP。
+ * 复位值：CAPS2[7] = 1 为 0x03310A03（开、LB_NO_ADP 开、MIN 10、STEP 1、DEC_MODE 3、INIT_SPAN 3），
+ * CAPS2[7] = 0 且 CAPS2[2] = 1 为 0x03310A01，CAPS2[2] = 0 为 0x00010601。 */
 #define YNRDMA_REG_ADP           0x0028
-#define   YNRDMA_ADP_EN            (1u << 0)            /* 复位 1；0 = 只按 QP ack_timeout 超时（IBTA C9-141） */
-#define   YNRDMA_ADP_MIN_SHIFT     8                    /* [12:8] 最小档指数，复位 6（258～262 us，大于 128 QP
-                                                 * 全线速、MTU 1024 时每 QP 的 ACK 间隔约 195 us），0 当 1 */
+#define   YNRDMA_ADP_EN            (1u << 0)            /* 复位 1；0 = 只按有效 Q 超时（IBTA C9-141） */
+#define   YNRDMA_ADP_LB_NO_ADP     (1u << 1)            /* CAPS2[7]：复位 1 = 目的是本机（QPC dmac / dip 等于本卡）的 QP
+                                                 * 不走 ADP 短档，只按有效 Q 超时（本机环回无损，短超时只会空发）；
+                                                 * 0 = 本机目的 QP 也走 ADP。CAPS2[7] = 0 的镜像这一位读 0、写无效 */
+#define   YNRDMA_ADP_MIN_SHIFT     8                    /* [12:8] 最小档指数，复位 10（4.19 ms），0 当 1；要大于每 QP
+                                                 * 的 ACK 间隔（128 QP 全线速、MTU 1024 时约 195 us） */
 #define   YNRDMA_ADP_MIN_MASK      (0x1fu << 8)
 #define   YNRDMA_ADP_STEP_SHIFT    16                   /* [17:16] 连续超时每次升几档，复位 1，0 当 1 */
 #define   YNRDMA_ADP_STEP_MASK     (0x3u << 16)
+#define   YNRDMA_ADP_DEC_SHIFT     20                   /* [21:20] 进展后回落（CAPS2[2]）：0 降 2 档、1 降 1 档、
+                                                 * 2 回 MIN_EXP、3 不回落（复位）；下限都是 MIN_EXP */
+#define   YNRDMA_ADP_DEC_MASK      (0x3u << 20)
+#define     YNRDMA_ADP_DEC_DIV4      0u
+#define     YNRDMA_ADP_DEC_DIV2      1u
+#define     YNRDMA_ADP_DEC_LOW_BOUND 2u
+#define     YNRDMA_ADP_DEC_KEEP      3u
+#define   YNRDMA_ADP_SPAN_SHIFT    24                   /* [25:24] 初值随机范围（CAPS2[2]）：lvl = MIN_EXP + (随机 & SPAN)，
+                                                 * 复位 3（MIN..MIN+3） */
+#define   YNRDMA_ADP_SPAN_MASK     (0x3u << 24)
+/* RW ack timeout 下限（CAPS2[3] = 1 时存在；没有的镜像读回 0xdeadbeef、写无效）。与 ADP 开关无关。
+ * 有效 Q = max(min(QP ack_timeout, 20), MIN_EXP)；QP ack_timeout = 0（定时器关）不受影响。 */
+#define YNRDMA_REG_ACK_TMO_MIN   0x002C
+#define   YNRDMA_ACK_TMO_MIN_MASK  0x1fu                /* [4:0] 下限指数，复位 17（约 537 ms）；0 = 关；> 20 当 20 */
+/* 调试：收方向把对端发来的 ACK / NAK 当作线上丢了（请求方不处理），用来在板上造「只能等超时」的场景。复位 0 = 关；
+ * CAPS2[5] = 0 的镜像读回 0xdeadbeef、写无效。内核驱动不碰它，只由 yuancli 设置。 */
+#define YNRDMA_REG_DBG_RX_DROP   0x0034
+#define   YNRDMA_DBG_DROP_ACK      (1u << 0)           /* AETH syndrome[7:5] = 000 */
+#define   YNRDMA_DBG_DROP_NAK_SEQ  (1u << 1)           /* syndrome 0x60（PSN Sequence Error） */
+#define   YNRDMA_DBG_DROP_RNR      (1u << 2)           /* syndrome[7:5] = 001 */
+#define   YNRDMA_DBG_DROP_RATE_SHIFT 16                /* [31:16] 每个匹配包按 RATE / 65535 的概率丢；0 = 不丢。伪随机序列按匹配包
+                                                       * 走步、关（[2:0] = 0）时回种子：每次从关到开，丢包序列相同 */
+#define   YNRDMA_DBG_DROP_RATE_MASK  (0xffffu << 16)
 
 /* 表写口：先写 CMD_DATA[0..15]，再写 CMD；读回时 CMD_DATA 返回表项 */
 #define YNRDMA_REG_CMD_DATA(i)   (0x0100 + 4 * (i))  /* i = 0..15，共 64 B */
@@ -129,9 +169,11 @@ enum ynrdma_cnt {
 	YNRDMA_CNT_BAS_AW_HS, YNRDMA_CNT_BAS_W_LAST_HS, YNRDMA_CNT_BAS_B,
 	YNRDMA_CNT_BAS_AR_HS, YNRDMA_CNT_BAS_R_LAST,
 	YNRDMA_CNT_RESP_CYCLES, YNRDMA_CNT_PAGE_HIT, YNRDMA_CNT_PAGE_MISS,    /* 23..25：RX 开销分解与页缓存（roce_pkg 同号） */
-	/* 26..27（CAPS2[1]）：ADP 短超时触发的重发（对应 CX7 roce_adp_retrans）；ADP 连续超时升到 QP ack_timeout
-	 * （对应 roce_adp_retrans_to，每次扣一个 retry）。标准超时仍计 RETX_TIMEOUT。老镜像读这两个编号回 0。 */
+	/* 26..27（CAPS2[1]）：ADP 短超时触发的重发（对应 CX7 roce_adp_retrans，含升到有效 Q 的那一次）；
+	 * ADP_RETX_TO：CAPS2[2] = 0 的镜像计「ADP 连续超时升到 QP ack_timeout」（扣一个 retry），
+	 * CAPS2[2] = 1 的镜像恒 0（与 CX7 roce_adp_retrans_to 实测口径一致）。标准超时仍计 RETX_TIMEOUT。老镜像读这两个编号回 0。 */
 	YNRDMA_CNT_ADP_RETX, YNRDMA_CNT_ADP_RETX_TO,
+	YNRDMA_CNT_DBG_RX_DROP,                       /* 28（CAPS2[5]）：REG_DBG_RX_DROP 丢掉的 ACK / NAK；老镜像读 0 */
 	YNRDMA_CNT_NUM
 };
 

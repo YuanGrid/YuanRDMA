@@ -240,6 +240,12 @@ module roce_top
     wire         adp_enable;        // 来自 roce_csr REG_ADP，广播给每个 lane 的 roce_req
     wire [4:0]   adp_min_exp;
     wire [1:0]   adp_step;
+    wire [1:0]   adp_dec_mode;      // REG_ADP[21:20] / [25:24]、REG_ACK_TMO_MIN[4:0]，同样广播给每个 lane 的 roce_req
+    wire [1:0]   adp_init_span;
+    wire         adp_lb_no_adp;     // REG_ADP[1]，广播给每个 lane 的 roce_req
+    wire [4:0]   ack_tmo_min;
+    wire [2:0]   dbg_rx_drop_type;  // REG_DBG_RX_DROP，广播给每个 lane 的 roce_req
+    wire [15:0]  dbg_rx_drop_rate;
     wire [47:0]  local_mac;
     wire [31:0]  local_ip;
     wire         table_request, table_write_enable, table_ack, table_error;
@@ -315,6 +321,9 @@ module roce_top
         .upstream_write_response(csr_write_response),
         .ctrl_enable(ctrl_enable), .pfc_gate_enable(pfc_gate_enable), .loopback_enable(loopback_enable), .soft_rst(soft_rst), .local_mac(local_mac), .local_ip(local_ip),
         .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
+        .adp_dec_mode(adp_dec_mode), .adp_init_span(adp_init_span), .ack_tmo_min(ack_tmo_min),
+        .adp_lb_no_adp(adp_lb_no_adp),
+        .dbg_rx_drop_type(dbg_rx_drop_type), .dbg_rx_drop_rate(dbg_rx_drop_rate),
         .link_up(link_up_sync[1]),
         .table_request(table_request), .table_write_enable(table_write_enable), .table_select(table_select), .table_index(table_index),
         .table_write_data(table_write_data), .table_ack(table_ack), .table_error(table_error), .table_read_data(table_read_data),
@@ -639,7 +648,9 @@ module roce_top
     localparam int EV_ECN_MARK  = 16, EV_CNP_SENT  = 17, EV_CNP_HANDLED = 18, EV_CNP_IGNORED = 19;
     // ADP：进 0x0200 计数器（CNT_ADP_RETX / CNT_ADP_RETX_TO），合并器在 gen_event_merge_adp。
     localparam int EV_ADP_RETX  = 20, EV_ADP_RETX_TO = 21;
-    localparam int NEV          = 22;
+    // 收方向调试丢包，同样进 0x0200 计数器（CNT_DBG_RX_DROP），合并器沿用 gen_event_merge_adp（覆盖 EV_ADP_RETX..NEV-1）。
+    localparam int EV_DBG_RX_DROP = 22;
+    localparam int NEV          = 23;
     localparam int EVENT_MERGE_NUM = 16;
     wire [NEV-1:0][LANES-1:0] lane_event;
     wire [LANES*QP_NUM-1:0]   lane_rx_cnp_qp;       // 每个 lane 收到 CNP 的 QP（one-hot）
@@ -726,7 +737,11 @@ module roce_top
                 .event_rx_rnr(lane_event[EV_RX_RNR][lane]), .event_rnr_nak(lane_event[EV_RNR_NAK][lane]),
                 .event_retransmit_timeout(lane_event[EV_RETX_TO][lane]), .event_retransmit_nak(lane_event[EV_RETX_NAK][lane]),
                 .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
+                .adp_dec_mode(adp_dec_mode), .adp_init_span(adp_init_span), .ack_tmo_min(ack_tmo_min),
+                .adp_lb_no_adp(adp_lb_no_adp),
                 .event_adp_retx(lane_event[EV_ADP_RETX][lane]), .event_adp_retx_to(lane_event[EV_ADP_RETX_TO][lane]),
+                .dbg_rx_drop_type(dbg_rx_drop_type), .dbg_rx_drop_rate(dbg_rx_drop_rate),
+                .event_dbg_rx_drop(lane_event[EV_DBG_RX_DROP][lane]),
                 .event_access_error(lane_event[EV_ACCESS][lane]), .event_bad(lane_event[EV_BAD][lane]),
                 .event_page_hit(lane_event[EV_PAGE_HIT][lane]), .event_page_miss(lane_event[EV_PAGE_MISS][lane]),
                 .dbg_access_snapshot(acc_snapshot[lane*8*32 +: 8*32]),
@@ -1219,6 +1234,7 @@ module roce_top
     endgenerate
     assign counter_increment[CNT_ADP_RETX]      = merged_adp[EV_ADP_RETX];
     assign counter_increment[CNT_ADP_RETX_TO]   = merged_adp[EV_ADP_RETX_TO];
+    assign counter_increment[CNT_DBG_RX_DROP]   = merged_adp[EV_DBG_RX_DROP];
 
     assign counter_increment[CNT_TX_PKTS]       = merged_event[EV_TX_PACKET];
     assign counter_increment[CNT_RX_PKTS]       = merged_event[EV_RX_PACKET];

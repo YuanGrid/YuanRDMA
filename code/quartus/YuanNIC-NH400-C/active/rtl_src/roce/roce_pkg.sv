@@ -69,15 +69,42 @@ package roce_pkg;
     // 内核必须把 0xdeadbeef 当作 0（yuanrdma_hw.h YNRDMA_REG_CAPS2）。
     //   [0] SQ doorbell record + 空闲 epoch（roce_req 的 sqd_*，QPC dw13[0] 打开）
     //   [1] ADP 自适应短超时（REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO 存在）
+    //   [2] REG_ADP 有 DEC_MODE / INIT_SPAN 两个字段，ADP 开时 retry 总时长按 CX7（≈ retry_cnt × Ttr）
+    //   [3] REG_ACK_TMO_MIN 存在（ack timeout 下限）
+    //   [5] REG_DBG_RX_DROP 与计数器 DBG_RX_DROP 存在（收方向按类型丢 ACK / NAK 的调试开关）
+    //   [7] REG_ADP[1] LB_NO_ADP 存在（本机目的 QP 是否走 ADP 短档的运行时开关）
+    //   （[4]、[6] 留给 VLAN）
     localparam logic [19:0] REG_CAPS2      = 20'h00024;
-    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_0003;
-    // RW 请求方 ADP 自适应短超时（roce_req）。CAPS2[1] = 0 的镜像读这里回 0xdeadbeef。
-    //   [0]     EN       复位 1：开（对齐 CX7 roce_adp_retrans_en 默认 1）；0 = 只按 QP ack_timeout 超时（IBTA C9-141）
-    //   [12:8]  MIN_EXP  复位 6：最小档指数，超时 = 4.096 us × 2^MIN_EXP（6 → 258～262 us）；0 当 1。
-    //                    取值：CX7 只在 AckReq（本端每 64 包）回 ACK，128 QP 全线速、MTU 1024 时每 QP ACK 间隔约 195 us，
-    //                    最小档下沿 (2^MIN−1)×4.096 us 要大于它才不空发（4 → 61 us 约 38 QP、5 → 127 us 约 82 QP、6 → 258 us）
-    //   [17:16] STEP     复位 1：连续超时每次升几档（封顶 QP ack_timeout）；0 当 1
+    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF;
+    // RW 请求方 ADP 自适应短超时（roce_req）。CAPS2[1] = 0 的镜像读这里回 0xdeadbeef；CAPS2[2] = 0 的镜像 [31:18] 读 0、写无效。
+    // 复位值 0x03310A03 = 对端 CX7（fw 28.39.1002，ADP 默认 profile 0）实测行为+ LB_NO_ADP 开。
+    //   [0]     EN        复位 1：开（对齐 CX7 roce_adp_retrans_en 默认 1）；0 = 只按 QP ack_timeout 超时（IBTA C9-141）
+    //   [1]     LB_NO_ADP 复位 1：目的是本机（QPC dmac / dip = 本卡）的 QP 不走 ADP 短档，只按有效 Q 超时（环回已无损，
+    //                     应答 lane 排队会让本机目的 QP 没丢帧也短超时）；0 = 本机目的 QP 也走 ADP。roce_req 编译期参数 LB_NO_ADP = 0
+    //                     时这一位不起作用。CAPS2[7] = 0 的镜像这一位读 0、写无效
+    //   [12:8]  MIN_EXP   复位 10：最小档指数，超时 = 4.096 us × 2^MIN_EXP（10 → 4.19 ms）；0 当 1。
+    //                     CX7 实测首次超时 3.7～33 ms（4.096 ms 的 1～8 倍），对应指数 10～13；最小档下沿 (2^MIN−1)×4.096 us
+    //                     还要大于每 QP 两次 ACK 的间隔（128 QP 全线速、MTU 1024 约 195 us），10 远大于它
+    //   [17:16] STEP      复位 1：连续超时每次升几档（封顶有效 Q）；0 当 1
+    //   [21:20] DEC_MODE  复位 3：进展（ACK 推进 / WQE 退休 / READ 响应落地）后档位怎么回落，编码同 NVIDIA PRM 的 dec_mode：
+    //                     0 = TO_DIV_4（降 2 档）、1 = TO_DIV_2（降 1 档）、2 = TO_LOW_BOUND（回 MIN，原行为）、3 = 不回落（CX7 实测）；
+    //                     下限都是 MIN。一次派发（一个 ACK / 一个 READ 响应）只算一次进展
+    //   [25:24] INIT_SPAN 复位 3：QP 新建 / 改状态 / 软复位时档位 = MIN + (随机 & SPAN)（饱和到 31），各 QP 错开首次超时（CX7 同样随机化）
     localparam logic [19:0] REG_ADP        = 20'h00028;
+    // RW ack timeout 下限（roce_req；CX7 ROCE_ACCL.min_ack_timeout_limit_disabled = 0 时固件把 ack timeout 抬到 2^17）。
+    // CAPS2[3] = 0 的镜像读这里回 0xdeadbeef、写无效。与 ADP 无关（ADP 关时同样生效），所以单独一个寄存器。
+    //   [4:0]   MIN_EXP   复位 17：QP ack_timeout 非 0 且小于它时按它算（IBTA C9-140：厂商定最小值、可以用它代替）；
+    //                     0 = 关（只按 QP 值）；> 20 当 20（定时器 21 位）。QP ack_timeout = 0（定时器关）不受影响
+    localparam logic [19:0] REG_ACK_TMO_MIN = 20'h0002C;
+    // RW 收方向调试丢包（roce_req）：把对端发来的 ACK / NAK 当作线上丢了（请求方不处理、不计 RX_ACK / RX_NAK / RX_RNR_NAK），
+    // 用来在板上造「ACK / NAK 丢了只能等超时」的场景、量 ADP。CAPS2[5] = 0 的镜像读这里回 0xdeadbeef、写无效。复位 0 = 关。
+    //   [0]     ACK       丢 ACK（AETH syndrome[7:5] = 000）
+    //   [1]     NAK_SEQ   丢 NAK-PSN Sequence Error（syndrome 0x60）
+    //   [2]     RNR       丢 RNR NAK（syndrome[7:5] = 001）
+    //   [31:16] RATE      每个匹配的包按概率 RATE / 65535 丢：0 = 不丢，0xFFFF = 全丢。每 lane 一个开关专用的 16 位 LFSR，
+    //                     每接收一个匹配包跳 16 步（相邻两次不相关、不成串）、TYPE = 0 时回到种子：每次从关到开，第 k 个匹配包丢不丢是确定的（可复现）
+    //   只看 opcode = Acknowledge 的包（READ 响应不在内）；只丢通过 QP / 状态检查的包。丢掉的计 CNT_DBG_RX_DROP。
+    localparam logic [19:0] REG_DBG_RX_DROP = 20'h00034;
     localparam logic [19:0] REG_CMD_DATA   = 20'h00100; // 16 x 32 bit
     localparam logic [19:0] REG_CMD        = 20'h00140;
     localparam logic [19:0] REG_CMD_STATUS = 20'h00144;
@@ -164,11 +191,13 @@ package roce_pkg;
     // resp 非 IDLE 窗口，差值恒 0，测不到任何东西。换成命中计数后可直接验收"首包也走页缓存"。
     localparam int CNT_PAGE_HIT         = 24; // roce_resp 页缓存命中次数（WRITE 包；B0125 起含 RC SEND 续包）
     localparam int CNT_PAGE_MISS        = 25; // roce_resp 页缓存未命中（走真翻译）次数，计 WRITE 与 RC SEND 续包
-    // ADP：ADP 短超时触发的重发次数（对齐 CX7 roce_adp_retrans）；ADP 连续超时升到 QP ack_timeout 的次数
-    // （对齐 CX7 roce_adp_retrans_to，每次扣一个 retry）。标准超时（ADP 关或已在 ack_timeout 档）仍计 RETX_TIMEOUT。
+    // ADP：ADP 短超时触发的重发次数（对齐 CX7 roce_adp_retrans，含升到有效 Q 的那一次）；CNT_ADP_RETX_TO 原为「ADP 连续超时
+    // 升到 QP ack_timeout 的次数」，按 CX7 实测口径恒 0（地址保留）。标准超时（ADP 关或已在有效 Q 档）仍计 RETX_TIMEOUT。
     localparam int CNT_ADP_RETX         = 26;
     localparam int CNT_ADP_RETX_TO      = 27;
-    localparam int CNT_NUM              = 28;
+    // REG_DBG_RX_DROP 丢掉的 ACK / NAK 个数（四个 lane 合计；CAPS2[5] = 0 的镜像读 0）
+    localparam int CNT_DBG_RX_DROP      = 28;
+    localparam int CNT_NUM              = 29;
 
     // QP 状态
     localparam logic [2:0] QPS_RESET = 3'd0;
