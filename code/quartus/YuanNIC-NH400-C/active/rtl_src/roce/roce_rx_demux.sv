@@ -9,7 +9,7 @@
 //    header_ready 来自 roce_rx_disp 的 !busy，后者要等 roce_resp 走到 WRITE_BACK 才清
 //    （实测 16.000 拍/包）。一个包进了忙 lane，整条共享流就被堵住，后面发给空闲 lane
 //    的包全部排队。B6405/B6406 实测 `-q 4` server write 48.36 Gb/s ≈ `-q 1` 的 50.29，
-//    而 server read `-q 4` 能到 281.77（它不经过这条链）。见 §33.4。
+//    而 server read `-q 4` 能到 281.77（它不经过这条链）。
 //
 // 2) **单条 CDC 的带宽天花板**。1024 bit @ core_clk 100 MHz = 102.4 Gb/s，扣掉帧开销
 //    （1 KB 帧占 9 拍，payload 8 拍）后 payload 上限约 91 Gb/s。`-q 4` 的 client read
@@ -76,7 +76,7 @@ module roce_rx_demux
     output wire [3:0]          debug_state,
     // 每 lane 统计（core_clk 域，格雷码跨过来）。B6408 加。
     //   为什么需要：B6407 上板时 RX_DROP 一度被当作「每 lane FIFO 溢出」的证据，
-    //   实际它来自 roce_rx_front 的 staging FIFO，见 §35.4。demux 自己的丢弃/阻塞
+    //   实际它来自 roce_rx_front 的 staging FIFO。demux 自己的丢弃/阻塞
     //   完全没有观测口，只能从 RX_DUP / RX_SEQ_ERR / RETX_NAK 间接推断，归因成本很高。
     //   这里按 lane 分开计数，才能直接回答「是哪个 lane 被堵」。
     output wire [LANES*32-1:0] lane_frames,     // 该 lane 收进的帧数（SOP 拍计数）

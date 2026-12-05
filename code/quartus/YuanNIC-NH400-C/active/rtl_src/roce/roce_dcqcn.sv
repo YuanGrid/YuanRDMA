@@ -551,7 +551,7 @@ module roce_dcqcn #(
             if (dcqcn_en && (|(~tx_rate_ready))) cnt_g[CNT_STALL_TICK] <= cnt_g[CNT_STALL_TICK] + 32'd1;
             // ---- CNP 事件：置 cnp_seen + 计数
             // EN=0 时只计数、不锁存 cnp_seen，并把已锁存的清掉：B6432 上板发现 EN=0 期间收到的 CNP
-            // 留下 cnp_seen=1，EN 一打开就被消费成一次降速（§56.5 Q2 的 rate_dec +1）。
+            // 留下 cnp_seen=1，EN 一打开就被消费成一次降速（rate_dec 多 +1）。
             if (!dcqcn_en)
                 for (qi = 0; qi < QP_NUM; qi = qi + 1) qp_cnp_seen[qi] <= 1'b0;
             if (ev_cnp_any) begin

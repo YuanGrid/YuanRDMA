@@ -441,7 +441,7 @@ module roce_engine
     // u_write_data_skid|skid_valid 走线占 87%、−0.204 ns（lane 0/2）。这个握手位一旦锁存错，写数据会
     // 多拍/漏拍，u_resp 的 SEND 游标随之错位——SEND 续包每包都按游标做完整翻译，越界报 access error；
     // WRITE 续包走页缓存，同样的错位只会静默写错数据。B6432 上 server send_bw ~50% 轮次 remote access
-    // error（§56.7）。第二级放在 u_dma 一侧：组合 ready 只走短线，两级之间是寄存器到寄存器的长线。
+    // error。第二级放在 u_dma 一侧：组合 ready 只走短线，两级之间是寄存器到寄存器的长线。
     // 代价：写数据多 1 拍固定延迟，吞吐不变；u_dma 收请求不看数据（见上），不引入互锁。
     roce_skid #(.WIDTH(WR_DW)) u_write_data_skid2 (
         .clk(core_clk), .rst(rst_glue),
@@ -962,11 +962,11 @@ module roce_engine
         // UD 的 DETH：CNP 不是 UD，这两项必须显式清零。
         // cnp_job 是全字段 assignment pattern，加字段时漏写会直接编译报错（Verilator
         // "Assignment pattern missed initializing elements"）；但即使编译器放过的情形，
-        // 未赋值留下的 X / 上一包残留也会顺着 roce_tx 的 header_computed 进帧（§76.5 的教训），
+        // 未赋值留下的 X / 上一包残留也会顺着 roce_tx 的 header_computed 进帧，
         // 所以这里按「先清零再逐字段填」的口径写明白。
         deth_qkey: 32'd0,
         deth_src_qp: 24'd0,
-        // B6461：CNP 不是重传任务。代际判据必须与 rtx 相与，这里显式清零（同 §76.5 的口径）。
+        // B6461：CNP 不是重传任务。代际判据必须与 rtx 相与，这里显式清零（同上面的口径）。
         rtx: 1'b0,
         rtx_epoch: '0,
         // VLAN 跟 QP（QPC dw14），PCP 用 CNP_PCP（对齐 mlx5 cnp_802p_prio，默认 6）

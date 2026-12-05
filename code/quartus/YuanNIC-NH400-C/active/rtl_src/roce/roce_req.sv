@@ -183,7 +183,7 @@ module roce_req
     output reg                     tx_job_valid,
     input  wire                    tx_job_ready,
     output tx_job_t                tx_job,
-    // 重传代际的下发边带（B6461，直连同一 lane 的 roce_tx；见 roce-optimization-log.md §111）。
+    // 重传代际的下发边带（B6461，直连同一 lane 的 roce_tx）。
     // 每次 REQ_RESTART 把本 QP 的代际 +1 并在那一拍脉冲一拍：roce_tx 据此把在途 FIFO 里
     // 还排着的上一批重传任务整包丢弃（判据是任务里的 rtx / rtx_epoch，见 roce_pkg 的 tx_job_t）。
     output reg                     rtx_epoch_valid,
@@ -801,8 +801,7 @@ module roce_req
     //   REQ_RESTART 只把 next_psn 拨回重发起点，此刻一个重传包都还没产生；如果这里就 restart
     //   定时器（NAK 触发的 recovery 里 next_psn=retire_psn > unacked_psn，自动保持条件
     //   unacked==next 不成立），RTO 会从"还没发"开始计时。出口被按住（PFC/DCQCN 挡住派发、
-    //   或 DMA 读不回来导致 tx_job_ready 长期为低）时，一次超时就白白扣掉一次重传——
-    //   tmp-4qp-sendbw-diagnosis.md §3 第 3 环。
+    //   或 DMA 读不回来导致 tx_job_ready 长期为低）时，一次超时就白白扣掉一次重传。
     //   rto_hold 在 REQ_RESTART 置起、在第一个重传 job 握手成功那一拍清掉，同时 restart 定时器；
     //   按住期间 unacked_psn/next_psn 不动、定时器不跑，不会空烧重试次数。
     reg  [LANE_QPS-1:0] rto_hold_q;                // lane 局部：本 QP 的重发还没上线
@@ -1193,8 +1192,8 @@ module roce_req
     end
 
     // B6418：写回后那拍不再把 qp_index 挡掉，而是用「写回值本身」算出的资格位替换它。
-    //   B6417 的挡法让单 QP 每包在 IDLE 白等 1 拍（每包 14.25 → 14.64 拍，client write −2.6%，
-    //   roce-optimization-log §44.3）；多 QP 时 round-robin 能选别的 QP 填上，所以只伤单 QP。
+    //   B6417 的挡法让单 QP 每包在 IDLE 白等 1 拍（每包 14.25 → 14.64 拍，client write −2.6%）；
+    //   多 QP 时 round-robin 能选别的 QP 填上，所以只伤单 QP。
     //   REQ_WRITE_BACK 那拍状态机工作副本（tx_index / next_psn / unacked_psn / local_error / rnr_waiting）
     //   就是要写进 qp_* 的值（同一 always 块里写回排在 qp_state_change 之后，同拍写回优先），
     //   所以在那拍寄存 tx_self_eligible_q，下一拍 IDLE 用它代替 tx_eligible_q[qp_index]——
@@ -1357,7 +1356,7 @@ module roce_req
     assign rx_payload_ready  = payload_forward ? dma_write_ready : (payload_drain && !payload_consumed);   // 已收完就不能再接下一包的数据
 
     // ------------------------------------------------------------ 包间流水（B6458）
-    // 问题（roce-optimization-log §101/§102）：单 QP、MTU 1024 在板上是 13.13 拍/包，
+    // 问题：单 QP、MTU 1024 在板上是 13.13 拍/包，
     //   而 roce_tx 的组包结构上限是 9 拍/包（1 PREP + 8 payload）。台子 `tx_payload_supply`
     //   直接喂 roce_tx 的 job 口能跑到 9.00 拍，说明 rd_align + roce_tx 两级本身够用。
     //   改前实测（定向台子 test/sim/req_tx_pipeline，基线 13.000 拍/包恒定为 13）：
@@ -1372,7 +1371,7 @@ module roce_req
     //   下一拍进 TX_ADDRESS 读到就是下一包的状态，与「写回 qp_* 数组、回 IDLE、LOAD 再读回来」
     //   逐位相同；不需要任何新缓冲。WQE 内 tx_index 不变，所以 WQE 环与 meta 环的读地址也不变。
     // 为什么只跨到「同一 WQE 内」：跨 WQE 要重新做派遣资格（PFC / DCQCN / local_error /
-    //   PSN 窗口 / 取指是否到齐），那是 tx_eligible_q 与 tx_self_eligible_q 的语义（§44.3），
+    //   PSN 窗口 / 取指是否到齐），那是 tx_eligible_q 与 tx_self_eligible_q 的语义，
     //   本轮不动。WQE 内继续发送本来就不受这些门控：PFC 与 DCQCN 都只挡「新 WQE 派发」，
     //   已派发的包要发完（见 tx_pfc_blocked_q / tx_rate_ready 的注释）。
     // 以下任一条成立就照原路回 REQ_WRITE_BACK（写回工作副本、回 IDLE 重新仲裁）：
@@ -1874,7 +1873,7 @@ module roce_req
                 tx_job.header_skip      <= 7'd128 - tx_header_length(push_opcode);
                 tx_job.ip_total_length  <= tx_ip_total_length(push_opcode, chunk_length);
                 tx_job.frame_length     <= tx_frame_length(push_opcode, chunk_length);
-                // §70：G0.1 加派生长度时把这行替换掉了，载荷首地址恒 0（B6439 上板带宽腰斩）
+                // B6439 加派生长度时曾误把这行替换掉，载荷首地址恒 0，上板带宽腰斩
                 tx_job.physical_address0      <= physical_address0;
                 tx_job.physical_page1         <= physical_page1;
                 // S3：组头字段随任务带给 roce_tx（qp_context 在 REQ_LOAD 已装载、本拍稳定）

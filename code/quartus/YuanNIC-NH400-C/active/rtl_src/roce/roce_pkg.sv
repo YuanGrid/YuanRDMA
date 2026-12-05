@@ -220,8 +220,8 @@ package roce_pkg;
     // 读法：cnt/RX_PKTS 即均值。**必须取前后快照做差**：32 位 × 100 MHz = 43 s 回绕，
     // 直接拿绝对值除 RX_PKTS 会得到荒谬的小数（B6389 实测踩到 0.76 拍/包）。
     localparam int CNT_RESP_CYCLES      = 23; // roce_resp main_state != IDLE 的拍数
-    // B6390：24 号从 CNT_DISP_BUSY_CYCLES 换成 CNT_PAGE_HIT。原 DISP_BUSY 已被 B6389 实测证否
-    // （roce-log §25.3）：纯 WRITE 流量下它与 RESP_CYCLES 逐拍相等，因为 disp busy 窗口正好等于
+    // B6390：24 号从 CNT_DISP_BUSY_CYCLES 换成 CNT_PAGE_HIT。原 DISP_BUSY 已被 B6389 实测证否：
+    // 纯 WRITE 流量下它与 RESP_CYCLES 逐拍相等，因为 disp busy 窗口正好等于
     // resp 非 IDLE 窗口，差值恒 0，测不到任何东西。换成命中计数后可直接验收"首包也走页缓存"。
     localparam int CNT_PAGE_HIT         = 24; // roce_resp 页缓存命中次数（WRITE 包；B0125 起含 RC SEND 续包）
     localparam int CNT_PAGE_MISS        = 25; // roce_resp 页缓存未命中（走真翻译）次数，计 WRITE 与 RC SEND 续包
@@ -480,7 +480,7 @@ package roce_pkg;
         logic [19:0] csum_base;
         // 派生长度（B6439）：全部是 (opcode, payload_length) 的纯函数，由产生方算好随任务流过
         // 在途 FIFO，PREP 拍直接读寄存器，不再在 FIFO 出口做 4 项译码求和 + 两级加法 + 反相。
-        // 见 roce-optimization-log.md §68：B6438 最差 core 路径 (u_inflight → add_4/5/87/86/88 →
+        // B6438 最差 core 路径 (u_inflight → add_4/5/87/86/88 →
         // u_skip_align|out_data) 就是这条链，−0.301 ns。
         logic [6:0]  header_length;         // 54 + extension_length
         logic [6:0]  header_skip;           // 128 - header_length，直接喂 skip_align.meta_skip
@@ -491,18 +491,18 @@ package roce_pkg;
         // DETH 里只有 Q_Key 和源 QPN 需要另带（IBTA §9.8.5：DETH = Q_Key 4 B + src QP 3 B + 保留 1 B）。
         // roce_tx 在组头时把 deth_qkey 写 [432 +: 32]、deth_src_qp 写 [464 +: 24]、字节 61 保留 0。
         //
-        // 【同步义务，roce-optimization-log.md §76.5 的教训】加字段必须同时改这三处，漏一处必静默错位：
+        // 【同步义务】加字段必须同时改这三处，漏一处必静默错位：
         //   1) roce_engine.sv 的 CNP 全字段赋值（cnp_job 的 '{...} 是 assignment pattern，
         //      少一个字段直接编译报错；但要显式补 deth_qkey: 32'd0, deth_src_qp: 24'd0 才算写清）；
         //   2) test/sim/common/roce_hw.py 的 TX_JOB_FIELDS（顺序 + 位宽，新字段追加在**末尾**）；
         //   3) pack_tx_job() 的默认值（缺字段会被 pack_fields 当 0 填，但顺序错就是整条任务错位）。
         logic [31:0] deth_qkey;             // 主机序（组头时 swap32 成网络序）
         logic [23:0] deth_src_qp;           // 源 QPN，组头时 swap24
-        // ---- B6461：重传代际（只服务 roce_tx 在途 FIFO 的丢弃钩子，见 roce-optimization-log.md §111）
+        // ---- B6461：重传代际（只服务 roce_tx 在途 FIFO 的丢弃钩子）
         // rtx=1 表示「本任务是某 QP 某一次 go-back-N 重发批次里的包」，rtx_epoch 是入队时的批次号。
         // roce_req 在**每次** REQ_RESTART 把该 QP 的代际 +1，并经 rtx_epoch_notify 边带告诉 roce_tx；
         // roce_tx 在 PREP 拍发现 rtx=1 且代际 != 该 QP 的当前值 → 整包丢弃（含它自己的 DMA 读拍）。
-        // 依据（§108.2 第 3 条）：REQ_RESTART 只拨回 next_psn / tx_index，已经排进 32 深在途 FIFO 的
+        // 依据：REQ_RESTART 只拨回 next_psn / tx_index，已经排进 32 深在途 FIFO 的
         // 上一批重传没有 flush 钩子，第二批复发时两批会一起上线。
         // rtx=0（首次发送 / 响应方 / CNP）时这两项恒 0，**永不被丢弃**——丢弃判据必须与 rtx 相与。
         logic        rtx;

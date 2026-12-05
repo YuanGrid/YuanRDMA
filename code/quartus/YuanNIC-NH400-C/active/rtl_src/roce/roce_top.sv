@@ -437,7 +437,7 @@ module roce_top
     // ---- BAS 计数的边界寄存（时序 G0.4 第 2 处，单独拆出来合入）
     //
     // 违例来源：u_bas_mon → u_csr / u_debug，数据延迟 4.381 ns 里 2.934 是 IC，
-    // 其中一跳从 X143 走到 X293（150 列、2.398 ns）。原因是 §65 的 LL_BAS_MON 把
+    // 其中一跳从 X143 走到 X293（150 列、2.398 ns）。原因是 LL_BAS_MON 区域约束把
     // u_bas_mon 钉在保留区右缘 (132,196)-(143,215)，而 u_debug / u_csr 在 X293..305
     // ——区域约束本身没错（它治的是 BAS 总线那一侧），错的是让计数器**组合**穿过这段距离。
     //
@@ -451,7 +451,7 @@ module roce_top
     //      -> 每 lane 一份 parse -> 对应 lane 的引擎
     //
     // B6407 方案 A：原来「单份 parse + roce_rx_qpn_split」有两个天花板——
-    //   (1) HOL 阻塞：一个包进了忙 lane，整条共享流被堵住（§33.4 的 -q 4 不涨）；
+    //   (1) HOL 阻塞：一个包进了忙 lane，整条共享流被堵住（`-q 4` 不涨）；
     //   (2) 单条 CDC 102.4 Gb/s，`-q 4` 读需要的 116 Gb/s 永远到不了。
     // 现在分流放在 CDC 之前（mac_clk 域，首拍即可解出 dest_qpn），每 lane 独立过域、独立解析。
     localparam int HDR_W = $bits(rx_hdr_t);
@@ -987,7 +987,7 @@ module roce_top
                                                              // 源字 roce_tx.sv 的 debug_state 低两位才是 build_state：
                                                              //   [9:5] inflight  [4:2] skip_align  [1:0] build_state
                                                              // 曾写成 [+2 -: 2]，取到 {skip_align[0], build_state[1]}，
-                                                             // 结果 0x056C[1:0] 恒读 0 或 2、永远读不到 PAYLOAD（§37.5）。
+                                                             // 结果 0x056C[1:0] 恒读 0 或 2、永远读不到 PAYLOAD。
                                                              lane_tx_debug_state[dl*10 + 1 -: 2]};
             assign lane_qp_index_flat       [dl*QP_W +: QP_W] = qpi;
             // S3：直接用 u_req 的 qp_context 快照（就是 qpi 这个 QP 的 QPC），不再按 qpi 选路

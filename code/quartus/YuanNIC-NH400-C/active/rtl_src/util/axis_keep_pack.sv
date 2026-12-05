@@ -48,7 +48,7 @@ module axis_keep_pack #(
     // 打包后本拍的有效字节数，与 m_axis_tkeep 同拍、同一套编码（下游 rdma_timestamp_mark 的约定）：
     //   [6:0] = 1..127，bit7 = 1 表示整拍 TDATA_WIDTH/8 字节
     // 在输出寄存级由已寄存的 keep 算，替代 YuanRDMA 里对 128 位 keep 的 popcount 归约，
-    // 把那条组合路径从 pcie_app_clk 的时序里去掉（B6437 pld_clkout −0.332 / 398 端点，见优化日志 §62.2）。
+    // 把那条组合路径从 pcie_app_clk 的时序里去掉（B6437 pld_clkout −0.332 / 398 端点）。
     output  wire    [7:0]                   m_axis_tbyte_num
 );
     localparam  KW                          = TDATA_WIDTH/8;

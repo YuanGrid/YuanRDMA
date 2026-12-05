@@ -256,7 +256,7 @@ module YuanRDMA (
 
    // H2D 末拍有效字节数：B6438 起由 axis_keep_pack 在输出寄存级算出（m_axis_tbyte_num），
    // 这里不再对 128 位 keep 做 popcount —— 那条组合路径是 pcie_app_clk 上的违例来源
-   // （优化日志 §62.2：u82→uxx 398 端点、最差 −0.332）。编码约定见 axis_keep_pack.sv。
+   // （u82→uxx 398 端点、最差 −0.332）。编码约定见 axis_keep_pack.sv。
 
  
 
@@ -399,7 +399,7 @@ axis_keep_pack #(
         //
         // B6438：字节数改由打包器在输出寄存级算出（m_axis_tbyte_num），这里只接一个已寄存的
         // 8 位侧带。原先在此处对 128 位 keep 做 popcount 归约，是 pcie_app_clk 上 u82→uxx
-        // 398 端点、最差 −0.332 的二次路径（优化日志 §62.2）。
+        // 398 端点、最差 −0.332 的二次路径。
         .s_axis_tkeep                       ( {120'd0, h2d_axi_st_byte_num} ),
         .s_axis_tlast                       ( h2d_axi_st_tlast  ),
         .s_axis_tid                         ( h2d_axi_st_tid   ),
@@ -1365,7 +1365,7 @@ axis_keep_pack #(
         // 必须与 clk200m.ip 的 outclk1 一致（250 MHz 分支 = 250.0，周期 4.000 ns；B6409–B6415 是 125 MHz）。
         // 这里漏改过一次：B6409 只改了 roce_top/engine/csr/req 的默认值，本行是显式传参，
         // 把默认值全盖掉，导致 REG_CORE_CLOCK 读 100、TICK_CYCLES 410 拍而非 512
-        // （RNR/重传定时器提前 25%），见 roce-optimization-log.md §37.5。
+        // （RNR/重传定时器提前 25%）。
         .CORE_CLOCK_MHZ                     (250                )
     )
     u99_roce_top

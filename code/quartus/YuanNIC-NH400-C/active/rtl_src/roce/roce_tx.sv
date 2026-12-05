@@ -59,7 +59,7 @@ module roce_tx
     output wire  [$clog2(DW/8)-1:0] frame_last_beat_bytes,     // 末拍（不含 ICRC）有效字节数，0 表示 DW/8
     output wire  [TX_SB_W-1:0]     frame_sb,                  // 本帧发送边带 {egress_prio, vlan_en, PCP, VID}（roce_pkg TX_SB_W），整帧每拍相同
     input  wire  [1:0]             cnp_bth_flags,             // B6434：{FECN, BECN}，只对 CNP 生效（默认 2'b01）
-    // 重传代际的下发边带（B6461，来自同一 lane 的 roce_req；见 roce-optimization-log.md §111）。
+    // 重传代际的下发边带（B6461，来自同一 lane 的 roce_req）。
     // roce_req 在**每次** REQ_RESTART 把该 QP 的代际 +1 并在那一拍发一个脉冲；本模块按 QP 记下当前值。
     // 在途 FIFO 里还排着的上一批重传任务代际不符 → PREP 拍整包丢弃（含它自己的 DMA 读拍）。
     // 判据必须与任务里的 rtx 相与：首次发送 / 响应方 / CNP 的 rtx 恒 0，永不被丢弃。
@@ -91,12 +91,12 @@ module roce_tx
     assign    issue_job = tx_job[issue_pick];
     // 在途 FIFO 深度（B6413：8 → 16；B6457：16 → 32；B0122：32 → 64）。
     //
-    // 依据（§36.9 / §37）：1 MB 读响应的包率不随 core_clk 变化（100 MHz 8.88 Mpps、
+    // 依据：1 MB 读响应的包率不随 core_clk 变化（100 MHz 8.88 Mpps、
     // 125 MHz 9.53 Mpps），而 8 / 包率 在两个频率下都约等于 840~900 ns，正是 PCIe 读往返；
     // 上板用 0x0578[15:8] 采到未完成 AR 数 p50 = 9、p90 = 10、max = 11，说明每个响应包的
     // 1024 B DMA 读把槽位占满。加深后上限由组包侧的 9 拍/包给出（13.89 Mpps ≈ 113.8 Gb/s）。
     //
-    // B6457 改 32 的依据（roce-optimization-log.md §101，定向台子 test/sim/tx_inflight_rtt）：
+    // B6457 改 32 的依据（定向台子 test/sim/tx_inflight_rtt）：
     // MTU 1024 下单 QP 实测 143.86 Gb/s = 14.24 拍/包（core 250 MHz），比组包侧结构上限
     // 9 拍多出 6.24 拍。台子显式注入 PCIe 读延迟扫描，确认这 6.24 拍就是槽位不够：
     //   RTT 0/220/440 ns → 9.00 拍；RTT 860 ns（板上实测）→ 12.00 拍；1720 ns → 26.36 拍，
@@ -180,7 +180,7 @@ module roce_tx
     tx_job_t      build_job;             // 别名，强调下面这一整段读的是 FIFO 输出
     assign build_job = build_job_head;
 
-    // ------------------------------------------------------------ 重传代际表（B6461，§108.2 第 3 条）
+    // ------------------------------------------------------------ 重传代际表（B6461）
     // 每 QP 一个「当前重发批次号」。写入只有 roce_req 的 REQ_RESTART 脉冲一个来源（一拍一个 QP），
     // 所以是一写一读的小表：32 项 × RTX_EPOCH_W 位（LANE_QPS 项，不是 QP_NUM——每 lane 只服务自己的 QP）。
     //
@@ -216,7 +216,7 @@ module roce_tx
     // B6439：extension_length / header_length / header_skip / ip_total_length / frame_length
     // 全部由产生方算好、随 tx_job 流过在途 FIFO，PREP 拍只读寄存器。
     // B6438 的 core −0.301 ns 最差路径正是「FIFO 出口 → 这四项译码求和 → add_4/5/87/86/88
-    // → skip_align 移位」，见 roce-optimization-log.md §68。
+    // → skip_align 移位」。
     wire [1:0] job_pad_count   = tx_pad_count(build_job.payload_length);
     wire [15:0] computed_ip_total_length = build_job.ip_total_length;
 
@@ -300,7 +300,7 @@ module roce_tx
     // 1024 bit（B6386）：一拍 128 B，最长头 74 B 也装得进，所有包都是**单拍头**，
     // BUILD_HEADER_BEAT1 状态整个删掉。skip 恒为 128 - header_length。
     //
-    // 历史（512 bit，§23）：那时头长 <= 64 的对齐到 64 B 以避开 skip_align 的
+    // 历史（512 bit 数据通路时）：那时头长 <= 64 的对齐到 64 B 以避开 skip_align 的
     // first_useful_beat=1，否则第 0 拍整拍被丢弃。1024 下 skip < 128 = BEAT_BYTES，
     // first_useful_beat 恒 0，这个区分不再需要，统一对齐到 128 B。
     wire [SKW-1:0] header_skip = SKW'(build_job.header_skip) + SKW'(SKIP_OFF);

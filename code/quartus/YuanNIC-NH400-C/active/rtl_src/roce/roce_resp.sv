@@ -151,7 +151,7 @@ module roce_resp
     // 直接当实参传进 qp_owned 会带 32 位宽度，这里先截好，比较只剩 2 位。
     localparam logic [PKG_LANE_W-1:0] LANE_IDX = PKG_LANE_W'(LANE_ID & ((1 << LANE_BITS) - 1));
     // ------------------------------------------------------------ access error 快照（B6433）
-    // B6432 上 server send_bw 约 50% 轮次报 remote access error（§56.7）：现有计数只有总数，看不到哪个 QP、
+    // B6432 上 server send_bw 约 50% 轮次报 remote access error：现有计数只有总数，看不到哪个 QP、
     // 哪一段游标、哪个 key/地址越界。这里在复位后**第一次** access error 时锁存上下文（sticky，不覆盖），
     // 计数饱和；窗口在 roce_top 的 0x0C00 + lane*0x20，第 7 个字是事件总数，写窗口基址清快照与计数。
     //   0 {opcode, bad, qp_valid, qp_index, payload_length}
@@ -320,8 +320,8 @@ module roce_resp
 
     // 命中条件：key 相同（同一 MR）、虚拟页号相同、PD 相同、且本包是 WRITE 包。
     //
-    // B6390：**首包也允许命中**（原来只有 continuation 包能命中）。依据是 B6389 的实测
-    // （`roce-log` §25.4/§25.5）：1 KB 单包消息每包都是首包，命中不了页缓存，固定开销
+    // B6390：**首包也允许命中**（原来只有 continuation 包能命中）。依据是 B6389 的实测：
+    // 1 KB 单包消息每包都是首包，命中不了页缓存，固定开销
     // 16.000 拍里有 4.42 拍是 WRITE_REQUEST 拉起时机、2.72 拍是 TRANSLATE_WAIT，合计约
     // 7 拍纯粹因为"必须先翻译再发请求"。而 perftest 反复写同一缓冲区时 key/VA 完全重复，
     // 这是一次白付。
@@ -388,7 +388,7 @@ module roce_resp
     // ------------------------------------------------------------ RQ WQE 预取环（B6460 / S2）
     // 为什么加：UD 一个包就是一条消息，每包都要取一条 RQ WQE。原来 MAIN_RQ_FETCH/MAIN_RQ_WAIT
     // 是「发一次 DMA 读、原地等回来」的串行结构，PCIe 读往返（板上 ~248 拍）整个暴露在包与包之间，
-    // 服务端被钉在 0.92 Mpps（§105.2 / §106.5）。台子 test/sim/ud_rx_fetch 在改前量到
+    // 服务端被钉在 0.92 Mpps。台子 test/sim/ud_rx_fetch 在改前量到
     // RTT=248 时 273 拍/包、MAIN_RQ_WAIT 占 busy 91.2%，与本文件的推演一致。
     //
     // 结构照抄 roce_req 的 SQ 取指环（WQE_SLOTS / owner FIFO / 三级发射），但**不做跨 QP 轮询**：
@@ -418,7 +418,7 @@ module roce_resp
     // （消费判据要求该格的 pf_valid 与 index 标签都对上），主状态机原来会永远停在 RQ_WAIT——
     // 一条 lane 只有一个主状态机，32 个 QP 一起挂死。这里给 4096 拍上限（≈16 us @250 MHz，
     // 板上 WQE 读往返实测 ~248 拍，留 16 倍余量）：超时按丢包处理 + 计数，状态机回 DRAIN，
-    // 该 QP 的格仍然是空的（要真修得重排取指环，见 §111 的「剩余风险」），但 lane 不再被拖死。
+    // 该 QP 的格仍然是空的（要真修得重排取指环），但 lane 不再被拖死。
     localparam int RQ_WAIT_TMO_CYCLES = 4096;
 
     (* ramstyle = "no_rw_check,m20k" *) reg [PF_ENTRY_W-1:0] pf_ram [LANE_QPS*PF_SLOTS];
@@ -1099,10 +1099,10 @@ module roce_resp
             //   qpc_hit = 读口数据就是本包 QP 且读那一沿没有 QPC 写入。头部从到达起一直保持
             //   valid 到被受理，地址提前一拍就发出去，所以稳态下 qpc_hit 恒成立，**仍是一拍装载**，
             //   与原来「IDLE 与 LOAD 合并」的拍数完全相同。
-            //   代价（§63.5 必须实测的那 1 拍）：头部**刚到达**的那一拍（上一拍总线上的 qp_index 还是
+            //   代价（必须实测的那 1 拍）：头部**刚到达**的那一拍（上一拍总线上的 qp_index 还是
             //   别人）、或读那一沿正好有主机 QPC 写入时，多停一拍 MAIN_LOAD 重读。1024 B 包每包
-            //   固定开销原先约 1 拍（≈6%），若每包都吃到这一拍会变成 2 拍。本改动上板/仿真实测见
-            //   roce-optimization-log.md §63.6：test_resp_profile 串行开销与改动前相同。
+            //   固定开销原先约 1 拍（≈6%），若每包都吃到这一拍会变成 2 拍。本改动实测：
+            //   test_resp_profile 串行开销与改动前相同。
             // 原来的注释（保留作历史）：IDLE 与 LOAD 合并，省下的 1 拍在 1024 B 包上约占每包固定开销的 6%。
             MAIN_IDLE, MAIN_LOAD: if (rx_header_valid && !rx_header_ready && !qpc_hit) begin
                         main_state   <= MAIN_LOAD;         // 预读未命中：读口下一拍就是这个 QP
@@ -1327,7 +1327,7 @@ module roce_resp
                            // 计数口径：event_drop 进 CNT_RX_BAD_QP（roce_top 里 EV_BAD 的硬件计数器），
                            // 该计数器是全部 bad 包的合并，只有窗口内无其它丢包时才可近似当作超时次数。
                            // 没有单独新增 CNT 编号——那要同步改 rdmasw/include/yuanrdma_hw.h 的
-                           // enum ynrdma_cnt（软件 ABI），见优化记录 §112 的剩余风险。
+                           // enum ynrdma_cnt（软件 ABI）。
                            event_drop     <= 1'b1;
                            pf_resync_q    <= 1'b1;
                            pf_resync_qp   <= pf_q;

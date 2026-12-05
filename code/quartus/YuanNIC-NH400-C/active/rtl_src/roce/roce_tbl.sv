@@ -15,7 +15,7 @@ module roce_tbl
     parameter int CLIENTS = 3,
     // S2 第一步：QPC 只由属主 lane（qp[LANE_W-1:0]==LANE_ID）写入，非属主写入丢弃、
     // 读回 state=RESET。-1 = 每 lane 持有全表（S2 之前的行为）。
-    // 存储缩容（每 lane 只存 1/4）与 RAM 化一起做，见优化日志 §63。
+    // 存储缩容（每 lane 只存 1/4）与 RAM 化一起做。
     parameter int LANE_ID = -1,
     // lane 内寄存器数量 = 2^LANE_BITS。**必须由上层按实际的 LANES 传入**：
     // 早先这里直接用了 package 里写死的 LANE_W=2，LANES 一旦变化就会静默错位。
