@@ -167,8 +167,6 @@ module roce_dma_rd_align #(
                 if (next_valid) begin
                     request_active     <= 1'b1;
                     beats_left         <= next_beats;
-                    byte_shift         <= next_shift;
-                    shift_zero         <= next_shift_zero;
                     bytes_remaining    <= next_length;
                     cur_tag            <= next_tag;
                     error_seen         <= 1'b0;
@@ -177,8 +175,6 @@ module roce_dma_rd_align #(
                 end else if (meta_valid) begin
                     request_active     <= 1'b1;
                     beats_left         <= meta_beat_count[6:0];
-                    byte_shift         <= meta_address_low[SHIFT_W-1:0];
-                    shift_zero         <= (meta_address_low == '0);
                     bytes_remaining    <= meta_length;
                     cur_tag            <= meta_tag;
                     error_seen         <= 1'b0;
@@ -196,6 +192,23 @@ module roce_dma_rd_align #(
                 next_shift_zero <= (meta_address_low == '0);
                 next_length     <= meta_length;
                 next_tag        <= meta_tag;
+            end
+        end
+    end
+
+    // 移位量 byte_shift / shift_zero（时序）：装载条件与上面「请求切换」两支相同，但不受 rst 门控。
+    // 原来复位进了 2048 位桶形移位控制寄存器的装载使能：扇出几百的 rst_dma 走长线到 byte_shift 的装载使能，
+    //   再扇出到各个 byte_shift 复制品，是 core_clk 上余量较小的一类路径。
+    // 逐拍等价：二者只在 request_active = 1 时被读（consume_beat / flush_previous 都要求它），而 request_active
+    //   复位后只能经「请求切换」置 1，那一拍 rst = 0、这里以同一条件装入同一个值；复位期间这里多装的值没人读。
+    always @(posedge clk) begin
+        if (current_free) begin
+            if (next_valid) begin
+                byte_shift <= next_shift;
+                shift_zero <= next_shift_zero;
+            end else if (meta_valid) begin
+                byte_shift <= meta_address_low[SHIFT_W-1:0];
+                shift_zero <= (meta_address_low == '0);
             end
         end
     end
