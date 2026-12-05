@@ -121,7 +121,36 @@ module roce_dma_arb #(
     assign downstream_write_request_address  = dma_write_request_address [write_pick*64 +: 64];
     assign downstream_write_request_page1 = dma_write_request_page1[write_pick*64 +: 64];
     assign downstream_write_request_length   = dma_write_request_length  [write_pick*13 +: 13];
-    assign dma_write_request_ready   = (write_grant && downstream_write_request_ready) ? (WRITE_CLIENTS'(1) << write_pick) : '0;
+    // 时序：给客户端 c 的 ready 不看 c 自己的 valid。
+    // 原式 ready[c] = write_grant && downstream_ready && (write_pick == c)，write_pick 由 4 个客户端的 valid 现选，
+    //   所以每个客户端都有一个「本客户端 valid → u_arb 选路 → 本客户端 ready → 本客户端 valid 次态」的组合往返。
+    //   客户端（各 lane 的 u_req / u_resp）与 u_arb 在布局上相距远，这条往返级数不多但走线占了大半，是 core_clk 上
+    //   余量最小的一类路径。
+    // 现在 ready[c] = !write_locked && !order_fifo_full && downstream_ready && 「按本轮 RR 次序排在 c 前面的客户端都没有请求」。
+    //   c 的 valid = 1 时：write_any = 1，write_pick == c ⇔ 排在 c 前面的都没有请求，两式逐拍相同（下面断言逐拍核对）；
+    //   c 的 valid = 0 时新式可能给 1，四个写客户端都只在自己 valid = 1 时看 ready（resp / req：valid && ready；cq：S_REQUEST 里 valid 恒 1；
+    //   客户端 3：!sel_wr_v || ready 与 arm 的 valid && ready），握手与 u_arb 内部状态（仍按 write_grant / write_pick 更新）都不变。
+    //   往返变成单程：本客户端的 ready 只依赖别的客户端的 valid 与 u_arb / skid 的寄存器。
+    reg  [WRITE_CLIENTS-1:0] write_ahead_idle;   // [c]：按 write_round_robin 起的次序排在 c 前面的客户端都没有请求
+    always @* begin
+        for (int c = 0; c < WRITE_CLIENTS; c++) begin
+            write_ahead_idle[c] = 1'b1;
+            for (int j = 0; j < WRITE_CLIENTS; j++)
+                if ((j != c) && dma_write_request_valid[j] &&
+                    (((j + WRITE_CLIENTS - int'(write_round_robin)) % WRITE_CLIENTS) < ((c + WRITE_CLIENTS - int'(write_round_robin)) % WRITE_CLIENTS)))
+                    write_ahead_idle[c] = 1'b0;
+        end
+    end
+    assign dma_write_request_ready   = (!write_locked && !order_fifo_full && downstream_write_request_ready) ? write_ahead_idle : '0;
+    // synthesis translate_off
+    always @(posedge clk) begin
+        for (int c = 0; c < WRITE_CLIENTS; c++)
+            if (!rst && dma_write_request_valid[c] &&
+                (dma_write_request_ready[c] != (write_grant && downstream_write_request_ready && (write_pick == WRITE_CLIENT_W'(c)))))
+                $fatal(1, "roce_dma_arb: 写客户端 %0d valid 时 ready=%0d 与原式（grant=%0d pick=%0d）不一致",
+                       c, dma_write_request_ready[c], write_grant, write_pick);
+    end
+    // synthesis translate_on
 
     // B0123 时序：写数据方向的握手改用寄存的 one-hot 位 write_owner_oh[i] = write_locked && write_owner == i。
     // dma_write_ready 原来是「write_locked && downstream_write_ready 再按 write_owner 移位」，它经 resp / req 的
