@@ -202,15 +202,15 @@ YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.75 / 2.84 µs</strong></td><td style="width:37%"><strong>2.68 / 2.88 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.24 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.89 / 3.00 µs</td><td style="width:37%">2.83 / 2.95 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.79 µs</strong></td><td style="width:37%"><strong>2.65 / 2.78 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.14 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 2.99 µs</td><td style="width:37%">2.86 / 2.95 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-写时延两端约 2.68–2.75 µs，发送时延约 2.83–2.89 µs；读时延客户端 4.41 µs、服务端 3.01 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
+写时延两端约 2.65–2.72 µs，发送时延约 2.86–2.90 µs；读时延客户端 4.41 µs、服务端 3.01 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
 
 ## 7 支持的硬件
 
@@ -304,7 +304,7 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
 - **性能**
   - [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶
   - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 370 Gb/s
-  - [x] 时延（typical）：写 2.68–2.75 µs，发送 2.83–2.89 µs
+  - [x] 时延（typical）：写 2.65–2.72 µs，发送 2.86–2.90 µs
   - [x] RoCE 引擎 250 MHz，时序全部收敛
   - [ ] 单 QP RDMA Read（作客户端约 207 Gb/s、作服务端约 86 Gb/s）与单 QP 接收（约 264 Gb/s）提速
 - **perftest 测试**

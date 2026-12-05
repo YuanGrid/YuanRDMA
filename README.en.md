@@ -202,15 +202,15 @@ Latency (2 B messages, one-way, typical / p99):
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.75 / 2.84 µs</strong></td><td style="width:37%"><strong>2.68 / 2.88 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.24 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.89 / 3.00 µs</td><td style="width:37%">2.83 / 2.95 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.79 µs</strong></td><td style="width:37%"><strong>2.65 / 2.78 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.14 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 2.99 µs</td><td style="width:37%">2.86 / 2.95 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-Write latency is 2.68–2.75 µs on both ends and send latency 2.83–2.89 µs; read latency is 4.41 µs as client and 3.01 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
+Write latency is 2.65–2.72 µs on both ends and send latency 2.86–2.90 µs; read latency is 4.41 µs as client and 3.01 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
 
 ## 7 Supported Hardware
 
@@ -305,7 +305,7 @@ Board overview, FPGA resources, the full pinout and JTAG wiring are in the [Yuan
 - **Performance**
   - [x] One QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the transmit direction is capped by port bandwidth
   - [x] Receive with 4 QPs reaches the port ceiling: 370 Gb/s `ib_write_bw` with YuanNIC as server, 370 Gb/s `ib_read_bw` with YuanNIC as client
-  - [x] Latency (typical): write 2.68–2.75 µs, send 2.83–2.89 µs
+  - [x] Latency (typical): write 2.65–2.72 µs, send 2.86–2.90 µs
   - [x] RoCE engine at 250 MHz with timing fully closed
   - [ ] Faster single-QP RDMA Read (about 207 Gb/s as client, about 86 Gb/s as server) and single-QP receive (about 264 Gb/s)
 - **perftest**
