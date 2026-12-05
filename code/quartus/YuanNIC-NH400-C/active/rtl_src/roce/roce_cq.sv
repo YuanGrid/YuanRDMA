@@ -71,9 +71,16 @@ module roce_cq
     localparam [1:0] S_IDLE = 2'd0, S_REQUEST = 2'd1, S_DATA = 2'd2;
     reg  [1:0] state;
     wire       take_cqe = (state == S_IDLE) && any_request;
-    // 被取走的客户端同一拍可直接补入下一个 CQE，避免背靠背 CQE 之间空一拍
-    wire [CLIENTS-1:0] in_ready = ~in_valid_q |
-                                  (take_cqe ? (CLIENTS'(1) << picked_client) : '0);
+    // in_ready 只看本客户端自己的缓冲寄存器（时序）。原来「被取走的客户端同一拍补入」：
+    //   in_ready = ~in_valid_q | (take_cqe ? onehot(picked_client) : 0)，把 round_robin → picked_client（扇出两百多）
+    //   带进了 cqe_ready，再经客户端（roce_req / roce_resp 的 cqe_valid && cqe_ready，综合摆在客户端那边）折回
+    //   in_valid_q 的装载：u_cq → 各 lane 的 roce_req / roce_resp → 回 u_cq，一来一回两段长走线，
+    //   是 core_clk 上余量最小的路径之一。
+    // 去掉同拍补入不损吞吐：状态机每条 CQE 至少 3 拍（S_IDLE → S_REQUEST → S_DATA → S_IDLE），被取走的客户端
+    //   下一拍补入、再下一拍 in_valid_q 已置位，不晚于状态机回到 S_IDLE（未配置 CQ 的丢弃不离开 S_IDLE，那时下一拍
+    //   可能先轮到别的客户端）。只有「缓冲满、正被取走」那一拍客户端的握手晚一拍（缓冲空时 in_ready 本来就是 1，
+    //   逐拍相同）；每个客户端自己的 CQE 次序与内容不变，不同客户端之间的先后本来就随时序变。
+    wire [CLIENTS-1:0] in_ready = ~in_valid_q;
     assign cqe_ready = in_ready;
 
     wire [CQ_W-1:0] cq        = in_cq_q[picked_client*CQ_W +: CQ_W];
@@ -85,7 +92,7 @@ module roce_cq
     wire         ring_full = ((producer - consumer_index[cq]) > index_mask);
 
     // 输入缓冲：producer 保持 valid/data 直到 ready（roce_resp / roce_req 的握手），
-    // 这里只做 1 深寄存；take 与 refill 同拍时 refill 优先（后赋值覆盖）。
+    // 这里只做 1 深寄存；take（要求 in_valid_q = 1）与 refill（要求 in_ready = ~in_valid_q）不会同拍落在同一客户端。
     always @(posedge clk) begin
         if (rst) begin
             in_valid_q <= '0;
