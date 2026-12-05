@@ -126,7 +126,10 @@ struct yuanrdma_dev {
 	struct {
 		u64 arms;			/* req_notify_cq 次数 */
 		u64 events;			/* 投递给 comp_handler 的事件数 */
+		u64 arm_late;			/* arm 期间已有 CQE 落进盯的格（下一次轮询即投递） */
+		u64 arm_wrap;			/* arm 扫描期间环绕回 0 号格 */
 	} cq_event_stats;
+	struct dentry *cq_debugfs;		/* /sys/kernel/debug/yuanrdma_cq_event */
 };
 
 /* 物理连续的环，由 ucontext 持有，ucontext 释放时才 free（避免用户态映射还在时释放） */
@@ -175,7 +178,7 @@ struct yuanrdma_cq {
 	/* 硬件 CQ 的软件完成事件（yuanrdma_cq_event.c），受 dev->cq_arm_lock 保护 */
 	struct list_head arm_node;	/* 挂在 dev->armed_cqs 上即为 armed；空节点 = 未 arm */
 	u32 watch_slot;			/* arm 时下一个 CQE 将落的格 */
-	u32 watch_owner;		/* 该格 arm 时的 owner 值，变了即触发 */
+	u32 watch_owner;		/* 该格还没写时的 owner（按阶跃推出），不再是它即触发 */
 };
 
 struct yuanrdma_qp {

@@ -278,8 +278,10 @@ static int __init yuanrdma_init(void)
 	 * 因为 mad 客户端在注册过程中就会创建 QP1 并立即开始收包。 */
 	yuanrdma_cq_event_init(dev);
 	ret = yuanrdma_gsi_init(dev);
-	if (ret)
+	if (ret) {
+		yuanrdma_cq_event_cleanup(dev);
 		goto disable;
+	}
 	ret = ib_register_device(&dev->ibdev, "yuanrdma%d", &pdev->dev);
 	if (ret) {
 		yuanrdma_gsi_cleanup(dev);
