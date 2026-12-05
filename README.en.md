@@ -105,7 +105,7 @@ The full path of one RDMA operation, from application submission to usable data 
 - **RC semantics**: Write / Write with Immediate / Read / Send / Send with Immediate; PSN, ACK / NAK, Go-back-N retransmission and timeouts, and ICRC all in hardware. NAK and retransmission follow the IBTA specification: one NAK-Sequence per PSN gap, with NAK-Sequence, implied NAK and timeouts sharing `retry_count`; verified against ConnectX-7.
 - **UD semantics**: Send / Send with Immediate (with DETH); the CQE reports the source QPN.
 - **Single-QP line rate**: one QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs — the transmit direction is now capped by port bandwidth. `QP_NUM` defaults to 128, scalable to 4096.
-- **On-card loopback**: when the destination QP is on the same card, packets loop back inside the card without touching the wire; local-destination request admission keeps WRITE / SEND lossless, at 264 Gb/s for one QP and 375 Gb/s for 4 QPs.
+- **On-card loopback**: when the destination QP is on the same card, packets loop back inside the card without touching the wire; local-destination request admission keeps WRITE / SEND lossless, at 264 Gb/s for one QP and 375 Gb/s for 4 QPs. READ is throttled per chunk by loopback credit at the responder and is lossless on its own (207 Gb/s for one QP, 378 Gb/s for 4 QPs); when it runs concurrently with wire traffic the loopback FIFO can still overflow and drop frames (see 10.1 and Known Issues).
 - **Two connection setups**: RoCE CM (CM MADs over QP1 / GSI, the standard `rdma_cm` route), or TCP-based exchange (NCCL and perftest trade QP information over verbs, no CM needed).
 - **QPN window**: QPNs sit in a base-aligned contiguous window; `FORCE_MAX_QP` / `FORCE_QPN_BASE` stay in sync between software and RTL.
 - **PFC lossless**: per-priority transmit admission per IEEE 802.1Qbb, PFC frames handled by the F-tile hard MAC.
@@ -301,7 +301,8 @@ Board overview, FPGA resources, the full pinout and JTAG wiring are in the [Yuan
   - [x] Retransmission per the IBTA specification: one NAK-Sequence per PSN gap; NAK-Sequence, implied NAK and timeouts share `retry_count`; verified against ConnectX-7
   - [x] Lossless on-card loopback for WRITE / SEND: 264 Gb/s for one QP, 375 Gb/s for 4 QPs
   - [x] Resources: 128 QPs (scalable to 4096) / 64 CQs / 131072 MTT entries / 512 MiB per MR
-  - [ ] Lossless on-card loopback for RDMA Read (about 31 Gb/s today, recovering through retransmission)
+  - [x] Lossless on-card loopback for RDMA Read on its own: 207 Gb/s for one QP, 378 Gb/s for 4 QPs (per-chunk credit at the responder)
+  - [ ] Lossless on-card loopback for RDMA Read under concurrent wire traffic: the loopback FIFO can still overflow and recovery falls back to retransmission
 - **Performance**
   - [x] One QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the transmit direction is capped by port bandwidth
   - [x] Receive with 4 QPs reaches the port ceiling: 370 Gb/s `ib_write_bw` with YuanNIC as server, 370 Gb/s `ib_read_bw` with YuanNIC as client

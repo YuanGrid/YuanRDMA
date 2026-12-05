@@ -105,7 +105,7 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 - **RC 语义**：Write / Write with Immediate / Read / Send / Send with Immediate；PSN、ACK / NAK、Go-back-N 重传与超时、ICRC 全部硬件完成。NAK 与重传按 IBTA 规范：每个 PSN 缺口只回一个 NAK-SEQ，NAK-SEQ、隐式 NAK 与超时共用 `retry_count`，与 ConnectX-7 互通验证。
 - **UD 语义**：Send / Send with Immediate（带 DETH），CQE 回报源 QPN。
 - **单 QP 线速**：单 QP 发送达 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶；`QP_NUM` 默认 128，可扩至 4096。
-- **同卡环回**：目的 QP 在同一块卡上时，报文在网卡内环回、不上线路；WRITE / SEND 由本机目的请求准入保证无损，单 QP 264 Gb/s、4 QP 375 Gb/s。
+- **同卡环回**：目的 QP 在同一块卡上时，报文在网卡内环回、不上线路；WRITE / SEND 由本机目的请求准入保证无损，单 QP 264 Gb/s、4 QP 375 Gb/s；READ 在应答方按环回信用逐 chunk 门控，单独运行时无损（单 QP 207 Gb/s、4 QP 378 Gb/s），与线路流量并发时环回 FIFO 仍可能溢出丢帧（见 10.1 与「已知问题」）。
 - **建链两种**：RoCE CM（QP1 / GSI 交换 CM MAD，标准 `rdma_cm` 路径），或 TCP 交互建链信息（NCCL、perftest 经 verbs 自行交换，不依赖 CM）。
 - **QPN 窗口**：QPN 落在基址对齐的连续窗口内，`FORCE_MAX_QP` / `FORCE_QPN_BASE` 的取值在软件与 RTL 中保持一致。
 - **PFC 无损**：IEEE 802.1Qbb 按优先级发送准入，PFC 帧由 F-tile 硬核 MAC 收发。
@@ -300,7 +300,8 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
   - [x] 重传按 IBTA 规范：每个 PSN 缺口一个 NAK-SEQ，NAK-SEQ / 隐式 NAK / 超时共用 `retry_count`，与 ConnectX-7 互通验证
   - [x] 同卡环回 WRITE / SEND 无损：单 QP 264 Gb/s、4 QP 375 Gb/s
   - [x] 资源规格：QP 128（可扩至 4096）/ CQ 64 / MTT 131072 / 单 MR 512 MiB
-  - [ ] 同卡环回 RDMA Read 无损（目前约 31 Gb/s，靠重传恢复）
+  - [x] 同卡环回 RDMA Read 单独运行无损：单 QP 207 Gb/s、4 QP 378 Gb/s（应答方按环回信用逐 chunk 门控）
+  - [ ] 同卡环回 RDMA Read 与线路流量并发时无损：环回 FIFO 仍可能溢出，靠重传恢复，待改进合流与环回信用
 - **性能**
   - [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶
   - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 370 Gb/s
