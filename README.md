@@ -176,24 +176,24 @@ YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件
 
 ## 6 性能
 
-测试条件：YuanNIC-NH400-C（PCIe Gen5 x16），对端 NVIDIA ConnectX-7（PCIe Gen5 x16），两端主机均为 Intel Xeon 服务器，400GbE 直连，IB MTU 1024，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.04-B0141-20261203-1X400G`。
+测试条件：YuanNIC-NH400-C（PCIe Gen5 x16），对端 NVIDIA ConnectX-7（PCIe Gen5 x16），两端主机均为 Intel Xeon 服务器，400GbE 直连，IB MTU 1024，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.04-B0144-20261204-1X400G`。
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code>（1 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%">205.2 Gb/s（51.3%）</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">93.1 Gb/s（23.3%）</td><td style="width:37%">86.2 Gb/s（21.5%）</td></tr>
-<tr><td style="width:26%"><code>ib_send_bw</code>（1 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%">204.1 Gb/s（51.0%）</td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code>（1 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%">264.3 Gb/s（66.1%）</td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">206.7 Gb/s（51.7%）</td><td style="width:37%">85.9 Gb/s（21.5%）</td></tr>
+<tr><td style="width:26%"><code>ib_send_bw</code>（1 QP）</td><td style="width:37%"><strong>353.0 Gb/s（88.3%）</strong></td><td style="width:37%">264.0 Gb/s（66.0%）</td></tr>
 <tr><td style="width:26%"><code>ib_write_bw</code>（4 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（4 QP）</td><td style="width:37%"><strong>368.9 Gb/s（92.2%）</strong></td><td style="width:37%"><strong>327.7 Gb/s（81.9%）</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code>（4 QP）</td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td><td style="width:37%"><strong>327.7 Gb/s（81.9%）</strong></td></tr>
 </table>
 
 </td></tr>
 </table>
 
-括号内为占 400 Gb/s 线速的比例。MTU 1024 下 400GbE 端口的有效载荷理论上限约 370 Gb/s。发送方向单 QP 达 353 Gb/s，与 4 QP 持平，由端口带宽封顶；接收方向 4 QP 并发时，YuanNIC 作服务端的 `ib_write_bw` 达 370 Gb/s、作客户端的 `ib_read_bw` 达 369 Gb/s，同样到达端口上限；单 QP 接收约 204–205 Gb/s。单 QP 的 RDMA Read 约 86–93 Gb/s，是当前的主要短板。
+括号内为占 400 Gb/s 线速的比例。MTU 1024 下 400GbE 端口的有效载荷理论上限约 370 Gb/s。发送方向单 QP 达 353 Gb/s，与 4 QP 持平，由端口带宽封顶；接收方向 4 QP 并发时，YuanNIC 作服务端的 `ib_write_bw` 达 370 Gb/s、作客户端的 `ib_read_bw` 达 370 Gb/s，同样到达端口上限；单 QP 接收（YuanNIC 作服务端的 write / send）约 264 Gb/s。单 QP 的 RDMA Read 作客户端 207 Gb/s，作服务端约 86 Gb/s，仍是单 QP 场景的短板。
 
 时延（2 B 消息，单向，typical / p99）：
 
@@ -202,15 +202,15 @@ YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.88 µs</strong></td><td style="width:37%"><strong>2.64 / 2.68 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.43 / 4.53 µs</td><td style="width:37%">3.09 / 3.22 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.91 / 2.99 µs</td><td style="width:37%">2.92 / 3.00 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.77 / 2.87 µs</strong></td><td style="width:37%"><strong>2.71 / 2.79 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.44 / 4.53 µs</td><td style="width:37%">3.24 / 3.35 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.93 / 3.06 µs</td><td style="width:37%">2.86 / 2.96 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-写时延两端约 2.64–2.72 µs，发送时延约 2.91–2.92 µs；读时延客户端 4.43 µs、服务端 3.09 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
+写时延两端约 2.71–2.77 µs，发送时延约 2.86–2.93 µs；读时延客户端 4.44 µs、服务端 3.24 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
 
 ## 7 支持的硬件
 
@@ -303,10 +303,10 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
   - [ ] 同卡环回 RDMA Read 无损（目前约 31 Gb/s，靠重传恢复）
 - **性能**
   - [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶
-  - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 369 Gb/s
-  - [x] 时延（typical）：写 2.64–2.72 µs，发送 2.91–2.92 µs
+  - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 370 Gb/s
+  - [x] 时延（typical）：写 2.71–2.77 µs，发送 2.86–2.93 µs
   - [x] RoCE 引擎 250 MHz，时序全部收敛
-  - [ ] 单 QP RDMA Read（约 86–93 Gb/s）与单 QP 接收（约 205 Gb/s）提速
+  - [ ] 单 QP RDMA Read（作客户端约 207 Gb/s、作服务端约 86 Gb/s）与单 QP 接收（约 264 Gb/s）提速
 - **perftest 测试**
   - [x] 原版 perftest 不改代码运行：`ib_write_bw` / `ib_read_bw` / `ib_send_bw` 及对应时延用例，两个方向
   - [x] 多 QP（`-q`）、UD（`-c UD`）、rdma_cm 建链（`-R`）、GPU 显存（`--use_cuda_dmabuf`）
