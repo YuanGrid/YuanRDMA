@@ -27,6 +27,11 @@ CMAKE=${CMAKE:-cmake}
 rm -rf "$WORK" && mkdir -p "$WORK"
 cp -a "$SRC_RDMACORE/." "$WORK/"
 rm -rf "$WORK/.git_upstream"
+# 对上游源码的小修补（例子程序的竞争等），按文件名顺序打；打不上就停，免得静默编出没修的版本
+for p in "$HERE"/patches/*.patch; do
+    [ -e "$p" ] || continue
+    patch -d "$WORK" -p1 --forward --quiet < "$p" || { echo "错误：补丁打不上：$p" >&2; exit 1; }
+done
 cp -a "$HERE/yuanrdma" "$WORK/providers/yuanrdma"
 cp "$ROOT/code/kernel/yuanrdma/yuanrdma_abi_defs.h" "$WORK/kernel-headers/rdma/yuanrdma-abi.h"
 cp "$ROOT/code/rdmasw/include/yuanrdma_hw.h" "$WORK/providers/yuanrdma/yuanrdma_hw.h"

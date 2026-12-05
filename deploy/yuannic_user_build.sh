@@ -56,6 +56,7 @@ done
 unset _d
 
 SRC_PROVIDER="$ROOT/code/rdmasw/rdma-core-provider/yuanrdma"
+SRC_RC_PATCHES="$ROOT/code/rdmasw/rdma-core-provider/patches"
 SRC_HW_HEADER="$ROOT/code/rdmasw/include/yuanrdma_hw.h"
 SRC_ABI_HEADER="$ROOT/code/kernel/yuanrdma/yuanrdma_abi_defs.h"
 SRC_KERNEL="$ROOT/code/kernel"
@@ -107,7 +108,8 @@ usage()
                  找不到使用手册（.pdf / .docx）时报错退出，.xlsx 有就带上。
 
 做什么：
-  1. 复制 code/github/rdma-core（v66）到 work/，注入 code/rdmasw/rdma-core-provider/yuanrdma，
+  1. 复制 code/github/rdma-core（v66）到 work/，按文件名顺序打 code/rdmasw/rdma-core-provider/patches/*.patch，
+     注入 code/rdmasw/rdma-core-provider/yuanrdma，
      注册 provider 与 ABI 头（yuanrdma_abi_defs.h → rdma-core 内改名 yuanrdma-abi.h），用 cmake + ninja 编出完整 userspace 栈。
   2. 复制 code/github/perftest 到 work/，对着上面这套 rdma-core 编出 perftest 6.31。
   3. （未加 --no-ko 时）编 code/kernel 下的 yuanrdma.ko、yuanmcdma.ko、yuannic.ko。
@@ -291,6 +293,14 @@ rm -rf "$RC"
 mkdir -p "$WORK"
 cp -a "$SRC_RDMACORE/." "$RC/"
 rm -rf "$RC/.git" "$RC/.git_upstream"
+
+# 对上游源码的小修补（例子程序的竞争等，如 rping cm_thread 非阻塞），与 rdma-core-provider/build.sh 用同一组补丁；
+# 打不上就停，免得静默编出没修的版本
+for p in "$SRC_RC_PATCHES"/*.patch; do
+    [ -e "$p" ] || continue
+    patch -d "$RC" -p1 --forward --quiet < "$p" || die "rdma-core 补丁打不上：$p"
+    log "   已打补丁 $(basename "$p")"
+done
 
 cp -a "$SRC_PROVIDER" "$RC/providers/yuanrdma"
 cp "$SRC_ABI_HEADER" "$RC/kernel-headers/rdma/yuanrdma-abi.h"

@@ -1,0 +1,39 @@
+rping：cm_thread 的 CM 事件通道改成非阻塞，修客户端退出时偶发挂住
+
+rping 主线程 rping_run_client 返回后先 rdma_destroy_id，再写 eventfd 通知 cm_thread 并
+pthread_join。cm_thread 在 poll(eventfd, cm_fd) 返回 cm_fd 可读后阻塞调用 rdma_get_cm_event。
+内核 ucma 销毁 cm_id 时会清掉它还没被读走的事件；若断链阶段的事件刚把 cm_thread 从 poll
+唤醒、还没读，主线程就销毁了 id，cm_thread 会永远阻塞在读上，回不到 poll 看 eventfd。
+
+DREP 晚于客户端销毁 cm_id 到达时（MAD 投递遇上 CPU 深 C-state 唤醒、本端销毁资源快）
+命中率约 1%。改成非阻塞后 rdma_get_cm_event 返回 EAGAIN 就回去 poll。
+
+--- a/librdmacm/examples/rping.c	2026-12-04 21:03:41.458836694 +0800
++++ b/librdmacm/examples/rping.c	2026-12-04 21:03:41.462836759 +0800
+@@ -38,6 +38,7 @@
+ #include <errno.h>
+ #include <unistd.h>
+ #include <sys/poll.h>
++#include <fcntl.h>
+ #include <sys/eventfd.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -678,6 +679,9 @@
+ 	pfds[1].fd = cb->cm_channel->fd;
+ 	pfds[1].events = POLLIN;
+ 
++	/* cm 通道设成非阻塞：poll 报可读之后事件可能已被主线程的 rdma_destroy_id 清掉，
++	 * 阻塞读会永远等下去（主线程已发 eventfd、正在 pthread_join 本线程） */
++	fcntl(cb->cm_channel->fd, F_SETFL, fcntl(cb->cm_channel->fd, F_GETFL) | O_NONBLOCK);
+ 	while (1) {
+ 		ret = poll(pfds, 2, -1);
+ 		if (ret == -1 && errno != EINTR) {
+@@ -691,6 +695,8 @@
+ 
+ 		if (pfds[1].revents & POLLIN) {
+ 			ret = rdma_get_cm_event(cb->cm_channel, &event);
++			if (ret && errno == EAGAIN)
++				continue;	/* 事件被并发的 rdma_destroy_id 清掉了：回去 poll，等 eventfd */
+ 			if (ret) {
+ 				perror("rdma_get_cm_event");
+ 				exit(ret);
