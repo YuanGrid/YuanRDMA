@@ -306,28 +306,58 @@ fi
 
 # ---------------------------------------------------------------- 4. Quartus
 
+# Quartus 安装根目录（其下是 quartus/bin），找到就打印并返回 0。顺序：
+#   QUARTUS_ROOT → QUARTUS_ROOTDIR 的上一级（它指向 <根>/quartus）→ PATH 里 quartus_pgm 反推
+#   （<根>/quartus/bin/quartus_pgm）→ /opt/altera_pro、/opt/intelFPGA_pro、$HOME/altera_pro、
+#   $HOME/intelFPGA_pro 下装了 quartus_sh 的 <版本> 目录（多个版本时按版本号排序取最大的）
+find_quartus_root()
+{
+    local p d
+    if [ -n "${QUARTUS_ROOT:-}" ]; then
+        echo "$QUARTUS_ROOT"; return 0
+    fi
+    if [ -n "${QUARTUS_ROOTDIR:-}" ]; then
+        dirname "${QUARTUS_ROOTDIR%/}"; return 0
+    fi
+    if p=$(command -v quartus_pgm 2>/dev/null) && [ -n "$p" ]; then
+        dirname "$(dirname "$(dirname "$(readlink -f "$p")")")"; return 0
+    fi
+    p=$(for d in /opt/altera_pro/* /opt/intelFPGA_pro/* \
+                 "${HOME:-/root}"/altera_pro/* "${HOME:-/root}"/intelFPGA_pro/*; do
+            [ -x "$d/quartus/bin/quartus_sh" ] && printf '%s\t%s\n' "${d##*/}" "$d"
+        done | sort -t $'\t' -k1,1V | tail -1 | cut -f2-)
+    [ -n "$p" ] || return 1
+    echo "$p"
+}
+
 if want quartus; then
     say "4/5 Quartus Prime Pro（仅编译固件需要）"
-    QROOT=${QUARTUS_ROOT:-/home/quartus/program}
-    if [ -x "$QROOT/quartus/bin/quartus_sh" ]; then
+    QROOT=$(find_quartus_root) || QROOT=""
+    if [ -n "$QROOT" ] && [ -x "$QROOT/quartus/bin/quartus_sh" ]; then
         qv=$("$QROOT/quartus/bin/quartus_sh" --version 2>/dev/null | head -1)
         ok "已安装：$qv"
         info "位置  ：$QROOT"
     elif command -v quartus_sh >/dev/null 2>&1; then
         ok "quartus_sh 在 PATH 中：$(command -v quartus_sh)"
     else
-        warn "未检测到 Quartus（QUARTUS_ROOT=$QROOT）"
-        info "Quartus Prime Pro 26.1.1 需手动安装（体积大、需 license），"
-        info "本脚本不代为下载安装。安装后设置 QUARTUS_ROOT 指向安装根目录。"
+        if [ -n "$QROOT" ]; then
+            warn "未检测到 Quartus（$QROOT/quartus/bin/quartus_sh 不存在）"
+        else
+            warn "未检测到 Quartus（QUARTUS_ROOT、QUARTUS_ROOTDIR、PATH 与 /opt、\$HOME 下的 altera_pro / intelFPGA_pro 都没有）"
+        fi
+        info "Quartus Prime Pro 26.1.1 需手动安装（体积大、需 license），安装位置自选，"
+        info "本脚本不代为下载安装。安装后设置 QUARTUS_ROOT 指向安装根目录（其下是 quartus/bin）。"
         info "只做驱动/仿真/测试的话不需要 Quartus。"
         SKIPPED+=("Quartus 需手动安装")
     fi
-    # license 同样需要人工提供
-    LC=${LM_LICENSE_FILE:-/home/quartus/software/ALTERA_LICENSE/license_26.1.dat}
-    if [ -f "$LC" ]; then
-        ok "license 文件存在：$LC"
+    # license 同样需要人工提供，没有默认位置
+    if [ -z "${LM_LICENSE_FILE:-}" ]; then
+        warn "LM_LICENSE_FILE 未设置。编固件时会报 Unknown device part AGIB..."
+        info "设置方法：export LM_LICENSE_FILE=<license 文件路径>（可写进 ~/.bashrc）"
+    elif [ -f "$LM_LICENSE_FILE" ]; then
+        ok "license 文件存在：$LM_LICENSE_FILE"
     else
-        warn "未找到 license（$LC）。编固件时会报 Unknown device part AGIB..."
+        warn "未找到 license（LM_LICENSE_FILE=$LM_LICENSE_FILE）。编固件时会报 Unknown device part AGIB..."
     fi
 fi
 

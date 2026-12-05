@@ -139,15 +139,17 @@ verilator --version        # 应输出 Verilator 5.032
 | 项 | 值 |
 |---|---|
 | 版本 | **Quartus Prime Pro 26.1.1** |
-| 安装位置 | 本项目默认 `/home/quartus/program` |
-| license | 默认 `/home/quartus/software/ALTERA_LICENSE/license_26.1.dat` |
+| 安装位置 | 自选（例如 `/opt/altera_pro/26.1`），下文用 `$QUARTUS_ROOT` 代指，其下是 `quartus/bin` |
+| license | 自备，用 `LM_LICENSE_FILE` 指定，没有默认位置 |
 
-Quartus 体积大且需要 license，**安装脚本不代为下载**。安装完成后设置环境变量：
+Quartus 体积大且需要 license，**安装脚本不代为下载**。安装完成后设置环境变量（路径换成实际位置）：
 
 ```bash
-export QUARTUS_ROOT=/home/quartus/program
-export LM_LICENSE_FILE=/home/quartus/software/ALTERA_LICENSE/license_26.1.dat
+export QUARTUS_ROOT=/opt/altera_pro/26.1                  # 安装根目录
+export LM_LICENSE_FILE=/path/to/license_26.1.dat          # license 文件
 ```
+
+`flash_and_init.sh` 烧写时找 `quartus_pgm` 的顺序：`QUARTUS_BIN` → `PATH` → `$QUARTUS_ROOTDIR/bin` → `/opt/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin` → `$HOME/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin`；装在别处时设 `QUARTUS_BIN=$QUARTUS_ROOT/quartus/bin`。
 
 验证：
 

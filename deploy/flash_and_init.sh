@@ -45,7 +45,9 @@
 #                 flash 器件一致。**尚未在实卡上核对**，
 #                 如果 quartus_pgm 报器件名不认识，用 `quartus_pgm --list` 或
 #                 Programmer GUI 的 Auto Detect 看实际型号后覆盖本变量
-#   QUARTUS_BIN   quartus_pgm 所在目录，默认 /home/quartus/program/quartus/bin
+#   QUARTUS_BIN   quartus_pgm 所在目录（只有 --flash / --sram 才用）。不设时依次找：PATH 里的
+#                 quartus_pgm、$QUARTUS_ROOTDIR/bin、/opt/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin、
+#                 $HOME/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin（多个版本取版本号最大的）
 #   FLASH_TIMEOUT 单次烧写超时秒数，默认 900（jic 含擦除，可到 1800 以上）
 #   NIC_IP / NIC_PREFIX   默认 192.168.50.1 / 24
 #   PEER_IP       对端数据面地址，默认 192.168.50.2
@@ -102,7 +104,35 @@ DEVICE_INDEX=${DEVICE_INDEX:-1}
 # 配置器件名，只用于 --flash 烧 .jic 的 `pvi;<cfg_dev>;<file>` 形式。
 # 取值依据：code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg 的 <flash_device>，板载 flash 为 MX66U2G——这个值**没有在实卡上核对过**。
 CFG_DEVICE=${CFG_DEVICE:-MX66U2G}
-QUARTUS_BIN=${QUARTUS_BIN:-/home/quartus/program/quartus/bin}
+QUARTUS_BIN=${QUARTUS_BIN:-}
+# 找 quartus_pgm 所在目录，结果写进 QUARTUS_BIN。返回 0 = 找到；1 = 哪里都没有；
+# 2 = 设了 QUARTUS_BIN 但目录里没有 quartus_pgm（设了就只认它，不再往下找）。顺序：
+#   QUARTUS_BIN → PATH 里的 quartus_pgm → $QUARTUS_ROOTDIR/bin →
+#   /opt/altera_pro、/opt/intelFPGA_pro、$HOME/altera_pro、$HOME/intelFPGA_pro 下的 <版本>/quartus/bin
+#   （多个版本时按版本号排序取最大的）
+find_quartus_bin()
+{
+    local p d v
+    if [ -n "$QUARTUS_BIN" ]; then
+        [ -x "$QUARTUS_BIN/quartus_pgm" ] && return 0
+        return 2
+    fi
+    if p=$(command -v quartus_pgm 2>/dev/null) && [ -n "$p" ]; then
+        QUARTUS_BIN=$(dirname "$(readlink -f "$p")")
+        return 0
+    fi
+    if [ -n "${QUARTUS_ROOTDIR:-}" ] && [ -x "$QUARTUS_ROOTDIR/bin/quartus_pgm" ]; then
+        QUARTUS_BIN="$QUARTUS_ROOTDIR/bin"
+        return 0
+    fi
+    p=$(for d in /opt/altera_pro/*/quartus/bin /opt/intelFPGA_pro/*/quartus/bin \
+                 "${HOME:-/root}"/altera_pro/*/quartus/bin "${HOME:-/root}"/intelFPGA_pro/*/quartus/bin; do
+            [ -x "$d/quartus_pgm" ] || continue
+            v=${d%/quartus/bin}; printf '%s\t%s\n' "${v##*/}" "$d"
+        done | sort -t $'\t' -k1,1V | tail -1 | cut -f2-)
+    [ -n "$p" ] || return 1
+    QUARTUS_BIN=$p
+}
 NIC_IP=${NIC_IP:-192.168.50.1}
 NIC_PREFIX=${NIC_PREFIX:-24}
 NETDEV=${NETDEV:-eth0}
@@ -205,6 +235,19 @@ if [ "$FLASH_MODE" != 0 ] && [ -n "$IMG" ] && [ ! -f "$IMG" ]; then
         */*) die "找不到镜像文件：$IMG" ;;
         *)   die "认不出镜像参数「$IMG」：应为 .${IMG_EXT} 路径、B<Build> 简写，
         或 YN400GA7B041C-… 形式的完整镜像名" ;;
+    esac
+fi
+
+# quartus_pgm 同样在动环境之前找好：找不到就直接退出，别等驱动卸完才报。
+if [ "$FLASH_MODE" != 0 ]; then
+    find_quartus_bin
+    case $? in
+        0) ;;
+        2) die "QUARTUS_BIN=$QUARTUS_BIN 下没有可执行的 quartus_pgm，改成 <Quartus 安装目录>/quartus/bin 再运行" ;;
+        *) die "找不到 quartus_pgm：PATH、\$QUARTUS_ROOTDIR/bin、/opt/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin、
+        \$HOME/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin 都没有。
+        装好 Quartus Prime Pro（含 Programmer）后设 QUARTUS_BIN 指向 <安装目录>/quartus/bin 再运行，例：
+        QUARTUS_BIN=/opt/altera_pro/26.1/quartus/bin ./flash_and_init.sh --flash <镜像名>" ;;
     esac
 fi
 
@@ -342,6 +385,7 @@ if [ "$FLASH_MODE" != 0 ]; then
     fi
     printf '   镜像全名: %s\n' "$title"
     printf '   文件路径: %s\n' "$IMG"
+    printf '   quartus_pgm: %s\n' "$QUARTUS_BIN/quartus_pgm"
     export PATH="$QUARTUS_BIN:$PATH"
     if [ -z "$CABLE" ]; then
         CABLE=$(jtagconfig 2>/dev/null | sed -n 's/^[0-9]*) \(USB-Blaster.*\)$/\1/p' | head -1)
