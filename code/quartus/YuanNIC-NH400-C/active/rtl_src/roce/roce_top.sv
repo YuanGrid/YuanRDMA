@@ -164,10 +164,13 @@ module roce_top
     (* dont_merge *) reg dp_mac_rst_demux, dp_mac_rst_mux01, dp_mac_rst_mux23, dp_mac_rst_lmux, dp_mac_rst_mux, dp_mac_rst_dbg;
     (* dont_merge *) reg dp_mac_rst_lb; // 本机环回（与 demux / lane mux 同一级、同拍释放）
     (* dont_merge *) reg dp_mac_rst_vtx;    // roce_vlan_tx（同一级、同拍释放）
+    // 时序：u_rx_demux 每 lane 写入侧一份（同一级、同拍释放），见 roce_rx_demux 的 mac_rst_lane。
+    (* dont_merge *) reg [LANES-1:0] dp_mac_rst_dmx_lane;
     always @(posedge mac_clk) begin
         dp_mac_rst_lane  <= {LANES{dp_mac_rst_s1}};
         dp_mac_rst_lb    <= dp_mac_rst_s1;
         dp_mac_rst_demux <= dp_mac_rst_s1;
+        dp_mac_rst_dmx_lane <= {LANES{dp_mac_rst_s1}};
         dp_mac_rst_mux01 <= dp_mac_rst_s1;
         dp_mac_rst_mux23 <= dp_mac_rst_s1;
         dp_mac_rst_lmux  <= dp_mac_rst_s1;
@@ -519,7 +522,7 @@ module roce_top
     wire [1023:0] rxm_data;
     wire [127:0]  rxm_keep;
     roce_rx_demux #(.LANES(LANES), .DEPTH(64), .OUT_DW(RX_DW)) u_rx_demux (
-        .mac_clk(mac_clk), .mac_rst(dp_mac_rst_demux),
+        .mac_clk(mac_clk), .mac_rst(dp_mac_rst_demux), .mac_rst_lane(dp_mac_rst_dmx_lane),
         .in_valid(rxm_valid), .in_ready(rxm_ready),
         .in_data(rxm_data), .in_keep(rxm_keep), .in_last(rxm_last),
         .clk(core_clk), .rst(dp_rst_front),

@@ -58,6 +58,13 @@ module roce_rx_demux
     // 输入：mac_clk 域（roce_rx_front 两路合并后的 frame 流）
     input  wire                mac_clk,
     input  wire                mac_rst,
+    // 每 lane 写入侧（写入级 st_valid、FIFO 写口 s_rst、三个统计计数）的复位。必须与 mac_rst 同一级、逐拍相同
+    // （roce_top 从同一个源各寄存一份，见那里的 dp_mac_rst_dmx_lane）；下面有仿真断言逐拍核对。
+    // 为什么单独引一组：原来一根复位寄存器 dp_mac_rst_demux 要同时够到入口缓冲与 4 个 lane 的 FIFO（各贴各的 M20K），
+    //   到各 lane u_fifo 写指针的同步清零虽是 0 级逻辑，但复位寄存器被摆在中间、哪个 lane 都远，走线与时钟偏斜
+    //   使它成为 mac_clk 上余量最小的路径之一。每 lane 一份后，复位源到各 lane 复制品是寄存器到寄存器的一段（扇出 1、可重定时），
+    //   复制品到本 lane FIFO 是本地短线。
+    input  wire [LANES-1:0]    mac_rst_lane,
     input  wire                in_valid,
     output wire                in_ready,
     input  wire  [1023:0]      in_data,
@@ -224,9 +231,19 @@ module roce_rx_demux
         end
     endgenerate
 
+    // synthesis translate_off
+    reg lane_rst_seen = 1'b0;
+    always @(posedge mac_clk) begin
+        if (mac_rst) lane_rst_seen <= 1'b1;
+        if (lane_rst_seen && (mac_rst_lane !== {LANES{mac_rst}}))
+            $fatal(1, "roce_rx_demux: mac_rst_lane=%b 与 mac_rst=%0d 不同拍（每 lane 复位必须与 mac_rst 同一级）", mac_rst_lane, mac_rst);
+    end
+    // synthesis translate_on
+
     genvar lane;
     generate
         for (lane = 0; lane < LANES; lane = lane + 1) begin : gen_lane
+            wire                lane_rst = mac_rst_lane[lane];
             // ---- 写入级（B0143）：每 lane 一份 {data, keep, last} 寄存器，贴着本 lane 的 FIFO。
             // B0142 mac_clk：u_rx_demux|skid_data → gen_lane[3].u_fifo 的 M20K 输入寄存器 −0.114（lv1，skid_data X191 →
             // fifo_wdata 的 lo 选择 X218 → M20K X219,Y157，两段走线 1.309 + 0.821 ns），skid_last → u_fifo −0.046（240 条）：
@@ -241,7 +258,7 @@ module roce_rx_demux
             reg                 st_last;
             assign st_ready[lane] = !st_valid || fifo_ready;
             always @(posedge mac_clk) begin
-                if (mac_rst)              st_valid <= 1'b0;
+                if (lane_rst)             st_valid <= 1'b0;
                 else if (st_ready[lane])  st_valid <= st_load[lane];
             end
             always @(posedge mac_clk) begin
@@ -261,7 +278,7 @@ module roce_rx_demux
                 .DEPTH(DEPTH*OUT_DW/8), .DATA_WIDTH(OUT_DW), .KEEP_ENABLE(1), .KEEP_WIDTH(OUT_DW/8),
                 .LAST_ENABLE(1), .USER_ENABLE(0), .S_READY_REG(1)
             ) u_fifo (
-                .s_clk(mac_clk), .s_rst(mac_rst),
+                .s_clk(mac_clk), .s_rst(lane_rst),
                 .s_axis_tdata(st_data), .s_axis_tkeep(st_keep),
                 .s_axis_tvalid(st_valid), .s_axis_tready(fifo_ready),
                 .s_axis_tlast(st_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
@@ -278,17 +295,17 @@ module roce_rx_demux
 
             // 每 lane 三个统计量，格雷码跨到 core_clk。W=32，饱和靠回绕（判读一律用增量）。
             roce_gray_cnt #(.W(32)) u_cnt_frames (
-                .source_clk(mac_clk), .source_rst(mac_rst),
+                .source_clk(mac_clk), .source_rst(lane_rst),
                 .source_increment(frame_lane[lane]),
                 .dest_clk(clk), .dest_count(lane_frames[lane*32 +: 32])
             );
             roce_gray_cnt #(.W(32)) u_cnt_stall (
-                .source_clk(mac_clk), .source_rst(mac_rst),
+                .source_clk(mac_clk), .source_rst(lane_rst),
                 .source_increment(stall_lane[lane]),
                 .dest_clk(clk), .dest_count(lane_stall[lane*32 +: 32])
             );
             roce_gray_cnt #(.W(32)) u_cnt_sop_stall (
-                .source_clk(mac_clk), .source_rst(mac_rst),
+                .source_clk(mac_clk), .source_rst(lane_rst),
                 .source_increment(sop_stall_lane[lane]),
                 .dest_clk(clk), .dest_count(lane_sop_stall[lane*32 +: 32])
             );
