@@ -453,7 +453,7 @@ SYS_PFC_DROP = 0x200
 SYS_PFC_IN = 0x220
 SYS_PFC_OUT = 0x240
 
-# ---- RoCE 引擎的 ECN / CNP（roce_cnp.sv，阶段 2；相对 SLOT_ROCE） ----
+# ---- RoCE 引擎的 ECN / CNP（roce_cnp.sv；相对 SLOT_ROCE） ----
 CNP_ID = 0x0A00
 CNP_CTRL = 0x0A04
 CNP_TOS = 0x0A08
@@ -471,7 +471,7 @@ CNP_CNT_NAMES = [("np_ecn_marked_roce_packets", 0, "收到的 CE 数据包数"),
                  ("rp_cnp_ignored", 3, "收到但丢弃的 CNP 数（QP 非法/非 RTS）"),
                  ("cnp_throttled", 4, "因限频窗口关闭而推迟的 CNP 次数")]
 
-# ---- RoCE 引擎的 DCQCN（roce_dcqcn.sv，阶段 3；相对 SLOT_ROCE） ----
+# ---- RoCE 引擎的 DCQCN（roce_dcqcn.sv；相对 SLOT_ROCE） ----
 DCQCN_ID = 0x0B00
 DCQCN_CTRL = 0x0B04
 DCQCN_AI, DCQCN_HAI, DCQCN_THRESH = 0x0B08, 0x0B0C, 0x0B10
@@ -480,7 +480,7 @@ DCQCN_MIN_RATE, DCQCN_LINE = 0x0B24, 0x0B28
 DCQCN_STATUS, DCQCN_QP = 0x0B2C, 0x0B30
 DCQCN_QP_RC, DCQCN_QP_RT, DCQCN_QP_ALPHA = 0x0B34, 0x0B38, 0x0B3C
 DCQCN_QP_CREDIT, DCQCN_QP_STATE, DCQCN_QP_CNP = 0x0B40, 0x0B44, 0x0B48
-# S5：DCQCN 覆盖全部 QP（roce_top 的 DCQCN_QP_NUM = QP_NUM = 128）。
+# DCQCN 覆盖全部 QP（roce_top 的 DCQCN_QP_NUM = QP_NUM = 128）。
 # 与 code/rdmasw/include/yuanrdma_hw.h 的 YNRDMA_MAX_QP 同步；A_QP 只取低 QP_W 位，
 # 写 >= 128 会被硬件夹回 0，所以这里直接拒绝而不是让用户读到 QP0 的数据。
 DCQCN_QP_NUM = 128
@@ -594,7 +594,7 @@ CAPS = {
                            "BTH 的 BECN/FECN 可配（0xA14，B6434）。"
                            "操作 `yuancli ecn config`，计数 `yuancli ecn counters`。"
                            "注意 CX7 用 `--tclass 3` 发包时 mlx5 会改写 ECN 位，"
-                           "NP 侧权威测法是 tool/ecn_np_inject.sh"),
+                           "NP 侧要由对端注入带 CE 的 RoCEv2 包来验证（做法见 `yuancli ecn -h`）"),
     "dcqcn": (True, "发送端（RP）完整实现（roce_dcqcn，0xB00 窗口）：16 个 QP 各自的 α 状态机、"
                     "AI/HAI 升速、按 CNP 降速、CRED_CLR 准入；EN 默认 0（不限速）。"
                     "参数 0xB04..0xB54，计数 0xB80+。"
@@ -1829,7 +1829,7 @@ def _require_cnp_engine(card):
         return
     ident = card.roce(CNP_ID)
     print(f"RoCE ECN/CNP 不在线：0x{CNP_ID:03x} 读回 0x{ident:08x}（期望 0x{CNP_ID_MAGIC:08x}）。")
-    print("当前镜像不含 roce_cnp（需要阶段 2 及以后的镜像）。")
+    print("当前镜像不含 roce_cnp（需要带 ECN / CNP 的镜像）。")
     raise SystemExit(4)
 
 
@@ -1909,7 +1909,7 @@ def _require_dcqcn_engine(card):
         return
     ident = card.roce(DCQCN_ID)
     print(f"RoCE DCQCN 不在线：0x{DCQCN_ID:03x} 读回 0x{ident:08x}（期望 0x{DCQCN_ID_MAGIC:08x}）。")
-    print("当前镜像不含 roce_dcqcn（需要阶段 3 及以后的镜像）。")
+    print("当前镜像不含 roce_dcqcn（需要带 DCQCN 的镜像）。")
     raise SystemExit(4)
 
 
@@ -4159,8 +4159,10 @@ EN=0 → 既不发 CNP 也不计 CE 包；NP_EN=0 → 照计 CE 包但不发 CNP
 
 **验 NP 侧不要用 CX7 的 `--tclass 3`**：mlx5 驱动会把 ECN 位改写成 ECT，
 线上根本没有 CE，`np_ecn_marked` 不涨——这是驱动行为，不是 RTL 坏了。
-NP 侧一律用 `sudo tool/ecn_np_inject.sh`（对端 AF_PACKET 注入带 CE 的零长 RDMA WRITE，
-A/B/C 三例分测 NP_EN 门控与「只认 CE」）验证；6A 方向用 `--tclass 3` 是有效的。""",
+NP 侧要由对端注入带 CE 的包来验证：先建一条到 RTS 的 RC 连接（例如 FPGA 作服务端、对端限速跑
+ib_write_bw），对端用 AF_PACKET 发零长 RDMA WRITE ONLY——目的 QPN 填 FPGA 的 QPN，PSN 填对端起始
+PSN + 1（落在重复窗口里，FPGA 只回重复 ACK，不写内存、不动 PSN），IPv4 TOS 低 2 位填 11（CE），
+ICRC 按规范算。A/B/C 三例分测 NP_EN 门控与「只认 CE」。6A 方向用 `--tclass 3` 是有效的。""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""分场景示例（按顺序照抄即可）
 ──────────────────────────────────────────────────────────────────────
@@ -4177,15 +4179,15 @@ A/B/C 三例分测 NP_EN 门控与「只认 CE」）验证；6A 方向用 `--tcl
 
 【3 · 6B：FPGA 作 NP（收包端）】本组是主角
   yuancli ecn status                     # 记录五个计数的起点
-  sudo tool/ecn_np_inject.sh -n 2000     # 权威测法：A 例 np_ecn_marked+2000、np_cnp_sent+2000
+  # 对端按上面的做法注入 2000 个带 CE 的零长 WRITE（A 例：np_ecn_marked+2000、np_cnp_sent+2000）
   yuancli ecn counters                   # 期望 np_ecn_marked ≈ np_cnp_sent ≈ 注入数
   # 对端（CX7 作 RP）的 rp_cnp_handled 应等于本端 np_cnp_sent；不相等就是 CNP 没通
 
 【4 · NP_EN 门控 A/B（判「到底是不是我们发的 CNP」）】
   yuancli ecn config --ctrl 0x3          # A：EN=1 NP_EN=1 → 照计 CE、照发 CNP
-  sudo tool/ecn_np_inject.sh -n 2000
+  # 对端注入 2000 个带 CE 的零长 WRITE
   yuancli ecn config --ctrl 0x1          # B：EN=1 NP_EN=0 → np_ecn_marked 仍涨、np_cnp_sent 不变
-  sudo tool/ecn_np_inject.sh -n 2000
+  # 对端注入 2000 个带 CE 的零长 WRITE
   yuancli ecn config --ctrl 0x3          # 改回 A，别把门控忘了
   # 对照组 C（只认 CE）：注入 ECT(0) 时 np_ecn_marked 应 +0
 
@@ -4257,14 +4259,14 @@ CTRL 位
   yuancli ecn counters --diff 2          # 隔 2 s 再采，给每秒增量（A/B 用这个）
   yuancli ecn counters -j --diff 2       # JSON + 速率，脚本用
 
-期望（`tool/ecn_np_inject.sh -n 2000`，B6432 实测）
+期望（对端注入 2000 个零长 WRITE，做法见 `yuancli ecn -h`；B6432 实测）
   A 例 CE + NP_EN=1   np_ecn_marked +2000  np_cnp_sent +2000  对端 rp_cnp_handled +2000
   B 例 CE + NP_EN=0   np_ecn_marked +2000  np_cnp_sent +0
   C 例 ECT(0)+NP_EN=1 np_ecn_marked +0（只认 CE）
   三例都应 RX_ICRC_ERR +0、RX_DUP +2000（构造包被当重复包处理，无副作用）
 
 为什么 6B 用 CX7 `--tclass 3` 会全 0
-  mlx5 把 ECN 位改写成 ECT，线上没有 CE → np_ecn_marked +0。换注入脚本再测，不是 RTL 回归。
+  mlx5 把 ECN 位改写成 ECT，线上没有 CE → np_ecn_marked +0。改由对端注入带 CE 的包再测，不是 RTL 回归。
 """)
     ectr.add_argument("-j", "--json", action="store_true", help="以 JSON 输出")
     ectr.add_argument("--diff", type=float, default=0.0, metavar="SEC", help="按 SEC 秒的间隔算速率")
@@ -4278,7 +4280,7 @@ CTRL 位
 注意
   · 只写 0xAFC；要连配置一起复位用 `ecn config --ctrl 0x3 --cnp-dscp 48 --min-us 4 --bth 0x1`
   · 每次 A/B 前清一次，否则累计值把两轮糊在一起
-  · `tool/ecn_np_inject.sh` 自己会在每个用例前后清计数，跑它就不用手动清
+  · 不想清也可以：每个用例前后各读一次 `ecn counters`，取差值
 """)
 
     # ---------------- flexcc ----------------
@@ -4426,7 +4428,8 @@ reset_engine / soft_reset / bus_master --enable / write_address）会写。
 【4. access error / BAS 现场】
   yuancli register bas_status              # BAS sticky/live + RX 状态（0x0400/4/0x410）
   yuancli register dump_registers          # 看 RX_ACCESS_ERR / BAS_* 计数
-  tool/roce_acc_snapshot.sh                # access error 快照解码（0x0170_0C00，B6433+）
+  yuancli register read_address 0x01700C1C # access error 快照（B6433+）：0x0170_0C00 起每 lane 8 字、间隔 0x20
+                                           # word7 = 复位以来次数；非 0 时 word0..6 是第一次出错的 opcode/QP/PSN/key/VA/长度/游标
 
 【5. 卡死现场取证（reset 之前先存下来）】
   yuancli register dump_stall_snapshot                 # 看最后一次触发（历史）
@@ -4513,8 +4516,6 @@ RX_ACCESS_ERR / BAS_* / RESP_CYCLES / PAGE_HIT / PAGE_MISS），不打配置。
   yuancli register bas_status              # 人读
   yuancli -j register bas_status           # JSON
 
-跑一次 DMA 自测后立刻执行：
-  python3 tool/bas_dmatest.py && yuancli register bas_status
 BAS 前置是 bus_master 的 Memory Space + Bus Master，见 `register bus_master`。""")
     da = rsub.add_parser("dump_debug_registers", aliases=["dbgall"],
     formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -4597,7 +4598,9 @@ CTRL/STATUS + 扩展调试区（0x0500+：TX/RX 逐级 valid/ready、引擎状�
   yuancli -j register rx_pkts
 
 lane 号 0..1（MAC 物理输入只有两路，与 RDMA core lane 数无关）。
-RX 两路合并保序回归见 tool/roce_rx_order_ping.sh。""")
+RX 两路合并保序回归：FPGA 作服务端跑 send_bw / write_bw，起流后让对端 `ping -i 0.01` FPGA，
+把非 RoCE 帧夹进 RoCE 流；前后各读一次 `register read_counters`，TX_NAK / RX_SEQ_ERR / RX_DUP
+增量应为 0，RX_PKTS 增量应等于对端发出的 RoCE 包数（不等就看 RX_DROP）。""")
     rp.add_argument("lane", nargs="?", default="all",
                     help="lane 号：0 / 1 / 0,1 / all（默认 all）")
     rp.add_argument("--diff", type=float, default=0, metavar="SEC",
@@ -4730,7 +4733,7 @@ REG_SOFT_RST 读回 0xffffffff（旧 RTL）时退出码 1，并给出 PCIe secon
 
 复位前先取快照（复位会清掉 sticky 与计数器）：
   yuancli register dump_stall_snapshot ; yuancli register dump_registers
-复位后回归见 tool/roce_rx_order_ping.sh。""")
+复位后两端重跑 perftest，再按 `register rx_pkts -h` 末尾的 RX 两路合并保序回归做一遍。""")
     bmx = rsub.add_parser("bus_master", aliases=["busmaster"],
     formatter_class=argparse.RawDescriptionHelpFormatter,
                           help="检查 Memory Space / Bus Master",

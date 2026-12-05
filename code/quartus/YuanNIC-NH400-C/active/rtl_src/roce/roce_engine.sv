@@ -1,5 +1,5 @@
 // roce_engine.sv
-// Phase 1 per-lane 引擎（core_clk 域，TX 输出在 mac_clk）：一个 RoCEv2 RC 引擎实例。
+// per-lane 引擎（core_clk 域，TX 输出在 mac_clk）：一个 RoCEv2 RC 引擎实例。
 // roce_top 例化 LANES 个本模块，外加共享的 roce_pcie_hub / roce_rx_qpn_split / roce_cq。
 //
 // 分工：
@@ -56,7 +56,7 @@ module roce_engine
     output wire                   table_ack,
     output wire                   table_error,
     output wire [511:0]           table_read_data,
-    // S3：原来这里输出整张 QPC（QP_NUM×512 位）给 roce_top 做调试读回；现在只给当前 QP 的 dw0
+    // 原来这里输出整张 QPC（QP_NUM×512 位）给 roce_top 做调试读回；现在只给当前 QP 的 dw0
     // （u_req 的 qp_context 快照低 32 位），roce_top 不再有按 qp_index 的 512 位选路。
     output wire [31:0]            debug_qp_context_low,
     output wire [CQ_NUM*$bits(cqc_t)-1:0] cqc_flat,
@@ -93,7 +93,7 @@ module roce_engine
     input  wire  [8:0]            pause_mac,
     input  wire                   egress_gate,
     output wire                   egress_hold,
-    // ECN / CNP（阶段 2）：本 lane 收到 CE 包 → cnp_request 挂起；roce_cnp 限频后给 grant，
+    // ECN / CNP：本 lane 收到 CE 包 → cnp_request 挂起；roce_cnp 限频后给 grant，
     // 本 lane 用该 QP 的 QPC 组一个 CNP 从本 lane 的 roce_tx 发出（dnp 必须是属主 lane）。
     input  wire                   cnp_grant,
     input  wire                   cnp_en,
@@ -107,7 +107,7 @@ module roce_engine
     output wire                   event_cnp_sent,
     output wire                   event_cnp_handled,     // 收到并接受的 CNP（本 QP 处于 RTS）
     output wire                   event_cnp_ignored,     // 收到但丢弃的 CNP（QP 非法 / 非 RTS）
-    // DCQCN（阶段 3）：每 QP 的 CNP / 准入事件，全部送给 roce_top 的全局上下文表。
+    // DCQCN：每 QP 的 CNP / 准入事件，全部送给 roce_top 的全局上下文表。
     // 用 one-hot 而不是「索引 + valid」：roce_top 要把 4 个 lane 的同名事件或起来，
     // one-hot 直接或即可，不用对 4 个索引做比较。
     output wire  [QP_NUM-1:0]     event_rx_cnp_qp,     // 收到 CNP 的 QP（one-hot）
@@ -226,7 +226,7 @@ module roce_engine
     wire lane_doorbell_rq   = doorbell_rq_valid && owns_doorbell_qp;
 
     // ------------------------------------------------------------ 资源表
-    // S3：QPC 读口（0 = req 主状态机，1 = req 取指，2 = resp 主状态机）与小字段镜像
+    // QPC 读口（0 = req 主状态机，1 = req 取指，2 = resp 主状态机）与小字段镜像
     wire [3*16-1:0]       qpc_rdp_addr, qpc_rdp_addr_q;
     wire [3*509-1:0]      qpc_rdp_data;
     wire [2:0]            qpc_rdp_fresh;
@@ -664,7 +664,7 @@ module roce_engine
                  client_read_request_address[1*64 +: 64]})
     );
 
-    // S4：LANE_ID 让每个实例只持有自己 1/4 的每 QP 阵列（应答方 32 项而不是 128 项）
+    // LANE_ID 让每个实例只持有自己 1/4 的每 QP 阵列（应答方 32 项而不是 128 项）
     roce_resp #(.LANE_ID(LANE_ID), .RX_DW(RX_DW)) u_resp (
         .clk(core_clk), .rst(rst_resp), .local_ip(local_ip), .qp_context_o(resp_qp_context),
         .local_mac(local_mac), .lb_xoff(lb_xoff),      // 本机环回 READ 响应的环回信用
@@ -778,7 +778,7 @@ module roce_engine
         end
     end
 
-    // S4：roce_req 的每 QP 阵列缩容只有 impl:roce_req 做了才生效，参数在这里一并传好。
+    // roce_req 的每 QP 阵列缩容只有 impl:roce_req 做了才生效，参数在这里一并传好。
     // 注意：给子模块传它没有声明的 parameter，Verilator 5 报的是 %Error-PINNOTFOUND，-Wno-fatal 拦不住，
     // Quartus 同样报错——只能给已经声明了该参数的模块传参。
     roce_req #(.CORE_CLOCK_MHZ(CORE_CLOCK_MHZ), .LANE_ID(LANE_ID), .RX_DW(RX_DW)) u_req (
@@ -877,7 +877,7 @@ module roce_engine
                           (rx_header.opcode <= OP_READ_REQ) && rx_header.ecn_congestion;
     reg        cnp_pending;
     reg  [QP_W-1:0] cnp_qp;
-    // S3：CNP 的组头字段（dmac/dip/sport/dqpn/ttl）与 IP 校验和静态部分在挂起时一并锁存，
+    // CNP 的组头字段（dmac/dip/sport/dqpn/ttl）与 IP 校验和静态部分在挂起时一并锁存，
     // 不再让 roce_tx 按 cnp_qp 查 QPC。来源是 u_resp 的 qp_context：CNP 只对请求类包触发，
     // 请求类包路由给 u_resp，而 u_resp 在拉 rx_header_ready 的同一沿装载 qp_context，
     // 握手（cnp_qualified）发生在下一拍——此时 qp_context 恰是这个 CE 包所属 QP 的 QPC。
@@ -991,7 +991,7 @@ module roce_engine
     // response FIFO 满后 roce_resp 主状态机停收 RX，staging 涨到 XOFF 阈值时本端会向对端发 PFC
     // —— 这正是 PFC 逐跳反压的语义。
     //
-    // S4：本 lane 的 resp 只会发属主 QP 的回包（roce_rx_qpn_split 保证了投递），
+    // 本 lane 的 resp 只会发属主 QP 的回包（roce_rx_qpn_split 保证了投递），
     // 所以 blocked 位只需要 QP_NUM/4 位。全局 QP 索引用拼接重建：global = (lq << LANE_BITS) | LANE_ID，
     // lq 是 generate 展开的常量，qp_prio_flat 的切片因此静态，没有变址移位。
     reg  [LANE_QPS-1:0] resp_pfc_blocked_q;
@@ -1053,7 +1053,7 @@ module roce_engine
     );
 
     // 准入事件：roce_tx 给的是「索引 + 长度」，这里转成 one-hot 送给 roce_top。
-    // S4：不用 QP_NUM'(1) << idx —— 128 位变址移位是 7 级 LUT。改成 generate 展开的常量比较，
+    // 不用 QP_NUM'(1) << idx —— 128 位变址移位是 7 级 LUT。改成 generate 展开的常量比较，
     // 每位只有「索引相等」一级 + 与 lane_tx_admit 相与，扇出最坏是那位比较器而不是整条移位链。
     wire                lane_tx_admit;
     wire [QP_W-1:0]     lane_tx_admit_qp_idx;

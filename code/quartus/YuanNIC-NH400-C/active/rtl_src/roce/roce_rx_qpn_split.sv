@@ -1,5 +1,5 @@
 // roce_rx_qpn_split.sv
-// Phase 1 RX 分流（core_clk 域）：roce_rx_parse 的一条头/payload 流 → LANES 个 roce_engine。
+// 多 lane RX 分流（core_clk 域）：roce_rx_parse 的一条头/payload 流 → LANES 个 roce_engine。
 //
 // 归属：lane = qp_index[LANE_W-1:0]（QP 号按奇偶交错绑定 lane）。
 //       qp_valid=0 的包（QPN 不在本端范围）一律交给 lane 0，由它的 resp 计 RX_BAD_QP。

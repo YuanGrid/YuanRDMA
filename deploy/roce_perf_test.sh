@@ -27,12 +27,19 @@
 #   ./roce_perf_test.sh --sides server        # 只测 FPGA 作服务端
 #   ./roce_perf_test.sh -s 1K,512K,1M -D 30   # 三个长度，各跑 30 秒
 #   ./roce_perf_test.sh --keep-going          # 单个用例失败也继续跑完（默认立即停）
-#   ./roce_perf_test.sh --mtu 2048            # 两侧 perftest 加 -m 2048（先 tool/roce_mtu.sh set 4082）
-#   ./roce_perf_test.sh --mtu 4096            # 两侧 perftest 加 -m 4096（先 tool/roce_mtu.sh set 4200，需新 yuanmcdma.ko）
+#   ./roce_perf_test.sh --mtu 2048            # 两侧 perftest 加 -m 2048（先把两端 netdev MTU 设为 4082，见下「改 MTU」）
+#   ./roce_perf_test.sh --mtu 4096            # 两侧 perftest 加 -m 4096（先把两端 netdev MTU 设为 4200，需新 yuanmcdma.ko）
 #   ./roce_perf_test.sh --ud                  # 只跑 UD：ud_send_bw + ud_pingpong
 #   ./roce_perf_test.sh --only ud_send_bw --sides client
 #   ./roce_perf_test.sh --ud --ud-size 512    # 指定 UD 报文长度（> active_mtu 会被截断并告警）
 #   ./roce_perf_test.sh --cuda 0 --only write_bw   # 本机 perftest 收发 GPU 0 的显存（GPUDirect RDMA，dma-buf）
+#
+# 改 MTU（--mtu、更大的 UD 报文）：perftest 的 -m 不能超过两端 active_mtu，active_mtu 由网口 MTU 推出
+# （netdev 1500 → IB MTU 1024，4082 → 2048，4200 → 4096）。两端设成同一个值，改的时候不要有 QP 在跑：
+#   本机：ip link set <网口> down; ip link set <网口> mtu 4200; ip link set <网口> up
+#         （本卡网口 up 时改 MTU 驱动返回 EBUSY；up 之后用 ip addr show 确认数据面地址还在）
+#   对端：ip link set <网口> mtu 4200（ConnectX-7 可在 up 状态直接改）
+#   恢复默认：两端改回 1500。
 #
 # GPU 显存（--cuda <GPU 号>）：
 #   本机一侧的 perftest 加 --use_cuda=<GPU 号> --use_cuda_dmabuf，对端仍用主机内存；只作用于 RC 用例。
@@ -42,7 +49,7 @@
 # UD 用例（ud_send_bw / ud_pingpong）与 RC 的差别：
 #   - **报文长度不能超过 active_mtu**，perftest 直接拒绝 "Max message size in
 #     UD cannot be greater than MTU"。所以 UD 的「1M」是 1 个 MTU，不是 1 MiB；
-#     默认取当前 active_mtu（本卡 1024）。要更大就先 tool/roce_mtu.sh set 4200。
+#     默认取当前 active_mtu（本卡 1024）。要更大就先把两端 netdev MTU 设为 4200（见上「改 MTU」）。
 #   - UD 与 RC 同时支持（2026-11-21 起驱动不再有 enable_ud 开关），不需要额外加载参数。
 #   - ud_send_bw 走 perftest（GID 选项 -x），ud_pingpong 走 rdma-core（选项 -g），
 #     写错报 "Invalid Command line"。
@@ -207,8 +214,8 @@ SIZE_EXPLICIT=0
 #   QPS=4 ./roce_perf_test.sh --only write_bw   # 或 --qp 4
 QPS=${QPS:-0}
 # 显式 path MTU（perftest -m，两侧同值）。0 = 不传，用两端 active_mtu 协商。
-# -m 不能超过两端 active_mtu，先用 tool/roce_mtu.sh 把两端 netdev MTU 放开：
-#   2048 → set 4082；4096 → set 4200（iboe_get_mtu 扣 96 字节，门槛 4192；yuanmcdma max_mtu 7168）。
+# -m 不能超过两端 active_mtu，先把两端 netdev MTU 放开（做法见文件头「改 MTU」）：
+#   2048 → mtu 4082；4096 → mtu 4200（iboe_get_mtu 扣 96 字节，门槛 4192；yuanmcdma max_mtu 7168）。
 IB_MTU=${IB_MTU:-0}
 DURATION=${DURATION:-30}
 # 单个（用例,长度）组合的客户端超时。正常 = 跑满 DURATION 再加握手/收尾余量。
@@ -229,7 +236,7 @@ FPGA_CUDA=${FPGA_CUDA:-}
 #   2) **报文长度不能超过 active_mtu**，perftest 会直接拒绝：
 #      "Max message size in UD cannot be greater than MTU"。所以 UD 的 "1M" 是
 #      **1 个 MTU 大小**，不是 1 MiB——本卡 active_mtu=1024 时就是 1024 B。
-#      想测更大就把两端 MTU 放到 4096（tool/roce_mtu.sh set 4200）。
+#      想测更大就把两端 netdev MTU 设为 4200（IB MTU 4096，做法见文件头「改 MTU」）。
 #   3) 互通性用 ibv_ud_pingpong（rdma-core 示例），它的 GID 选项是 **-g**，
 #      perftest 是 **-x**——写错报 "Invalid Command line"（2026-11-18 踩过）。
 # 基线口径（2026-11-19）：MQ size = active_mtu、时长 30 s，同 DURATION。

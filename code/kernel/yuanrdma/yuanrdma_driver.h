@@ -191,7 +191,7 @@ struct yuanrdma_qp {
 	u32 rq_log2_depth;
 	enum ib_qp_state state;
 	struct ib_qp_attr attributes;		/* query_qp 用 */
-	enum ib_qp_type qp_type;		/* G2.1：query_qp 回真实类型，不再硬写 IB_QPT_RC */
+	enum ib_qp_type qp_type;		/* query_qp 回真实类型，不再硬写 IB_QPT_RC */
 	struct yuanrdma_gsi_qp *gsi;		/* 非空 = 软件 QP1，上面的硬件字段都不用 */
 };
 

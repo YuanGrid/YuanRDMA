@@ -161,7 +161,7 @@ module roce_debug
     input  wire  [13:0] mac_rx_mux_fifo,     // [122:109]
 
     // ---------------- CORE 域实时观测（按 lane 打平，lane i 占 [i*W +: W]）
-    // Phase 1 起 RDMA core 是 LANES 份，每份有自己的 req/resp/disp/tx/dma/BAS。
+    // RDMA core 是 LANES 份，每份有自己的 req/resp/disp/tx/dma/BAS。
     // 顶层把 gen_lane[i].u_engine 的 debug 端口按 lane 拼成下面这些向量。
     input  wire  [LANES*20-1:0]  lane_req_state,      // {local_error, recovering, reads_outstanding,
                                                       //  retry_left, dispatch_reason, state[4:0]}
@@ -346,7 +346,7 @@ module roce_debug
     localparam int CH_RESP       = 10;
     localparam int CH_RXPARSE    = 11;
     localparam int CH_BAS        = 12;
-    localparam int CH_REQ1       = 13;   // lane1 的 roce_req（Phase 1 起才有）
+    localparam int CH_REQ1       = 13;   // lane1 的 roce_req（多 lane 引擎才有）
     localparam int CH_RESP1      = 14;   // lane1 的 roce_resp
     localparam int STALL_CHANNEL_NUM = 15;
 

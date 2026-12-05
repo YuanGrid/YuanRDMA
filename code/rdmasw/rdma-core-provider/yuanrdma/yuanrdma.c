@@ -11,7 +11,7 @@
 static const struct verbs_context_ops yuanrdma_context_ops = {
 	.alloc_pd = yuanrdma_alloc_pd,
 	/* create_ah/destroy_ah 显式注册：ibv_create_ah 拿到 NULL 且 errno 明确，比留空时
-	 * libibverbs 的 _compat 桩（ENOSYS/EINVAL）更容易定位。G2.1 Step 2 起是真实现
+	 * libibverbs 的 _compat 桩（ENOSYS/EINVAL）更容易定位。支持 UD 后是真实现
 	 * （RoCEv2 v4-mapped AH → dgid/sgid_index），但能否真发 UD 还取决于内核
 	 * create_qp 是否放行 IB_QPT_UD，见 yuanrdma_verbs.c 的注释。
 	 * req_notify_cq 走内核命令：内核软件监视 CQ 环的 owner 位并投递完成事件
@@ -32,7 +32,7 @@ static const struct verbs_context_ops yuanrdma_context_ops = {
 	.query_device_ex = yuanrdma_query_device,
 	.query_port = yuanrdma_query_port,
 	.query_qp = yuanrdma_query_qp,
-	/* dmabuf MR（G2.1）：转发 uverbs 的 REG_DMABUF_MR，内核侧由 yuanrdma_reg_user_mr_dmabuf
+	/* dmabuf MR：转发 uverbs 的 REG_DMABUF_MR，内核侧由 yuanrdma_reg_user_mr_dmabuf
 	 * 接（仅内核 6.2+ 编译，见 yuanrdma_verbs.c 的版本门控）。不注册时 ibv_reg_dmabuf_mr
 	 * 落 dummy_ops 的 EOPNOTSUPP 桩，NCCL/GDR 这类走 dmabuf 的 ULP 看不出是
 	 * 「provider 没做」还是「内核太老」。 */

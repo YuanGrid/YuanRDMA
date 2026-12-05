@@ -1,7 +1,7 @@
 // roce_tx.sv
 // TX 组包：2 个任务源（0 响应方 ACK/READ RESP，1 请求方）按包轮询 ->
 //  A 级：有 payload 的任务先发 DMA 读，再进在途 FIFO（读与组包流水，掩盖 PCIe 读延迟）；
-//  B 级：用任务自带的组头字段（S3 起不再查 QPC）组 Eth/IPv4/UDP/BTH/扩展头（含 IP 校验和），头部右对齐放进 128 B 两拍，
+//  B 级：用任务自带的组头字段（不再查 QPC）组 Eth/IPv4/UDP/BTH/扩展头（含 IP 校验和），头部右对齐放进 128 B 两拍，
 //        与 payload（尾部 pad_count 补 0）一起送 roce_skip_align 去掉头前填充，输出连续以太网帧
 //        （不含 ICRC）。frame_last_bytes = (帧长 + 4) mod 128（加上 ICRC 后末拍有效字节，供 MAC 侧）。
 // 头长只有 54/58/70/74 四种（skip = 74/70/58/54，mod 64 不落在 1..3，冲刷最多一拍）。
@@ -67,7 +67,7 @@ module roce_tx
     input  wire  [QP_LW-1:0]       rtx_epoch_qp,              // lane 局部索引（与 qp_local() 同口径）
     input  wire  [RTX_EPOCH_W-1:0] rtx_epoch_value,
     output reg                     event_tx_packet,
-    // DCQCN（阶段 3）：**准入**事件——比 event_tx_packet（帧尾）更适合做信用/字节统计，
+    // DCQCN：**准入**事件——比 event_tx_packet（帧尾）更适合做信用/字节统计，
     // 因为它是「这个包被允许上线」的那一拍，且 job 的值稳定（event_tx_packet 那拍 job 可能
     // 已被下一包的 PREP 覆盖）。
     output reg                     event_tx_admit,
@@ -176,7 +176,7 @@ module roce_tx
     function automatic [31:0] swap32(input [31:0] value); swap32 = {value[7:0], value[15:8], value[23:16], value[31:24]}; endfunction
     function automatic [63:0] swap64(input [63:0] value); swap64 = {swap32(value[31:0]), swap32(value[63:32])}; endfunction
 
-    // 组包输入：在途 FIFO 的输出（PREP 拍有效）。S3 起组头字段都在任务里，没有任何按 QP 的选路。
+    // 组包输入：在途 FIFO 的输出（PREP 拍有效）。组头字段都在任务里，没有任何按 QP 的选路。
     tx_job_t      build_job;             // 别名，强调下面这一整段读的是 FIFO 输出
     assign build_job = build_job_head;
 
@@ -222,7 +222,7 @@ module roce_tx
 
     // ---- IP 校验和（B6433 起三操作数口径）
     // B6433 把与包无关的部分（0x4000 标志、TTL/协议、源/目的 IP）按 QP 预加并寄存，PREP 拍只剩
-    // 「静态和 + TOS 字 + IP 总长」三项。S3 起静态和 csum_base 由生成任务的一方从已装载上下文算好、
+    // 「静态和 + TOS 字 + IP 总长」三项。静态和 csum_base 由生成任务的一方从已装载上下文算好、
     // 随任务进在途 FIFO，PREP 拍直接取用：原来的 16 选 1（128 QP 时 128 选 1）选路彻底去掉。
     // TOS 同理：任务里的 tos 恒有效（CNP 由引擎填 cnp_tos），原来的 tos_valid 二选一也去掉。
     wire [7:0]  header_tos = build_job.tos;
@@ -353,7 +353,7 @@ module roce_tx
     // B6502：skip 的取值范围是**有限**的（header_length 只有 54/58/62/66/70/74 → skip ∈ 54..74），
     // 所以把移位窗口收窄到 [54, 74]：常数 54 B 变成纯连线的位选，桶形移位从 7 位降到 5 位、
     // 操作数从 2048 位降到 1192 位。语义与全窗口逐位等价，见 roce_skip_align.sv 文件头。
-    // G0.4 残余（B6501 core −0.320 ns 的 4 条最差路径）的落地改动之一。
+    // B6501 core −0.320 ns 那 4 条最差路径的修复之一。
     // DW=2048：窗口 [182, 203)，切片 2216 位，移位量仍 5 位。
     roce_skip_align #(
         .DW(DW), .SKIP_BASE(54 + SKIP_OFF), .SKIP_RANGE(21), .SKIP_W(SKW)

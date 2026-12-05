@@ -17,7 +17,7 @@ module roce_cq
     // CQE 提交：cqe = {imm, byte_len, dw1, dw0}（dw0[31] owner 由本模块填）
     input  wire  [CLIENTS-1:0]    cqe_valid,
     output wire  [CLIENTS-1:0]    cqe_ready,
-    // S6：每个客户端的 CQ 编号是 CQ_W 位（16 时 4、64 时 6）。写死 4 会把 CQ40 截成 CQ8。
+    // 每个客户端的 CQ 编号是 CQ_W 位（16 时 4、64 时 6）。写死 4 会把 CQ40 截成 CQ8。
     input  wire  [CLIENTS*CQ_W-1:0] cqe_cq_index,
     // 每客户端一整条 32 B CQE（dw0..dw7，256 bit）。dw4 = src_qp，dw5..dw7 = UD 接收的 IPv4 信息
     // （2026-11-27 由 160 加宽；发送完成的客户端高位恒 0，综合会把那些寄存器裁掉）。
@@ -32,7 +32,7 @@ module roce_cq
     input  wire              dma_write_ready,
     output reg   [1023:0]    dma_write_data,
     // 当前这条 CQE 来自哪个客户端（S_IDLE 受理时锁存，S_REQUEST/S_DATA 期间稳定）。
-    // Phase 1 多 lane：roce_top 按它把 DMA 写分发到产生该 CQE 的那个 lane 的 DMA，
+    // 多 lane：roce_top 按它把 DMA 写分发到产生该 CQE 的那个 lane 的 DMA，
     // 使 CQE 与它前面的 payload 走同一个 AXI ID，「payload 先于 CQE 可见」的保序不丢。
     output reg   [((CLIENTS > 1) ? $clog2(CLIENTS) : 1)-1:0] dma_write_client,
     // 计数

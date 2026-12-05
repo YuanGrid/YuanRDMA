@@ -4,7 +4,7 @@
 // 由 CSR 表命令写入（格式见 yuanrdma_hw.h）；另提供 lkey/rkey 地址翻译服务（CLIENTS 个客户端，
 // 轮询仲裁，每拍可受理一个，固定 4 拍返回）。
 // QP 状态：主机写 QPC 时若 state 变化，qp_state_change[entry] 打一拍；硬件 qp_set_error[entry] 把状态置 ERR。
-// S4 缩容：RAM 与 qp_state/timeout/prio 寄存器阵列只存本 lane 的 LANE_QPS 项，索引用 lane 局部索引
+// 按 lane 缩容：RAM 与 qp_state/timeout/prio 寄存器阵列只存本 lane 的 LANE_QPS 项，索引用 lane 局部索引
 //   （= 全局 QP 索引去掉低 LANE_BITS 位）；对外引出的 one-hot/镜像总线**仍是 QP_NUM 位、全局下标**。
 //   全表模式（LANE_ID < 0，单测台子）局部索引 = 全局索引，深度 = QP_NUM。
 `default_nettype none
@@ -13,14 +13,14 @@ module roce_tbl
     import roce_pkg::*;
 #(
     parameter int CLIENTS = 3,
-    // S2 第一步：QPC 只由属主 lane（qp[LANE_W-1:0]==LANE_ID）写入，非属主写入丢弃、
-    // 读回 state=RESET。-1 = 每 lane 持有全表（S2 之前的行为）。
+    // QPC 只由属主 lane（qp[LANE_W-1:0]==LANE_ID）写入，非属主写入丢弃、
+    // 读回 state=RESET。-1 = 每 lane 持有全表（不按 lane 归属）。
     // 存储缩容（每 lane 只存 1/4）与 RAM 化一起做。
     parameter int LANE_ID = -1,
     // lane 内寄存器数量 = 2^LANE_BITS。**必须由上层按实际的 LANES 传入**：
     // 早先这里直接用了 package 里写死的 LANE_W=2，LANES 一旦变化就会静默错位。
     parameter int LANE_BITS = PKG_LANE_W,
-    // S3：消费方读口数（每口一份 RAM 副本，同一写口）
+    // 消费方读口数（每口一份 RAM 副本，同一写口）
     parameter int QPC_RD_PORTS = 3
 )(
     input  wire                     clk,
@@ -34,7 +34,7 @@ module roce_tbl
     output reg                      table_ack,
     output reg                      table_error,
     output reg   [511:0]            table_read_data,
-    // S3 起不再输出整张 QPC（QP_NUM×512 位组合读）：消费方改读下面的 M20K 读口。
+    // 不再输出整张 QPC（QP_NUM×512 位组合读）：消费方改读下面的 M20K 读口。
     // QP 状态单独引出一份（3 bit × QP_NUM）。
     // 为什么需要：req/resp 的每个 QP 扫描条件只要 state 这 3 位，但写法是
     //   qpc_state(qpc[qp*512 +: 512]) == QPS_RTS
@@ -52,18 +52,18 @@ module roce_tbl
     input  wire  [15:0]             qpc_rd_addr,
     output wire  [508:0]            qpc_rd_data,
     output wire                     qpc_rd_valid,
-    // S3：消费方读口。连续读：每拍给地址，下一拍出数据；qpc_rdp_addr_q / qpc_rdp_fresh 判断数据是否
+    // 消费方读口。连续读：每拍给地址，下一拍出数据；qpc_rdp_addr_q / qpc_rdp_fresh 判断数据是否
     //   就是「本拍想要的 QP 的最新 QPC」（见 roce_qpc_ram.sv 文件头）。
     //   口号约定：0 = roce_req 主状态机，1 = roce_req 取指，2 = roce_resp 主状态机。
     input  wire  [QPC_RD_PORTS*16-1:0]  qpc_rdp_addr,
     output wire  [QPC_RD_PORTS*509-1:0] qpc_rdp_data,
     output wire  [QPC_RD_PORTS*16-1:0]  qpc_rdp_addr_q,
     output wire  [QPC_RD_PORTS-1:0]     qpc_rdp_fresh,
-    // S3：所有 QP 都要并行看到的小字段（寄存器阵列，与 QPC 同沿写入，时序与原组合读等价）：
+    // 所有 QP 都要并行看到的小字段（寄存器阵列，与 QPC 同沿写入，时序与原组合读等价）：
     //   timeout 给 roce_req 的重传定时器，prio = dw14 vlan_en ? eth_prio : TOS[7:5] 给 PFC 准入（req 派发、engine 回包）。
     output wire  [QP_NUM*5-1:0]     qp_timeout_o,
     output wire  [QP_NUM*3-1:0]     qp_prio_o,
-    // S3：最近一次 QPC 写入的数据（寄存一拍，与 qp_state_change 同拍有效）。qp_state_change 只由表写
+    // 最近一次 QPC 写入的数据（寄存一拍，与 qp_state_change 同拍有效）。qp_state_change 只由表写
     //   产生且一次只有一个 QP，所以 req/resp 状态变化时装载的初始 PSN / 重试次数直接取这里，
     //   与原来「那一拍按 qp 组合读 qpc」逐位相同（qpc_store 与 qp_state_change 同沿更新）。
     output reg   [511:0]            qpc_last_write,
@@ -86,16 +86,16 @@ module roce_tbl
     localparam int CLIENT_W = (CLIENTS > 1) ? $clog2(CLIENTS) : 1;
 
     // ------------------------------------------------------------ MTT 池位宽（由 MTT_NUM 推导）
-    // 翻译通路与写通路共用，S7 扩池时只改 package 里的 MTT_NUM：
+    // 翻译通路与写通路共用，扩池时只改 package 里的 MTT_NUM：
     //   MTT_IDX_W  = 池内页号位宽（8192 → 13，131072 → 17）
     //   MTT_ADDR_W = 单个 bank 的地址位宽 = 池深一半（8192 → 12，131072 → 16）
     localparam int MTT_IDX_W  = (MTT_NUM > 1) ? $clog2(MTT_NUM) : 1;
     localparam int MTT_ADDR_W = (MTT_NUM > 2) ? $clog2(MTT_NUM / 2) : 1;
 
-    // ------------------------------------------------------------ 缩容参数（S4）
+    // ------------------------------------------------------------ 按 lane 缩容参数
     // 本 lane 持有全局索引低 LANE_BITS 位等于 LANE_ID 的 QP（交错）。局部索引 = 全局索引去掉低
     // LANE_BITS 位，即「右移 LANE_BITS」——用常量移位，综合成纯连线（变址移位才是 LUT 链）。
-    // 全表模式（LANE_ID < 0）不移位、深度 QP_NUM，与 S3 逐位相同。
+    // 全表模式（LANE_ID < 0）不移位、深度 QP_NUM，与缩容前的实现逐位相同。
     localparam bit       LANE_MODE  = (LANE_ID >= 0);
     localparam int       LIDX_LSB   = LANE_MODE ? LANE_BITS : 0;             // 局部索引起始位
     localparam int       LIDX_W     = QP_W - LIDX_LSB;                       // 局部索引位宽
@@ -105,9 +105,9 @@ module roce_tbl
     initial begin
         if (LANE_ID >= (1 << LANE_BITS))
             $fatal(1, "roce_tbl: LANE_ID=%0d 超出 2^LANE_BITS=%0d", LANE_ID, 1 << LANE_BITS);
-        // S6：CQ_NUM 与 QPC dw0 的 scq/rcq 位段宽度必须一致。package 里不能写 initial，
+        // CQ_NUM 与 QPC dw0 的 scq/rcq 位段宽度必须一致。package 里不能写 initial，
         // 检查做成函数在那里定义、这里调用——改 CQ_NUM 忘了扩位段，elaboration 期就报错，
-        // 而不是等到 CQ40 的 CQE 静默落进 CQ8（S4 的 QP68/QP4 同型事故）。
+        // 而不是等到 CQ40 的 CQE 静默落进 CQ8（与 QP 扩到 128 时 QP68/QP4 撞号同型的事故）。
         if (!cq_field_fits())
             $fatal(1, "roce_tbl: CQ_W=%0d 超过 QPC dw0 的 scq/rcq 位段宽度 %0d（改 CQ_NUM 必须同时扩位段与 ynrdma_qpc.dw0）",
                    CQ_W, CQ_FIELD_W);
@@ -120,9 +120,9 @@ module roce_tbl
     end
 
     // ------------------------------------------------------------ 存储
-    // S3：QPC[511:3] 只存在 M20K 里（每个读口一份副本，见 gen_rdp / u_qpc_ram_csr），
+    // QPC[511:3] 只存在 M20K 里（每个读口一份副本，见 gen_rdp / u_qpc_ram_csr），
     // 寄存器阵列 qpc_store 与它的 QP_NUM×512 组合读已删除。
-    // S4：以下三个阵列只存本 lane 的 LCL_DEPTH 项，全部用局部索引；对外引出的 qp_state_o /
+    // 以下三个阵列只存本 lane 的 LCL_DEPTH 项，全部用局部索引；对外引出的 qp_state_o /
     // qp_timeout_o / qp_prio_o 仍按 QP_NUM 位展开（见 gen_qpc）。
     reg  [2:0]   qp_state_store    [LCL_DEPTH];
     reg  [4:0]   qp_timeout_store  [LCL_DEPTH];
@@ -132,7 +132,7 @@ module roce_tbl
     reg  [63:0]  mpt_virtual_address [MR_NUM];
     reg  [63:0]  mpt_length[MR_NUM];
     reg  [31:0]  mpt_mtt_base[MR_NUM];
-    // S7：MTT 8192 → 131072（16×）。奇偶双 bank 结构不变：每 bank MTT_NUM/2 = 65536 项 × 64 位
+    // MTT 8192 → 131072（16×）。奇偶双 bank 结构不变：每 bank MTT_NUM/2 = 65536 项 × 64 位
     //   = 4 Mbit。M20K 是 512×40，一项 64 位要 2 块、65536 深要 128 行 → 每 bank 256 块，
     //   双 bank 512 块/实例；roce_tbl 每 lane 一份（4 lane）= 2048 块（原 128）。预算 13272 够。
     //   位宽用 localparam 派生（MTT_IDX_W / MTT_ADDR_W），别写死 12:0 / 11:0。
@@ -157,7 +157,7 @@ module roce_tbl
     endgenerate
 
     // ------------------------------------------------------------ 表命令
-    // MTT 写通路的位宽同样随 MTT_NUM 走：原来写死 13/12 位，S7 扩到 131072 后
+    // MTT 写通路的位宽同样随 MTT_NUM 走：原来写死 13/12 位，扩到 131072 后
     // 写 MTT[8192] 会静默落进 MTT[0]（与翻译通路是同一个 bug 的写侧）。
     reg          mtt_write_busy;
     reg  [2:0]   mtt_write_step;
@@ -168,28 +168,28 @@ module roce_tbl
     reg  [63:0]  mtt_write_value;
 
     wire [23:0]  command_index = table_index;
-    // S4：lane 局部索引（= 全局 QP 索引去掉低 LIDX_LSB 位）。全表模式取 [QP_W-1:0]，逐位同 S3。
+    // lane 局部索引（= 全局 QP 索引去掉低 LIDX_LSB 位）。全表模式取 [QP_W-1:0]，逐位同缩容前。
     // 常数位选切片，综合是纯连线。
     wire [LIDX_W-1:0] command_local = command_index[QP_W-1:LIDX_LSB];
     wire         index_valid_qpc = (command_index < QP_NUM);
     wire         index_valid_mpt = (command_index < MR_NUM);
-    // 8 项一组、index 为首项。S7：原来写 `command_index + 24'd8 <= MTT_NUM`，
+    // 8 项一组、index 为首项。MTT 扩池：原来写 `command_index + 24'd8 <= MTT_NUM`，
     //   24 位加法在 command_index 接近 0xFFFFFF 时**回绕**，`0xFFFFF8..0xFFFFFF` 这些越界
     //   索引会被当成合法（写到 base=... 的低位别名上）。这里先扩到 25 位再比，永不回绕。
     wire [24:0]  command_index_ext = {1'b0, command_index};
     wire         index_valid_mtt = (command_index[2:0] == 3'd0) &&
                                    (command_index_ext + 25'd8 <= 25'(MTT_NUM));
     wire         index_valid_cqc = (command_index < CQ_NUM);
-    // S6：CQC 下标显式按 CQ_W 切，宽度由 CQ_NUM 决定，不再写死 4 位。
+    // CQC 下标显式按 CQ_W 切，宽度由 CQ_NUM 决定，不再写死 4 位。
     wire [CQ_W-1:0] command_cq = command_index[CQ_W-1:0];
-    // S7（本分支）：MPT 的 mtt_base 是 32 位，但池里只有 MTT_NUM 项。写 MPT 时就拒绝越界 base，
+    // MTT 扩池：MPT 的 mtt_base 是 32 位，但池里只有 MTT_NUM 项。写 MPT 时就拒绝越界 base，
     //   让错误落在「注册 MR」这一步而不是几十年后才在翻译时静默指向别人的页。
     //   翻译通路的 stage2_base_ok 仍在（纵深防御：万一有人绕过这条写口），两条互不替代。
     wire         mpt_mtt_base_bad = (|table_write_data[223:MTT_IDX_W+192]);
 
-    // ---- QPC 镜像 RAM（S3）
+    // ---- QPC 镜像 RAM（M20K 寄存读）
     // 写口条件与下面 always 里 TBL_QPC 写分支完全一致（含 lane 归属与 mtt 忙时的互斥）。
-    // S4：lane 归属判定落在 command_index 的低 LANE_BITS 位——QPC 表命令的 index 是**表项号**
+    // lane 归属判定落在 command_index 的低 LANE_BITS 位——QPC 表命令的 index 是**表项号**
     //   （= qp_index，0..QP_NUM-1，驱动用 qp->qp_index 直接写，不含 QPN_BASE）。QPN_BASE 只作用于
     //   线上 QPN（roce_rx_parse 判 dest_qpn ∈ [QPN_BASE, QPN_BASE+QP_NUM) 后取低 QP_W 位当表项号），
     //   所以这里不需要、也不能拿 QPN_BASE 去比；index_valid_qpc 用 QP_NUM 判界也仍成立。
@@ -229,7 +229,7 @@ module roce_tbl
         end
 
     // CSR 的 QPC 表读回口（表读那一拍给地址，下一拍出数据）
-    // S4：CSR 要能读**任意** QP，所以这一份保持全表深度（DEPTH=QP_NUM、IDX_LSB=0），不复用
+    // CSR 要能读**任意** QP，所以这一份保持全表深度（DEPTH=QP_NUM、IDX_LSB=0），不复用
     //   lane 模式——roce_top 已经按 table_index[LANE_W-1:0] 选属主 lane 应答（roce_top:351），
     //   让属主 lane 读自己的项即可，不需要每 lane 存全表。
     reg              qpc_read_pending;
@@ -250,7 +250,7 @@ module roce_tbl
         mtt_write_even <= 1'b0;
         mtt_write_odd <= 1'b0;
         // 硬件把 QP 置错（主机同拍写该 QP 时以主机为准）
-        // S4：entry 是整个 QP_NUM 的全局下标（循环展开成常量），只有本 lane 拥有的项才写进缩容后的
+        // entry 是整个 QP_NUM 的全局下标（循环展开成常量），只有本 lane 拥有的项才写进缩容后的
         //   阵列——否则非属主 lane 会把 entry>>LANE_BITS 写到别人的槽上。entry >> LIDX_LSB 与
         //   entry % (1<<LANE_BITS) 也是常量，不产生变址移位。
         for (entry = 0; entry < QP_NUM; entry = entry + 1)
@@ -289,14 +289,14 @@ module roce_tbl
             case (table_select)
                 TBL_QPC: if (!index_valid_qpc) table_error <= 1'b1;
                          else if (table_write_enable) begin
-                             // S4：store 是 lane 局部索引；qp_state_change 是 QP_NUM 位 one-hot 总线，
+                             // store 是 lane 局部索引；qp_state_change 是 QP_NUM 位 one-hot 总线，
                              // 仍用**全局**下标写位。
                              if (LANE_ID < 0 || command_index[LANE_BITS-1:0] == LANE_BITS'(LANE_ID)) begin
                              qp_state_store[command_local]   <= table_write_data[2:0];
                              if (qp_state_store[command_local] != table_write_data[2:0]) qp_state_change[command_index[QP_W-1:0]] <= 1'b1;
                              end
                          end else begin
-                             // S3：高位在 M20K 里，寄存读要多一拍——这一拍不应答，下一拍再带数据应答
+                             // 高位在 M20K 里，寄存读要多一拍——这一拍不应答，下一拍再带数据应答
                              // （roce_csr 靠 table_ack 判断完成，延迟一拍对软件不可见）。
                              table_ack      <= 1'b0;
                              qpc_read_pending <= 1'b1;
@@ -323,7 +323,7 @@ module roce_tbl
                          end
                 TBL_CQC: if (!index_valid_cqc) table_error <= 1'b1;
                          else if (table_write_enable) begin
-                             // S6：CQ 下标按 CQ_W 切（16 时 4、64 时 6）。原来写死 [3:0]，
+                             // CQ 下标按 CQ_W 切（16 时 4、64 时 6）。原来写死 [3:0]，
                              // 扩到 64 后写 CQC[40] 会静默落进 CQC[8]（40 & 15 == 8）。
                              cqc[command_cq].base  <= {table_write_data[63:32], table_write_data[31:0]};
                              cqc[command_cq].log2_depth    <= table_write_data[68:65];
@@ -390,13 +390,13 @@ module roce_tbl
     // MTT 池的位宽参数见文件上方（由 MTT_NUM 推导，写通路与翻译通路共用）。
 
     // S2
-    // S7：MTT 扩到 131072 后这里三处**必须**跟着扩宽，否则大 MR 的后半段会静默映射到前半段：
+    // MTT 扩到 131072 后这里三处**必须**跟着扩宽，否则大 MR 的后半段会静默映射到前半段：
     //   ① stage2_page_index 原来只取 stage2_offset[24:0]（32 MiB）——MR 超过 32 MiB 时高位被
     //      截掉、页号回绕到 MR 开头。B6438 的「单 MR 32 MiB 上限」就是这个截断，不是判界；
     //   ② stage2_mtt_base 原来只取 MPT 的低 13 位——mtt_base >= 8192 的 MR 会别名到靠前的 MR；
     //   ③ stage2_mtt_index 原来只有 13 位——mtt_base + 页号超过 8192 后回绕。
     // 同时补上越界判据 stage2_mtt_ok：mtt_index 必须 < MTT_NUM。以前没有任何检查，越界只是
-    //   「读到别的 MR 的页」而不报错；S7 之后必须先出错、再谈功能。
+    //   「读到别的 MR 的页」而不报错；扩池之后必须先出错、再谈功能。
     reg           stage2_valid, stage2_ok;
     reg  [CLIENT_W-1:0] stage2_client;
     reg  [63:0]   stage2_offset, stage2_mr_length;
@@ -425,7 +425,7 @@ module roce_tbl
     //   2) `base + page` 是 13 位加法。多个 MR 共享同一个 MTT 池时，mtt_base 非零，
     //      一旦和超过 MTT_NUM-1 就回绕，读到**属于另一个 MR** 的物理页。
     //
-    // 两者都**没有错误标志、没有计数**，数据直接写到错误的物理地址。这与 S4 的
+    // 两者都**没有错误标志、没有计数**，数据直接写到错误的物理地址。这与 QP 扩到 128 时的
     // 「QP68 别名到 QP4」（68 & 31 == 4）同构，而那次的代价是整轮功能不可用。
     // 台子：roce_mtt_bounds（对修复前的 RTL 是 1 PASS / 3 FAIL）。
     //
@@ -477,7 +477,7 @@ module roce_tbl
     wire [MTT_ADDR_W-1:0] even_bank_address = stage2b_mtt_index[MTT_IDX_W-1:1] +
                                               MTT_ADDR_W'(stage2b_mtt_index[0]);
 
-    // S3：RAM 输出
+    // RAM 输出
     reg           stage3_valid, stage3_ok, stage3_index_odd;
     reg  [CLIENT_W-1:0] stage3_client;
     reg  [11:0]   stage3_va_page_offset;
@@ -492,7 +492,7 @@ module roce_tbl
         odd_bank_data     <= mtt_odd_bank[odd_bank_address];
     end
 
-    // S4：输出
+    // 输出
     always @(posedge clk) begin
         translate_response <= '0;
         if (stage3_valid && !rst) translate_response[stage3_client] <= 1'b1;

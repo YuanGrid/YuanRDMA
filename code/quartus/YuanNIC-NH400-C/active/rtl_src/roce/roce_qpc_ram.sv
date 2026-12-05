@@ -1,5 +1,5 @@
 // roce_qpc_ram.sv
-// QPC 存储（高位部分）：每 lane 一份的 M20K 双口 RAM，寄存读（S3）。
+// QPC 存储（高位部分）：每 lane 一份的 M20K 双口 RAM，寄存读。
 //
 // 为什么单独一个模块
 //   现在 roce_tbl 里的 QPC 是 `reg [511:0] qpc_store [QP_NUM]` 的全组合读：
@@ -16,7 +16,7 @@
 //
 // 读口：寄存读，rd_en 那一拍给地址，下一拍 rd_data 有效（rd_valid 与数据同拍）。
 //
-// S4：按 lane 缩容——DEPTH 与 IDX_LSB 必须成对传
+// 按 lane 缩容——DEPTH 与 IDX_LSB 必须成对传
 //   每 lane 只持有 QP_NUM/4 个 QP，且持有的是全局索引低 2 位等于本 lane 号的那些 QP
 //   （qp_index[1:0] == LANE_ID），也就是全局索引**交错**、步长 4。所以本 lane 的项槽由全局索引
 //   的 [6:2] 选，低 2 位丢掉：
@@ -25,13 +25,13 @@
 //     - DEPTH 缩到 32、IDX_LSB 还是 0：只剩 addr[4:0] 参与寻址，本 lane 的 4 个 QP
 //       （qp = Lid + 4k，addr[4:0] 每 4 个一循环）落在同一个槽上 4 路别名，互相覆盖；
 //     - 只传 IDX_LSB、DEPTH 还是 128：4/5 的槽永远空着，白占 3 倍 M20K。
-//   全表模式（单测台子，LANE_ID < 0）传 DEPTH = QP_NUM、IDX_LSB = 0，行为与 S3 逐位相同。
+//   全表模式（单测台子，LANE_ID < 0）传 DEPTH = QP_NUM、IDX_LSB = 0，行为与缩容前的实现逐位相同。
 //
 // 铁律：rd_addr_q 原样回传**全局**地址，不许改成局部索引。消费方拿 rd_addr_q 与全局 qp_index
 //   比较（roce_req:453 的 ctx_ready、roce_req:247 的 fetch_qpc_ok、roce_resp:141 的 qpc_hit）；
 //   回传局部索引后比较恒不等，每包多停一拍、带宽腰斩。
 //
-// S3 消费方用法（连续读）：rd_en 恒 1，每拍把「本拍想要的 QP」送到 rd_addr；下一拍
+// 消费方用法（连续读）：rd_en 恒 1，每拍把「本拍想要的 QP」送到 rd_addr；下一拍
 //   rd_addr_q = 产生 rd_data 的地址，rd_fresh = 读那一沿没有写入（no_rw_check 下同址同沿读写结果
 //   未定义，所以只要那一沿有任何写就判不新鲜，让消费方多等一拍重读）。
 //   rd_fresh && rd_addr_q == 想要的 QP 时，rd_data 与原来组合读 qpc_store 在本拍给出的值逐位相同

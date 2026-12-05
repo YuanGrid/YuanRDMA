@@ -20,9 +20,9 @@
 // **QP_NUM 是本模块的独立参数，可以小于引擎的 QP_NUM；未覆盖的 QP 恒放行。**
 //   本模块只维护 QP 0 .. QP_NUM-1 的速率上下文。范围之外的 QP 既不产生 CNP/准入事件，
 //   也不占 tx_rate_ready 的有效位；顶层把 tx_rate_ready 的高位硬接 1'b1，这些 QP 不受限。
-//   S4（2026-11）：引擎 QP_NUM = 128，roce_top 当时只实例化 DCQCN_QP_NUM = 16（先保住
+//   2026-11 引擎扩到 QP_NUM = 128 时，roce_top 只实例化了 DCQCN_QP_NUM = 16（先保住
 //   扫描周期与 one-hot 的规模）。
-//   S5（2026-11-14）：DCQCN_QP_NUM = QP_NUM = 128，全部 QP 都受限速；本模块按 QP_NUM 参数
+//   2026-11-14 起：DCQCN_QP_NUM = QP_NUM = 128，全部 QP 都受限速；本模块按 QP_NUM 参数
 //   展开，扫描轮 128 拍 = 512 ns @250 MHz，仍小于 1 µs 的 α 周期。
 //
 // 为什么用「每拍扫一个 QP」而不是每 QP 一套定时器
@@ -31,7 +31,7 @@
 //   （128 × 160 ≈ 20480 个触发器，
 //   Agilex 7 上一块 ALM 都不缺），不占 M20K，也没有表读写的长路径。
 //   扫描周期与 QP_NUM 成正比：QP_NUM = 128 时一轮 128 拍 = 512 ns，仍小于 ALPHA_US 的 1 µs，
-//   但上下文触发器涨到 8 倍，S5 扩容时要一并核面积与时序。
+//   但上下文触发器涨到 8 倍，扩容时要一并核面积与时序。
 //
 // 速率与信用的定点
 //   rc / rt 单位 Mb/s（20 bit，够到 1,048,575，线速 400G = 400,000）。
@@ -148,7 +148,7 @@ module roce_dcqcn #(
         wr_dat <= reg_write_data;
     end
 
-    // HAI 有效步长的乘积。**拆成两拍**（G0.4 恢复，B6501 STA 复核）：
+    // HAI 有效步长的乘积。**拆成两拍**（时序修复，B6501 STA 复核）：
     //
     // B6440 的 core 最差路径就是这一处（Slow vid2b 100C，250 MHz，slack −0.181）：
     //   u_csr|u_avm_reg|reg_din[11] → u_dcqcn|cfg_hai_eff[18]~LRTM_5.comb
@@ -274,7 +274,8 @@ module roce_dcqcn #(
     // 早先复位单独一个 always、线速夹紧又在第三个 always，Quartus 报
     //   Error (13264) Can't resolve multiple constant drivers for net "qp_rc[...]"
     // 而 verilator 的 lint 因为 -Wno-MULTIDRIVEN 完全看不出来（一直瞒到 B6425 综合）。
-    // 规则：同一寄存器的所有写点必须收敛到一个 always。见 tool/quartus_syntax_check.sh。
+    // 规则：同一寄存器的所有写点必须收敛到一个 always。改完用 quartus_syn --analysis_and_elaboration
+    // 只做分析 + 展开（不综合，几十秒）就能查出这类多驱动。
     integer qi;
 
     // ================================================================ 时序（B6429，2026-11-10）
@@ -350,7 +351,7 @@ module roce_dcqcn #(
     // 因为那条路径的起点和终点都不经过 red_next。
     //
     // 改法：在读口与乘法之间插一级**普通** ALM 寄存器（s_*）。mux 的终点变成 ALM 的 D 口，
-    //       乘法器的输入变成模块内寄存器直出（与前文 hai_eff_prod 的 G0.4 手法同型）。
+    //       乘法器的输入变成模块内寄存器直出（与前文 hai_eff_prod 的拆拍手法同型）。
     // 代价：一套（**不是每 QP 一套**）共 188 个 flop：sq_s 7 + s_rc/s_rt 40 + s_alpha 10 +
     //       s_it/s_ib 10 + s_bc 24 + 三个时间戳 96 + s_cnp_seen 1。
     //       流水从 2 级变 3 级；扫描**仍是每拍一个 QP**，一轮仍 QP_NUM 拍 = 512 ns @250 MHz，
@@ -645,7 +646,7 @@ module roce_dcqcn #(
             A_LINE:     reg_read_data = {12'd0, cfg_line};
             // A_STATUS 固定 32 位字：QP_NUM > 32 时只报前 32 个 QP 的限速状态（调试用，不影响限速）。
             A_STATUS:   reg_read_data = {{(32-STATUS_W){1'b0}}, ~tx_rate_ready[STATUS_W-1:0]};
-            // S5：QP_W 随 QP_NUM 涨（128 → 7），填充位宽必须用 (32-QP_W) 而不是写死 28。
+            // QP_W 随 QP_NUM 涨（128 → 7），填充位宽必须用 (32-QP_W) 而不是写死 28。
             // QP_NUM=16（QP_W=4）时与改动前逐位相同（32-4=28）。
             A_QP:       reg_read_data = {{(32-QP_W){1'b0}}, cfg_qp_sel};
             A_QP_RC:    reg_read_data = {12'd0, qp_rc[qsel]};

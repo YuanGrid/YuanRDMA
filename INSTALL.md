@@ -59,7 +59,7 @@ sudo ./deploy/yuanrdma_install.sh --only apt
 | 组 | 包 | 用途 |
 |---|---|---|
 | 编译链 | `build-essential` `gcc-12` `g++-12` `make` `pkg-config` `git` `rsync` `bc` `unzip` `ccache` | provider / perftest / 内核模块 |
-| Python | `python3` `python3-pip` `python3-dev` `python3-venv` `python3-lxml` `python3-pyelftools` | 仿真台子、`tool/` 脚本、DPDK 构建 |
+| Python | `python3` `python3-pip` `python3-dev` `python3-venv` `python3-lxml` `python3-pyelftools` | 仿真台子、`yuancli`、DPDK 构建（`pyelftools`） |
 | RDMA | `libibverbs-dev` `librdmacm-dev` `libnl-3-dev` `libnl-route-3-dev` `cmake` | rdma-core v66 编译 |
 | DPDK | `meson` `ninja-build` `libnuma-dev` `libelf-dev` | `code/dpdk` 的 `net_mcdma` PMD |
 | 内核 | `linux-headers-generic` + `linux-headers-$(uname -r)` | `code/kernel` 外部模块编译 |
@@ -88,7 +88,7 @@ sudo pip3 install "cocotb==1.9.2" "cocotb-bus==0.3.0" "cocotbext-axi==0.1.28" sc
 | `cocotb` | 1.9.2 | 仿真框架 |
 | `cocotb-bus` | 0.3.0 | 总线模型 |
 | `cocotbext-axi` | 0.1.28 | roce_* 台子的 AXI 从机模型 |
-| `scapy` | ≥2.4,<3 | `tool/` 下构造 RoCEv2 / PFC 原始帧 |
+| `scapy` | ≥2.4,<3 | 仿真台子用它交叉验证 RoCEv2 报文的 ICRC |
 
 验证：
 
@@ -367,10 +367,12 @@ cd deploy
 ./flash_and_init.sh --sram B6456
 ```
 
-烧写前的固件检查：
+烧写前的只读检查（root 下执行，都不写 flash；`yuancli` / `ynictrl` 在 `env.sh` 加进的 PATH 里，`ynictrl` 需要 yuannic.ko 已加载）：
 
 ```bash
-tool/pre_flash_check.sh --with-ynictrl
+lspci -s 6f:00.0 -vv | grep -E 'LnkSta:|Region 2:'   # 链路 x16，BAR2 已分配 64M 窗口（BDF 按实际改）
+yuancli register read_address 0x01700000             # RoCE 引擎 ID，应读到 0x524f4345（"ROCE"）
+ynictrl -c YN400GA7B041C -a 0 -q                     # 只读查询 VERSION / SN
 ```
 
 ### 验证链路

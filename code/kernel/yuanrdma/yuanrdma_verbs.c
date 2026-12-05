@@ -807,7 +807,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 		memset(&qp->context, 0, sizeof(qp->context));
 		return yuanrdma_gsi_create_qp(qp, init);
 	}
-	/* G2.1／UD：RC 与 UD 都支持，没有开关（2026-11-21 起）。
+	/* UD：RC 与 UD 都支持，没有开关（2026-11-21 起）。
 	 *   UD —— 软硬件契约：WQE opcode 5/6、dw9=remote_qpn、dw10=remote_qkey、
 	 *         CQE dw4=src_qp、dw0[19]+dw5..dw7=IPv4 信息（provider 合成 GRH）。B6458/B6459 比特流已实测可用；
 	 *         更老的比特流里 WQE 5/6 没有 case，会静默组出 RC 形态的包，
@@ -862,7 +862,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	}
 	memset(&qp->context, 0, sizeof(qp->context));
 	qp->qp_type = init->qp_type;
-	/* QPC dw0 的 CQ 位段（S6）：send_cq [11:6]、recv_cq [17:12]，各 6 bit。
+	/* QPC dw0 的 CQ 位段：send_cq [11:6]、recv_cq [17:12]，各 6 bit。
 	 * yuanrdma_alloc_index(..., YNRDMA_MAX_CQ) 分配出的 cq_index 天然落在
 	 * 0..YNRDMA_MAX_CQ-1，与 CQ_W=6 一致。位段宽度是 RTL 定的契约，改 CQ 数量必须
 	 * 同时改 roce_pkg.sv 的 qpc_scq/qpc_rcq 与 ynrdma_qpc.dw0 注释。 */
@@ -1051,7 +1051,7 @@ static int yuanrdma_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int m
 	}
 
 	if (mask & IB_QP_ACCESS_FLAGS) {
-		/* S6：remote_write/read/atomic 从 [16]/[17]/[18] 挪到 [18]/[19]/[20]
+		/* CQ 位段扩宽后，remote_write/read/atomic 从 [16]/[17]/[18] 挪到 [18]/[19]/[20]
 		 * （recv_cq 需要 [17:12] 这 6 位）。RTL 不读这三位——访问权限由 MPT 的
 		 * YNRDMA_ACC_* 决定——但它们仍要与 ynrdma_qpc.dw0 的注释一致，
 		 * 否则将来谁按位读 QPC 就会读到别人的字段。 */

@@ -23,7 +23,7 @@ struct yuanrdma_context {
 	struct verbs_context ibv_context;
 	uint32_t *doorbell_page;		/* 4 KB，DB_SQ/DB_RQ/DB_CQ 在页内 0x00/0x08/0x10（PCIe5 <<1，见 yuanrdma_hw.h） */
 	pthread_mutex_t qp_table_lock;
-	/* 编译期定长，随 YNRDMA_MAX_QP 自动变大（S4 起 128）。qp_index 由内核 create_qp 分配
+	/* 编译期定长，随 YNRDMA_MAX_QP 自动变大（现为 128）。qp_index 由内核 create_qp 分配
 	 * （< max_qp），provider 按它直接下标，别引入任何固定 16 的下标/掩码。 */
 	struct yuanrdma_qp *qp_table[YNRDMA_MAX_QP];
 };
@@ -126,7 +126,7 @@ struct ibv_cq *yuanrdma_create_cq(struct ibv_context *context, int cqe, struct i
 				  int comp_vector);
 int yuanrdma_destroy_cq(struct ibv_cq *cq);
 int yuanrdma_poll_cq(struct ibv_cq *cq, int entries, struct ibv_wc *wc);
-/* UD（G2.1 Step 2）：create_ah 只接受 RoCEv2 v4-mapped dgid，存 dgid/sgid_index 供
+/* UD：create_ah 只接受 RoCEv2 v4-mapped dgid，存 dgid/sgid_index 供
  * post_send 校验；remote_qpn/remote_qkey 来自 wr->wr.ud，不进 AH（见 sq_wqe_layout）。 */
 struct ibv_ah *yuanrdma_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr);
 int yuanrdma_destroy_ah(struct ibv_ah *ah);

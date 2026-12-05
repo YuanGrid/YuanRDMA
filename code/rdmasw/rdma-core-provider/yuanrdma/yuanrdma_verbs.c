@@ -122,7 +122,7 @@ struct ibv_cq *yuanrdma_create_cq(struct ibv_context *ibv_context, int cqe, stru
 		return NULL;
 	}
 	cq->cq_index = response.cq_index;
-	/* S6：CQ 编号来自 QPC dw0 的 6 位位段（上限 YNRDMA_MAX_CQ = 64）。内核按
+	/* CQ 编号来自 QPC dw0 的 6 位位段（上限 YNRDMA_MAX_CQ = 64）。内核按
 	 * yuanrdma_alloc_index(..., YNRDMA_MAX_CQ) 分配，正常不会越界；这一层防的是
 	 * 内核 .ko 与 provider .so 版本错配。越界拒绝而不是继续——截断后的 cq_index
 	 * 会把 doorbell 敲到别的 CQ 上（CQ40 → CQ8，40 & 15 == 8），且完全不报错。 */
@@ -169,7 +169,7 @@ struct ibv_qp *yuanrdma_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *at
 	uint32_t want_inline;
 	void *ring;
 
-	/* UD（G2.1 Step 2）：provider 侧放行 IBV_QPT_UD。内核 create_qp
+	/* UD：provider 侧放行 IBV_QPT_UD。内核 create_qp
 	 * （code/kernel/yuanrdma/yuanrdma_verbs.c:521）目前仍只放 IB_QPT_RC，
 	 * 所以这一层放行不会让谁「建得起来但发不对」——真正的门在上游 ioctl。
 	 * 内核放行 UD 的前提是 roce_req 的 WQE_UD_SEND 与 roce_tx 的 DETH 段都已落地。
@@ -845,7 +845,7 @@ int yuanrdma_poll_cq(struct ibv_cq *ibv_cq, int entries, struct ibv_wc *wc)
 		wc[count].byte_len = le32toh(cqe->byte_len);
 		wc[count].qp_num = qp->ibv_qp.qp_num;
 		/* src_qp：只有 dw4[24]（src_qp_valid）为 1 才有意义（UD 接收；RC 恒 0）。
-		 * 不能无条件读——S6 之前 dw4 是 rsvd，老环残留会让 RC 完成报出随机 src_qp。
+		 * 不能无条件读——早期镜像里 dw4 是 rsvd，老环残留会让 RC 完成报出随机 src_qp。
 		 * 全 1（0xffffff，组播/未定义）原样透传，IB 语义如此。 */
 		{
 			uint32_t dw4 = le32toh(cqe->dw4);

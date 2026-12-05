@@ -57,7 +57,7 @@
 #                 UD 与 RC 自 2026-11-21 起同时支持，不再有 ENABLE_UD / ENABLE_CM_SUP 开关。
 #                 CM 不上报：本卡没有 CQ 完成中断，req_notify_cq 无法投递事件，
 #                 rping/ucmatose 会在 ibv_create_comp_channel 失败（见 yuanrdma_verbs.c 的 query_port）。
-#                 只有烧了带 UD TX 的比特流（S7 之后）才该打开；老比特流上 WQE 5/6 无 case，
+#                 只有烧了带 UD TX 的比特流才该打开；老比特流上 WQE 5/6 无 case，
 #                 会组 RC 形态的包发出去、对端静默不回——所以默认关，见 yuanrdma.h:34。
 
 set -uo pipefail

@@ -26,7 +26,7 @@ module roce_resp
     import roce_pkg::*;
 #(
     parameter int ACK_EVERY = 16,
-    // S4：本实例拥有的 QP = 全局 qp_index[LANE_BITS-1:0] == LANE_ID（交错归属）。
+    // 本实例拥有的 QP = 全局 qp_index[LANE_BITS-1:0] == LANE_ID（交错归属）。
     // 只影响 lane 局部阵列的归属判断（qp_state_change 循环）；索引换算走 qp_local()。
     parameter int LANE_ID = 0,
     // RX payload 拍宽（1024 / 2048）。WRITE/SEND 的 payload 原样转给 DMA 写客户端，所以 dma_write_data
@@ -57,13 +57,13 @@ module roce_resp
 )(
     input  wire                    clk,
     input  wire                    rst,
-    input  wire  [31:0]            local_ip,       // S3：回包任务的 IP 校验和静态部分要用
+    input  wire  [31:0]            local_ip,       // 回包任务的 IP 校验和静态部分要用
     input  wire  [47:0]            local_mac,      // 判回包目的是不是本机，判据与 roce_loopback / roce_req 的 qp_lb_q 相同
     input  wire                    lb_xoff,        // 环回 FIFO 过 XOFF 水位（core 域，roce_loopback 已两级同步）
-    // S3：当前包已装载的 QPC 工作副本。约定：头部握手那一拍（rx_header_ready=1）它一定已是本包的
+    // 当前包已装载的 QPC 工作副本。约定：头部握手那一拍（rx_header_ready=1）它一定已是本包的
     // QPC——MAIN_IDLE 装载与拉 ready 同拍，握手在下一拍。roce_engine 在那一拍锁存 CNP 的组头字段。
     output wire  [511:0]           qp_context_o,
-    // S3：QPC 改读 roce_tbl 的 M20K 寄存读口 2（给地址，下一拍出数据 + 产生数据的地址 + 读那一沿无写入）
+    // QPC 读 roce_tbl 的 M20K 寄存读口 2（给地址，下一拍出数据 + 产生数据的地址 + 读那一沿无写入）
     output wire  [15:0]            qpc_rd_addr,
     input  wire  [508:0]           qpc_rd_data,
     input  wire  [15:0]            qpc_rd_addr_q,
@@ -147,7 +147,7 @@ module roce_resp
     // 调试：{out_state[2:0], main_state[3:0]}，布局见 roce_debug.sv 0x0564
     output wire  [6:0]             debug_state
 );
-    // S4：本 lane 编号（截到 LANE_BITS 位，供 qp_owned 用）。LANE_ID 是 int 参数，
+    // 本 lane 编号（截到 LANE_BITS 位，供 qp_owned 用）。LANE_ID 是 int 参数，
     // 直接当实参传进 qp_owned 会带 32 位宽度，这里先截好，比较只剩 2 位。
     localparam logic [PKG_LANE_W-1:0] LANE_IDX = PKG_LANE_W'(LANE_ID & ((1 << LANE_BITS) - 1));
     // ------------------------------------------------------------ access error 快照（B6433）
@@ -165,7 +165,7 @@ module roce_resp
     assign dbg_access_snapshot = {acc_err_cnt, dbg_access_shot};
 
     // ------------------------------------------------------------ 每 QP 状态
-    // S4（QP 128）：本 lane 只持有自己的 1/4 项（LANE_BITS=2，故 LANE_QPS = QP_NUM >> 2 = 32）。
+    // QP 128：本 lane 只持有自己的 1/4 项（LANE_BITS=2，故 LANE_QPS = QP_NUM >> 2 = 32）。
     // 索引一律用 lane 局部位 qp[QP_W-1:LANE_BITS]，与 roce_pkg 的 qp_local() 等价。
     // **不能拿全局 qp_index 直接下标**：数组只有 32 项，全局索引 0..127 越界后回绕到
     // 别的 QP，是静默数据错（Verilator 只报 SELRANGE，-Wno-fatal 下不拦）。
@@ -242,7 +242,7 @@ module roce_resp
     reg  [QP_W-1:0] qp_index;
     reg  [511:0] qp_context;
     assign qp_context_o = qp_context;
-    // S3：读口地址恒为 rx_header.qp_index（预读）。头部在上游等待期间数据总线是稳定的，
+    // 读口地址恒为 rx_header.qp_index（预读）。头部在上游等待期间数据总线是稳定的，
     // 所以到 MAIN_IDLE 看见 valid 时读口通常已经给出这个 QP 的 QPC（qpc_hit），仍是一拍装载；
     // 只有头部「刚到达」或读那一沿撞上 QPC 写时才进 MAIN_LOAD 多等一拍（此时不拉 ready，
     // 保证 roce_engine 依赖的「握手那拍 qp_context 已是本包 QPC」不变）。
@@ -385,7 +385,7 @@ module roce_resp
     wire [51:0] spage_hit_pa0_base = spage_hit0 ? spage_pa0_base : spage_next_pa0_base;
     wire [51:0] spage_hit_pa1_base = spage_hit0 ? spage_pa1_base : (spage_next_pa0_base + 52'd1);
 
-    // ------------------------------------------------------------ RQ WQE 预取环（B6460 / S2）
+    // ------------------------------------------------------------ RQ WQE 预取环（B6460）
     // 为什么加：UD 一个包就是一条消息，每包都要取一条 RQ WQE。原来 MAIN_RQ_FETCH/MAIN_RQ_WAIT
     // 是「发一次 DMA 读、原地等回来」的串行结构，PCIe 读往返（板上 ~248 拍）整个暴露在包与包之间，
     // 服务端被钉在 0.92 Mpps。台子 test/sim/ud_rx_fetch 在改前量到
@@ -409,12 +409,12 @@ module roce_resp
     localparam int PF_OWNER_DEPTH  = 64;      // 已发射未返回（最多 32 在途，留一倍余量）
     localparam int PF_INFLIGHT_MAX = 32;      // 全局在途上限（远小于 DMA read_credit 的 480）
     localparam int PF_BLOCK_CYCLES = 1024;    // 模块复位后吞旧代返回的窗口（≈4 us @250 MHz）
-    // P3-1（B6461）：QP 重建（INIT/RESET）后，qp_context 里还是**旧 QPC**。主机通常会先补投 WQE
+    // QP 重建保持（B6461）：QP 重建（INIT/RESET）后，qp_context 里还是**旧 QPC**。主机通常会先补投 WQE
     // 再发包，这段窗口里若开放预取，就会按旧 QPC 的 rq_base 发读——读到的是已被释放/复用的
     // 旧 RQ 内存（严重时返回的数据还会被写进槽位）。所以每 QP 一位保持，直到该 QP 的下一个
     // MAIN_IDLE（那一拍才把新 QPC 装进 qp_context）。
     reg  [LANE_QPS-1:0] qp_pf_hold;
-    // P1-1（B6461）：MAIN_RQ_WAIT 的等待兜底。预取环某一格「已发射但返回被吞」时该格永不重补
+    // MAIN_RQ_WAIT 的等待兜底（B6461）。预取环某一格「已发射但返回被吞」时该格永不重补
     // （消费判据要求该格的 pf_valid 与 index 标签都对上），主状态机原来会永远停在 RQ_WAIT——
     // 一条 lane 只有一个主状态机，32 个 QP 一起挂死。这里给 4096 拍上限（≈16 us @250 MHz，
     // 板上 WQE 读往返实测 ~248 拍，留 16 倍余量）：超时按丢包处理 + 计数，状态机回 DRAIN，
@@ -434,7 +434,7 @@ module roce_resp
     reg         pf_rst_seen = 1'b0;           // 本次复位是否已翻过代
     reg  [10:0] pf_block;                     // >0：模块复位后的吞返回窗口
     reg  [12:0] rq_wait_tmr;                  // >0：MAIN_RQ_WAIT 剩余等待拍数，0 = 超时
-    // P1-1 后半：超时后重同步该 QP 的预取环（一拍脉冲）。没有它，超时只是把「整条 lane 挂死」
+    // 等待兜底的后半：超时后重同步该 QP 的预取环（一拍脉冲）。没有它，超时只是把「整条 lane 挂死」
     // 换成「该 QP 每包再等 4096 拍」——主状态机是 32 个 QP 共享的，持续打这个坏 QP 就能把
     // 整条 lane 压到 ~61 kpps。重同步后失败是一次性的：下标退回 consumer、清槽、翻代吞在途返回。
     reg         pf_resync_q;                  // 一拍脉冲（主状态机块驱动）
@@ -469,7 +469,7 @@ module roce_resp
     wire             pf_owner_ok = ((pf_ow_ptr - pf_or_ptr) < 7'(PF_OWNER_DEPTH));
     // 下一包如果是别的 QP（dispatcher 已经把新头挂上来了），先别替旧 QP 抢发射槽
     wire             pf_same_qp = !(rx_header_valid && (rx_header.qp_index != qp_index));
-    // P3-1：只挡住「这一格 QP 刚重建、新 QPC 还没装进 qp_context」的发射，别的 QP 不受影响。
+    // QP 重建保持：只挡住「这一格 QP 刚重建、新 QPC 还没装进 qp_context」的发射，别的 QP 不受影响。
     // 判据用 pf_q（当前包所属 QP 的 lane 局部号），不是全 lane 的或——否则一个被销毁的 QP
     // 会把同 lane 其它 QP 的预取一起按死。
     wire             pf_can    = pf_ctx_ok && pf_same_qp && pf_more && pf_room && pf_owner_ok &&
@@ -494,7 +494,7 @@ module roce_resp
             pf_or_ptr    <= 7'd0;
             pf_inflight  <= 6'd0;
             // 代必须**翻转**而不是清 0：复位前在途的读返回回来时若代相等，会被当成有效
-            // 返回弹掉新 owner、把旧数据写进槽位（审查 P2-2）。pf_rst_seen 保证每次复位只翻
+            // 返回弹掉新 owner、把旧数据写进槽位（代码审查发现）。pf_rst_seen 保证每次复位只翻
             // 一次——复位保持多拍时不会每拍都翻、末值回到原值而失效。
             if (!pf_rst_seen) begin
                 pf_gen_g    <= ~pf_gen_g;
@@ -528,7 +528,7 @@ module roce_resp
             end else if (pf_fire) begin
                 pf_req_valid <= 1'b0;
             end
-            // P3-1：待发请求如果属于「刚重建、新 QPC 还没装上」的 QP，它的地址是用旧 QPC 算的，
+            // QP 重建保持：待发请求如果属于「刚重建、新 QPC 还没装上」的 QP，它的地址是用旧 QPC 算的，
             // 直接作废（下一拍按新上下文重算）。放在装载分支之后：同一拍 pf_req_valid=0 时
             // 装载分支会写 pf_req_valid=1、pf_req_qp=pf_q（必未被保持），这里不会覆盖它。
             if (pf_req_valid && !pf_fire && qp_pf_hold[pf_req_qp])
@@ -536,7 +536,7 @@ module roce_resp
             // 返回：按 owner FIFO 顺序写槽。端口 ready 恒 1（见下），所以不会堵住别的读客户。
             if (pf_pop) pf_or_ptr <= pf_or_ptr + 7'd1;
             // QP 级复位：清该 QP 的槽位与发射下标，并翻代让在途返回作废（不动别的 QP 的账）
-            // P3-1：同时立起该 QP 的保持位——qp_context 这一刻还是旧 QPC，等下一个 MAIN_IDLE
+            // QP 重建保持：同时立起该 QP 的保持位——qp_context 这一刻还是旧 QPC，等下一个 MAIN_IDLE
             // 把新 QPC 装进来再放开（那一拍在 MAIN_IDLE/MAIN_LOAD 的装载分支里清）。
             for (int qp = 0; qp < QP_NUM; qp++)
                 if (qp_owned(QP_W'(qp), LANE_IDX) && qp_state_change[qp] &&
@@ -546,7 +546,7 @@ module roce_resp
                     // 保持位在**主状态机那个 always 块**里置起/清掉（同一个寄存器只能有一个驱动块，
                     // Quartus 13264 多驱动；roce_req 的门铃/取指三兄弟踩过同一个坑）。
                 end
-            // P1-1 后半：超时重同步。放在本块**最后**，同一拍若恰好有 pf_fire，以重同步为准
+            // 等待兜底的后半：超时重同步。放在本块**最后**，同一拍若恰好有 pf_fire，以重同步为准
             // （那一拍发射用的是要作废的下标）。下标退回已提交的 consumer，槽位清空由
             // pf_valid 那个 always 块按同一脉冲完成；翻代让在途返回全部作废（含刚发出的那条）。
             if (pf_resync_q) begin
@@ -562,7 +562,7 @@ module roce_resp
     wire [22:0] pf_owner_head = pf_owner_fifo[pf_or_ptr[5:0]];
     wire        pf_ret_gen_ok = (pf_owner_head[22] == pf_gen_g) &&
                                 (pf_owner_head[21] == qp_pf_gen[pf_owner_head[20:16]]);
-    // P3-1：属主 QP 在保持期内也不许回写槽位（qp_pf_gen 的翻代已经拦掉绝大多数旧代返回，
+    // QP 重建保持：属主 QP 在保持期内也不许回写槽位（qp_pf_gen 的翻代已经拦掉绝大多数旧代返回，
     // 这里再挡一层，防止「INIT 与发射同一拍」那种边角情形把旧 QPC 的数据塞进新槽位）。
     wire        pf_ret_write  = pf_pop && pf_ret_gen_ok && !qp_pf_hold[pf_owner_head[20:16]];
     wire [QP_LW+PF_AW-1:0] pf_ret_slot = {pf_owner_head[20:16], pf_owner_head[3:0]};
@@ -599,7 +599,7 @@ module roce_resp
                 if (qp_owned(QP_W'(qp), LANE_IDX) && qp_state_change[qp] &&
                     (qp_state_i[qp*3 +: 3] <= QPS_INIT))
                     pf_valid[qp[QP_W-1:LANE_BITS]*PF_SLOTS +: PF_SLOTS] <= '0;
-            // P1-1 后半：超时重同步清该 QP 的槽位（放在循环之后，同一拍以重同步为准）
+            // 等待兜底的后半：超时重同步清该 QP 的槽位（放在循环之后，同一拍以重同步为准）
             if (pf_resync_q)
                 pf_valid[pf_resync_qp*PF_SLOTS +: PF_SLOTS] <= '0;
         end
@@ -615,7 +615,7 @@ module roce_resp
         logic [63:0] virtual_address;
         logic [31:0] rkey;
         logic [31:0] payload_length;
-        // S3：回包所需的 QPC 字段在入队时从 qp_context 带上，输出状态机不再按 qp_index 查 QPC
+        // 回包所需的 QPC 字段在入队时从 qp_context 带上，输出状态机不再按 qp_index 查 QPC
         logic [2:0]  pmtu;
         logic [15:0] pd;
         logic [7:0]  tos;
@@ -642,7 +642,7 @@ module roce_resp
     //   valid 期间保持，所以 response_in_ready 选哪条 FIFO 在整个握手期间不变。
     // ---- lb ACK FIFO（第三条）
     // 为什么：lb FIFO 的条目做完才弹出，被环回信用挡住的 READ 留在队头时，排在它后面的 ACK / NAK 一个也出不去（队头阻塞）。
-    //   本机环回 READ 与本机环回 WRITE 共用一个应答 lane 时（板上 R4：环回 ib_read_bw ∥ 环回 ib_write_bw），WRITE 每 16 包 /
+    //   本机环回 READ 与本机环回 WRITE 共用一个应答 lane 时（板上实测：环回 ib_read_bw ∥ 环回 ib_write_bw），WRITE 每 16 包 /
     //   每条消息末包一个 ACK，很快把 lb FIFO 积满 → 主状态机等着压条目、RX 停 → 逃生（lb_esc_q）把门控关掉，READ 响应照 TX
     //   速率出，环回 FIFO 一边不排、一边猛灌（B0143 板上 30 s 丢 120 万帧；台子 resp_lb_hol / roce_sys test_lb_read RW）。
     // 怎么分：本机目的的非 READ 条目（ACK / NAK），若该 QP 此刻在 lb FIFO 里**没有条目**，进 lb ACK FIFO；否则照旧进 lb FIFO。
@@ -1025,7 +1025,7 @@ module roce_resp
         event_page_hit   <= 1'b0;
         event_page_miss  <= 1'b0;
         pf_resync_q      <= 1'b0;
-        // P1-1：MAIN_RQ_WAIT 等待计时的递减放在这里（每拍一次，与 pf_hit 无关）。
+        // 等待兜底：MAIN_RQ_WAIT 等待计时的递减放在这里（每拍一次，与 pf_hit 无关）。
         // 判定只看 rq_wait_tmr==0，不进 pf_hit 的组合路径：正常包 1..2 拍就命中，这拍数完全没参与判据。
         if (main_state == MAIN_RQ_WAIT && !pf_hit && (rq_wait_tmr != 13'd0))
             rq_wait_tmr <= rq_wait_tmr - 13'd1;
@@ -1049,11 +1049,11 @@ module roce_resp
                     qp_rq_producer[qp[QP_W-1:LANE_BITS]] <= 16'd0;
                     qp_rq_consumer[qp[QP_W-1:LANE_BITS]] <= 16'd0;
                     qp_message_active[qp[QP_W-1:LANE_BITS]] <= 1'b0;
-                    // P3-1：QP 重建后 qp_context 还是旧 QPC，先按住该 QP 的预取，等下一个
+                    // QP 重建保持：QP 重建后 qp_context 还是旧 QPC，先按住该 QP 的预取，等下一个
                     // MAIN_IDLE 把新 QPC 装进来再放开（那里清）。这是本寄存器唯一的驱动块。
                     qp_pf_hold[qp[QP_W-1:LANE_BITS]] <= 1'b1;
                 end
-                qp_expected_psn[qp[QP_W-1:LANE_BITS]] <= qpc_rq_psn(qpc_last_write);   // S3：同拍的 QPC 写入值
+                qp_expected_psn[qp[QP_W-1:LANE_BITS]] <= qpc_rq_psn(qpc_last_write);   // 同拍的 QPC 写入值
                 qp_dup_act[qp[QP_W-1:LANE_BITS]] <= 1'b0;                           // q_end 随 ePSN 重装
                 qp_rdh_wp[qp[QP_W-1:LANE_BITS]]  <= '0;                             // READ 历史作废（ePSN 随 QPC 重装）
                 qp_rdh_cnt[qp[QP_W-1:LANE_BITS]] <= '0;
@@ -1084,17 +1084,17 @@ module roce_resp
             acc_err_cnt <= 32'd0;     // access error 快照计数（B6433；快照本体 sticky，复位不动也行，但一并清掉更直观）
             dbg_access_shot <= '0;
             // 逐 QP 数组的复位挪到本块末尾，用本地副本 rst_qa（B0143，见下）。
-            // P3-1：复位后 qp_context 里没有本代任何 QPC（该寄存器不复位，是上一代的残值），
+            // QP 重建保持：复位后 qp_context 里没有本代任何 QPC（该寄存器不复位，是上一代的残值），
             // 全部按住；哪个 QP 来包，就在那次 MAIN_IDLE 装好新 QPC 的同一拍放开它。
             qp_pf_hold <= '1;
-            // P1-1：等待计时只在**本块**驱动（预取器块只读）——多驱动是 Quartus 13264。
+            // 等待兜底：等待计时只在**本块**驱动（预取器块只读）——多驱动是 Quartus 13264。
             rq_wait_tmr <= 13'd0;
         end else begin
             // access error 快照的「已锁存」标志：软件写窗口基址或复位清；与 capture 在同一 always 块里，
             // capture 分支（MAIN_TRANSLATE_WAIT）后写，优先级更高。
             if (dbg_access_snapshot_clr) acc_err_seen <= 1'b0;
             case (main_state)
-            // S3：QPC 改读 roce_tbl 的 M20K 寄存读口（地址 = rx_header.qp_index，恒发），装载拆成
+            // QPC 读 roce_tbl 的 M20K 寄存读口（地址 = rx_header.qp_index，恒发），装载拆成
             // 「命中就直接装 / 未命中先 MAIN_LOAD 一拍」两条路：
             //   qpc_hit = 读口数据就是本包 QP 且读那一沿没有 QPC 写入。头部从到达起一直保持
             //   valid 到被受理，地址提前一拍就发出去，所以稳态下 qpc_hit 恒成立，**仍是一拍装载**，
@@ -1111,7 +1111,7 @@ module roce_resp
                         header       <= rx_header;
                         qp_index      <= rx_header.qp_index;
                         qp_context    <= {qpc_rd_data, qp_state_i[rx_header.qp_index*3 +: 3]};
-                        // P3-1：这一拍之后 qp_context 就是新 QPC 了，该 QP 的预取保持放开。
+                        // QP 重建保持：这一拍之后 qp_context 就是新 QPC 了，该 QP 的预取保持放开。
                         // （保持位只由本 lane 的属主轮置起，这里按 qp_index 的 lane 局部号清。）
                         qp_pf_hold[rx_header.qp_index[QP_W-1:LANE_BITS]] <= 1'b0;
                         // B6441：同一拍把 path_mtu 也装上（纯函数，与现算逐位等价，不加拍）
@@ -1121,7 +1121,7 @@ module roce_resp
                         // 就是这么写错一版，导致所有多包 WRITE 报 REM_ACCESS_ERR（st=9）。
                         pmtu_code_q   <= qpc_pmtu({qpc_rd_data, 3'd0});
                         path_mtu_q    <= pmtu_bytes(qpc_pmtu({qpc_rd_data, 3'd0}));
-                        // S4：索引取 rx_header.qp_index 的 lane 局部位（qp_index 寄存器这一拍才装载，
+                        // 索引取 rx_header.qp_index 的 lane 局部位（qp_index 寄存器这一拍才装载，
                         // 还不能用）。32:1 选路，不是 128:1——这是缩容的收益所在。
                         expected_psn <= qp_expected_psn[rx_header.qp_index[QP_W-1:LANE_BITS]];  msn  <= qp_msn[rx_header.qp_index[QP_W-1:LANE_BITS]];  ack_counter <= qp_ack_counter[rx_header.qp_index[QP_W-1:LANE_BITS]];
                         nak_sent <= qp_nak_sent[rx_header.qp_index[QP_W-1:LANE_BITS]];   rq_consumer <= qp_rq_consumer[rx_header.qp_index[QP_W-1:LANE_BITS]]; message_active <= qp_message_active[rx_header.qp_index[QP_W-1:LANE_BITS]];
@@ -1289,7 +1289,7 @@ module roce_resp
                        // B6460：取指不再现发 DMA 读，改成「拉槽位 + 下一拍等标签命中」。
                        // 保留这个状态编码（roce_debug / yuancli 的译码表不挪位）。
                        pf_rd_addr <= {qp_index[QP_W-1:LANE_BITS], rq_consumer[PF_AW-1:0]};
-                       rq_wait_tmr <= 13'(RQ_WAIT_TMO_CYCLES);      // P1-1：进入等待前装计时
+                       rq_wait_tmr <= 13'(RQ_WAIT_TMO_CYCLES);      // 等待兜底：进入等待前装计时
                        main_state <= MAIN_RQ_WAIT;
                    end
             MAIN_RQ_WAIT: begin
@@ -1315,7 +1315,7 @@ module roce_resp
                        end
                        main_state <= MAIN_TRANSLATE;                                      // WRITE w/ Imm：只占 RQ 槽
                        end else if (rq_wait_tmr == 13'd0) begin
-                           // P1-1 兜底：4096 拍还没等到这一格。预取环的记账已经不可信（该格若真的
+                           // 等待兜底：4096 拍还没等到这一格。预取环的记账已经不可信（该格若真的
                            // 已发射但返回被吞，它永远不会再被补），按丢包处理：不推进 rq_consumer、
                            // 不产生 CQE，本包数据在 DRAIN 里丢掉。RC 的对端会因为缺 PSN 重传，UD 直接丢。
                            // 不做的事件：不置 QP 错误（一个坏格不该毁 QP，与 UD 错误路径的口径一致）。
@@ -1357,13 +1357,13 @@ module roce_resp
                                dbg_access_shot <= {cursor_remaining, cursor_offset,
                                                  {translate_length_main, 3'd0, rq_consumer},
                                                  translate_address_main[31:0], translate_key_main, header.psn,
-                                                 // S4：qp_index 从 4 位截断改成 QP_W 位（128 QP 下 7 位），
+                                                 // qp_index 从 4 位截断改成 QP_W 位（128 QP 下 7 位），
                                                  // 去掉原来的 3'd0 填充正好补上 3 位，字宽仍是 32。
-                                                 // 字段位置随之变成 [19:13] —— tool/roce_acc_snapshot.sh 要同步改。
+                                                 // 字段位置随之变成 [19:13]，软件解码按这个位置取。
                                                  {header.opcode, header.bad, header.qp_valid, 2'd0, QP_W'(qp_index),
                                                   header.payload_length}};
                            end
-                           /* 同 M2a：UD 的翻译失败只报 CQE，不回 NAK。 */
+                           /* 同上（UD 无 ACK/NAK 语义）：翻译失败只报 CQE，不回 NAK。 */
                            if (!is_ud_send) begin
                                need_error <= 1'b1; need_ack <= 1'b1; syndrome <= AETH_NAK_ACCESS;
                            end
@@ -1584,7 +1584,7 @@ module roce_resp
         // 只靠 qp_state_change 不够——它要求主机写的状态与 qp_state_store 不同，
         // 而复位后 qp_state_store 已是 RESET，新进程再写 RESET 不产生脉冲，
         // qp_message_active / qp_cursor_* 残留会让 RQ 从旧位置继续取 WQE。
-        // 只清本 lane 的 32 项：非属主项本 lane 根本没有存储（S4 缩容），
+        // 只清本 lane 的 32 项：非属主项本 lane 根本没有存储（按 lane 缩容），
         // 它们的状态在属主 lane 的复位里清，roce_top 对 4 个 lane 同时给 rst。
         // B0143：用本地寄存副本 rst_qa（比 rst 晚 1 拍），放在块尾、优先级最高。为什么与改前等价见 rst_qa 声明处。
         if (rst_qa) begin
@@ -1691,7 +1691,7 @@ module roce_resp
     assign translate_access[7:4]     = ACC_REMOTE_READ;
     assign translate_protection_domain[31:16]    = out_protection_domain;
 
-    // 回包任务的组头字段 + 派生长度（S3 与 B6439 的字段在同一处装，避免两版各自漂移）
+    // 回包任务的组头字段 + 派生长度（QPC 寄存读改造与 B6439 加的字段在同一处装，避免两版各自漂移）
     task automatic fill_job_hdr(input logic [7:0] opcode, input logic [12:0] payload_length);
         tx_job.tos       <= entry.tos;
         tx_job.vlan_sb   <= entry.vlan_sb;

@@ -10,7 +10,7 @@
 // 为什么限频放在**端口级**而不是每 QP
 //   NVIDIA 的 min_time_between_cnps 默认 4 µs 且是端口级（v1 学它）。per-QP 的精确限频需要
 //   一张按 QPN 索引的时间戳表，收益很小：CE 标记本来就是突发性的，端口级限频已经能把
-//   CNP 风暴挡住。上板如果发现单个 QP 的 CNP 被别的 QP 挤掉，再按 DCQCN（阶段 3）的 RP 表
+//   CNP 风暴挡住。上板如果发现单个 QP 的 CNP 被别的 QP 挤掉，再按 DCQCN 的每 QP RP 表
 //   扩成 per-QP（表已经在做，加一个时间戳字段即可）。
 //
 // 仲裁
@@ -22,7 +22,7 @@
 // 计数器（core 域，拍 = core_clk，250 MHz → 4 ns）
 //   np_ecn_marked_roce_packets  收到的 CE 数据包数（含被限频丢弃的）——与业界通用计数同名
 //   np_cnp_sent                 实际发出的 CNP 数
-//   rp_cnp_handled              收到的 CNP 中被处理的（阶段 3 起由 RP 逻辑置位；现在恒 0）
+//   rp_cnp_handled              收到的 CNP 中被处理的（各 lane 收到并接受 CNP 时加 1）
 //   rp_cnp_ignored              收到的 CNP 中被忽略的（无此 QP / 未使能）
 //   cnp_throttled               CE 包到了但限频窗口没开，被压掉的次数
 `default_nettype none
@@ -51,7 +51,7 @@ module roce_cnp #(
     output reg   [LANES-1:0]     cnp_grant,          // 单拍：本 lane 现在发
     input  wire  [LANES-1:0]     event_ecn_marked,   // 本 lane 收到一个 CE 数据包（单拍）
     input  wire  [LANES-1:0]     event_cnp_sent,     // 本 lane 刚发出一个 CNP（单拍）
-    input  wire  [LANES-1:0]     event_cnp_handled,  // RP：本 lane 处理了一个 CNP（阶段 3）
+    input  wire  [LANES-1:0]     event_cnp_handled,  // RP：本 lane 处理了一个 CNP
     input  wire  [LANES-1:0]     event_cnp_ignored   // RP：本 lane 忽略了 CNP
 );
     // ================================================================ 地址表（0x0A00 窗口）

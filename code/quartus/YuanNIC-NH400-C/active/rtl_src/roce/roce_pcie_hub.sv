@@ -1,5 +1,5 @@
 // roce_pcie_hub.sv
-// Phase 1 PCIe DMA hub（pcie_clk 域）：把 LANES 个 roce_dma 的虚拟 BAS 合并到一条真实 BAS。
+// 多 lane PCIe DMA hub（pcie_clk 域）：把 LANES 个 roce_dma 的虚拟 BAS 合并到一条真实 BAS。
 //
 // AW：轮询选 lane，进 2 深 skid buffer 即算 hub 收下（B6418 起，与 AR 同构）；进 skid 的
 //     同一拍把 lane 号压进 W 顺序 FIFO。BAS 看到的 AWVALID/载荷全部来自 skid 寄存器。

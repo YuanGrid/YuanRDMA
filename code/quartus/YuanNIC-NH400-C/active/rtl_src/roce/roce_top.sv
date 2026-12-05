@@ -6,7 +6,7 @@
 // - RX：旁路监听 rx_to_rcv_*[0/1]（不影响原 u7 通路）。
 // 内部：roce_csr / roce_tbl（QPC MPT MTT CQC + 翻译）/ roce_dma_arb + roce_dma /
 //       RX（front -> parse -> disp -> resp | req）/ roce_cq / TX（tx -> tx_out -> tx_mux）。
-// Phase 1（B6394 起）：引擎拆成 LANES=2 个 roce_engine（QP 按 qp_index 奇偶绑定 lane），
+// 多 lane（B6394 起）：引擎拆成 LANES=2 个 roce_engine（QP 按 qp_index 奇偶绑定 lane），
 //       共享 roce_pcie_hub（AXI ID = lane）/ roce_rx_qpn_split / roce_cq / TX 两级 2:1 汇合。
 `default_nettype none
 `timescale 1ns/1ps
@@ -359,7 +359,7 @@ module roce_top
         .dma_test_cycles(dma_test_cycles)
     );
 
-    // ------------------------------------------------------------ Phase 1：LANES 个引擎
+    // ------------------------------------------------------------ LANES 个引擎
     // 结构见 roce_engine.sv 文件头。
     // QP 按 qp_index 低位绑定 lane（qp_index[LANE_W-1:0] == LANE_ID）；
     // 表/doorbell 广播（engine 内按归属过滤）；CQ、BAS、RX 前端、TX 汇合、调试、计数在这里共享。
@@ -404,7 +404,7 @@ module roce_top
     assign table_error     = lane_table_error[0];
     assign table_read_data = lane_table_read_data[table_read_lane*512 +: 512];
 
-    wire [LANES*32-1:0]           lane_qp_context_low;   // S3：每 lane 当前 QP 的 QPC dw0
+    wire [LANES*32-1:0]           lane_qp_context_low;   // 每 lane 当前 QP 的 QPC dw0
     wire [LANES*CQ_NUM*CQC_W-1:0] lane_cqc_flat;
     wire [LANES*CQ_NUM-1:0]       lane_cq_reset;
     wire [CQ_NUM-1:0]             cq_reset = lane_cq_reset[0 +: CQ_NUM];
@@ -434,7 +434,7 @@ module roce_top
         .debug_ar_outstanding(debug_ar_outstanding),
         .debug_resp_sticky(debug_resp_sticky)
     );
-    // ---- BAS 计数的边界寄存（时序 G0.4 第 2 处，单独拆出来合入）
+    // ---- BAS 计数的边界寄存（时序修复之一）
     //
     // 违例来源：u_bas_mon → u_csr / u_debug，数据延迟 4.381 ns 里 2.934 是 IC，
     // 其中一跳从 X143 走到 X293（150 列、2.398 ns）。原因是 LL_BAS_MON 区域约束把
@@ -659,7 +659,7 @@ module roce_top
     // ---- 共享 CQ：客户端 = lane*2 + {0 resp, 1 req}；写回走产生该 CQE 的 lane 的 DMA
     localparam int CQ_CLIENTS = 2 * LANES;
     wire [CQ_CLIENTS-1:0]     cq_cqe_valid, cq_cqe_ready;
-    // S6：每个客户端的 CQ 编号 CQ_W 位（与 roce_engine 的 resp/req_cqe_cq 宽度一致）。
+    // 每个客户端的 CQ 编号 CQ_W 位（与 roce_engine 的 resp/req_cqe_cq 宽度一致）。
     wire [CQ_CLIENTS*CQ_W-1:0] cq_cqe_cq;
     wire [CQ_CLIENTS*256-1:0] cq_cqe_data;      // 每客户端一整条 32 B CQE（dw0..dw7）
     wire                      cq_dma_request_valid, cq_dma_write_valid;
@@ -688,7 +688,7 @@ module roce_top
     localparam int EV_TX_ACK    = 4,  EV_TX_NAK    = 5,  EV_RX_ACK    = 6,  EV_RX_NAK    = 7;
     localparam int EV_RX_RNR    = 8,  EV_RNR_NAK   = 9,  EV_RETX_TO   = 10, EV_RETX_NAK  = 11;
     localparam int EV_ACCESS    = 12, EV_BAD       = 13, EV_PAGE_HIT  = 14, EV_PAGE_MISS = 15;
-    // ECN / CNP（阶段 2）：CE 标记计数与 CNP 发送数进 roce_cnp 的 0xA00 窗口，不进 0x0200 计数器。
+    // ECN / CNP：CE 标记计数与 CNP 发送数进 roce_cnp 的 0xA00 窗口，不进 0x0200 计数器。
     // 16..19 是拥塞控制事件：不进 0x0200 计数器窗口（它们有自己的 0xA00/0xB00 计数），
     // 但仍然走 lane_event 这一张表，所以 NEV 要覆盖到它们；gen_event_merge 只对前 16 个
     // 有意义的索引生成合并器（见下面的 EVENT_MERGE_NUM），其余直接读原始位。
@@ -967,7 +967,7 @@ module roce_top
     generate
         for (dl = 0; dl < LANES; dl = dl + 1) begin : gen_debug_lane
             wire [127:0] req = lane_req_debug_state[dl*128 +: 128];
-            // S4：lane_qp_index_flat 是 LANES*QP_W = 4*7 位，但 roce_req 的 debug_state 只打包了
+            // lane_qp_index_flat 是 LANES*QP_W = 4*7 位，但 roce_req 的 debug_state 只打包了
             // 4 位 qp_index（其 debug_state 里的 4'(qp_index) 字段，注释写着「[23:20] 只 4 位」），
             // 所以这里零扩到 QP_W 位——高位恒 0。
             // 只影响调试读回：A_CORE_ACTIVE_QP 读 QP_W 位，只有低 4 位是真实值；
@@ -990,7 +990,7 @@ module roce_top
                                                              // 结果 0x056C[1:0] 恒读 0 或 2、永远读不到 PAYLOAD。
                                                              lane_tx_debug_state[dl*10 + 1 -: 2]};
             assign lane_qp_index_flat       [dl*QP_W +: QP_W] = qpi;
-            // S3：直接用 u_req 的 qp_context 快照（就是 qpi 这个 QP 的 QPC），不再按 qpi 选路
+            // 直接用 u_req 的 qp_context 快照（就是 qpi 这个 QP 的 QPC），不再按 qpi 选路
             assign lane_qp_state_flat       [dl*3  +: 3]  = lane_qp_context_low[dl*32 +: 3];
             assign lane_qp_psn_flat         [dl*24 +: 24] = req[47:24];
             assign lane_qp_context_low_flat [dl*32 +: 32] = lane_qp_context_low[dl*32 +: 32];
@@ -1053,7 +1053,7 @@ module roce_top
         .mac_rx_valid(mac_debug[41:39]),      .mac_rx_ready(mac_debug[44:42]),
         .mac_rx_fifo0(mac_debug[76:45]),      .mac_rx_fifo1(mac_debug[108:77]),
         .mac_rx_mux_fifo(mac_debug[122:109]),
-        // 每 lane（Phase 1 起 2 个引擎）
+        // 每 lane 一份（LANES 个引擎）
         .lane_req_state(lane_req_state_q),
         .lane_resp_state(lane_resp_state_q),
         .lane_tx_state(lane_tx_state_q),
@@ -1213,14 +1213,14 @@ module roce_top
     // 一份就够了，也避免 4 份计数器互相不同步。
     // 事件汇聚：各 lane 给 one-hot 的「收到 CNP」与「准入发包」，直接或起来。
     //
-    // S5（2026-11-14）：DCQCN 跟着引擎 QP_NUM 一起扩到 128。u_dcqcn 内部的扫描、
+    // 2026-11-14 起 DCQCN 跟着引擎 QP_NUM 一起扩到 128。u_dcqcn 内部的扫描、
     // 上下文阵列、one-hot 优先级链都按 DCQCN_QP_NUM 展开；128 时扫描周期 128 拍
-    // （512 ns @ 250 MHz），仍小于 ALPHA_US 的 1 µs 预算。S4 时代 DCQCN 只覆盖
+    // （512 ns @ 250 MHz），仍小于 ALPHA_US 的 1 µs 预算。此前 DCQCN 只覆盖
     // QP0..15、QP16..127 恒放行的取舍不再需要——现在全部 128 个 QP 都受限速。
     // 要回退到只覆盖前 16 个，把本常量改成 16 即可（tx_rate_ready 的高位补 1
     // 逻辑见下面，QP_NUM > DCQCN_QP_NUM 时自动补恒 1）。
     localparam int DCQCN_QP_NUM = QP_NUM;
-    // S5：DCQCN_QP_NUM = QP_NUM = 128，所以 DCQCN_QP_W = 7，与引擎的 QP_W 相同。
+    // DCQCN_QP_NUM = QP_NUM = 128，所以 DCQCN_QP_W = 7，与引擎的 QP_W 相同。
     // 下面的 cnp_qp_q / admit_qp_q 仍用 DCQCN_QP_W（而不是直接写 QP_W），以便将来
     // DCQCN_QP_NUM 再次小于 QP_NUM 时端口宽度还是正确的（位宽不一致时 Quartus 会截断高位）。
     localparam int DCQCN_QP_W   = (DCQCN_QP_NUM > 1) ? $clog2(DCQCN_QP_NUM) : 1;
@@ -1235,7 +1235,7 @@ module roce_top
         for (dq = 0; dq < DCQCN_QP_NUM; dq = dq + 1) begin : gen_dcqcn_or
             // lane_rx_cnp_qp 是 LANES*QP_NUM 位（引擎输出，不能改），但每个 lane 的 one-hot 都是
             // **全局** QP 索引，所以把各 lane 的同一全局索引 q 或起来就够。
-            // S5：DCQCN_QP_NUM = QP_NUM = 128，所以这里覆盖全部 128 个 QP。
+            // DCQCN_QP_NUM = QP_NUM = 128，所以这里覆盖全部 128 个 QP。
             reg [LANES-1:0] cnp_bits;
             always @* begin
                 for (int l = 0; l < LANES; l = l + 1)
@@ -1246,7 +1246,7 @@ module roce_top
     endgenerate
     // 准入长度与 QP：同一拍最多一个 lane 有准入事件（每个 lane 的 roce_tx 每拍最多出一个包），
     // 多 lane 同拍撞上时按 lane 0 优先——只影响升速的字节计数，量级可忽略。
-    // S5：DCQCN_QP_NUM = QP_NUM = 128，全部 QP 的准入事件都送进 DCQCN 计字节升速。
+    // DCQCN_QP_NUM = QP_NUM = 128，全部 QP 的准入事件都送进 DCQCN 计字节升速。
     reg  [DCQCN_QP_W-1:0] cnp_qp_q;  // 本拍收到 CNP 的 QP 索引（与 lane_rx_cnp_or 同拍）
     always @* begin
         cnp_qp_q = {DCQCN_QP_W{1'b0}};
@@ -1275,7 +1275,7 @@ module roce_top
 
     // tx_rate_ready 是 QP_NUM 位（广播给每个 lane 的 roce_req，按全局 qp_index 索引）：
     // 低 DCQCN_QP_NUM 位接 u_dcqcn 的输出，高位恒 1'b1 = 恒放行。
-    // S5：DCQCN_QP_NUM = QP_NUM = 128，高位补 0 次（退化成直连，无额外逻辑）。
+    // DCQCN_QP_NUM = QP_NUM = 128，高位补 0 次（退化成直连，无额外逻辑）。
     // 若将来 DCQCN_QP_NUM < QP_NUM，高位的 QP 恒放行不受限速。
     assign tx_rate_ready = {{(QP_NUM-DCQCN_QP_NUM){1'b1}}, dcqcn_rate_ready};
 
@@ -1294,7 +1294,7 @@ module roce_top
     // 各 lane 相加、每拍放出一个脉冲。包级事件每 lane 至少隔数拍才一次（4 lane 合计平均 < 1/拍），
     // 5 位待计数足够吸收同拍突发。
     //
-    // B6417：原来只加了 lane 0/1（Phase 1 两 lane 时代留下的写法），B6405 起 LANES=4 后
+    // B6417：原来只加了 lane 0/1（B6394 两 lane 时留下的写法），B6405 起 LANES=4 后
     // lane 2/3 的事件全部丢失——`-q 4` 时 TX_PKTS/RX_PKTS/ACK/NAK/RETX_* 等只计了一半。
     wire [EVENT_MERGE_NUM-1:0] merged_event;
     genvar ev;

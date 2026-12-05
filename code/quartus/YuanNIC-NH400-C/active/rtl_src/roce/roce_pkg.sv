@@ -5,17 +5,17 @@
 package roce_pkg;
 
     // 资源规格
-    // S4：16 → 128。QPN_BASE 必须是 QP_NUM 的整数倍——roce_rx_parse 用 dest_qpn[QP_W-1:0]
+    // QP_NUM 从 16 扩到 128。QPN_BASE 必须是 QP_NUM 的整数倍——roce_rx_parse 用 dest_qpn[QP_W-1:0]
     // 当 qp_index，128 时 128 % 128 == 0 成立，QPN 128..255 映到 index 0..127。
     localparam int QP_NUM      = 128;
-    // QP 索引位宽（S1：参数化，QP_NUM=16 时 QP_W=4，与原来逐位相同）。扩 QP 时只改 QP_NUM。
+    // QP 索引位宽（参数化，QP_NUM=16 时 QP_W=4，与原来逐位相同）。扩 QP 时只改 QP_NUM。
     localparam int QP_W        = (QP_NUM > 1) ? $clog2(QP_NUM) : 1;
     // 引擎 lane 数 = 2^PKG_LANE_W（roce_top 的 LANES=4）。
     // **不能叫 LANE_W**：roce_top / roce_engine / roce_rx_demux / roce_rx_qpn_split / roce_pcie_hub 都
     // `import roce_pkg::*` 且各自声明 localparam LANE_W；只要模块在本地声明之前（例如端口表里）用到过
     // LANE_W，就等于先引用了包里的同名常量，Quartus 报 Error (13396) "already declared"（Verilator 不报）。
     localparam int PKG_LANE_W = 2;
-    // S4：每 lane 只存 1/4 的 QP 项。lane 交错持有（qp_index[LANE_BITS-1:0] == lane），
+    // 每 lane 只存 1/4 的 QP 项。lane 交错持有（qp_index[LANE_BITS-1:0] == lane），
     // 所以「qp 的 lane 局部索引」= qp 去掉低 LANE_BITS 位。凡按 lane 缩容的阵列/RAM 一律用
     // QP_LW 位局部索引；**QPC 读口的 rd_addr/rd_addr_q 例外，必须保持全局 QP_W 位**（消费方
     // 比的是全局 qp_index，改成局部索引会静默读到别的 QP 的 QPC）。
@@ -23,16 +23,16 @@ package roce_pkg;
     localparam int QP_LW       = (QP_W > LANE_BITS) ? QP_W - LANE_BITS : 1;
     localparam int LANE_QPS    = QP_NUM >> LANE_BITS;
     // QP 按 lane 分配：qp_index[PKG_LANE_W-1:0] == lane 编号。roce_tbl 的 QPC/SQ/RQ 状态只由
-    // 属主 lane 持有（S2），非属主 lane 的这些项恒为 0，扫描/取指天然看不到它们。
+    // 属主 lane 持有，非属主 lane 的这些项恒为 0，扫描/取指天然看不到它们。
     function automatic logic qp_owned(input logic [QP_W-1:0] qp, input logic [PKG_LANE_W-1:0] lane_id);
         qp_owned = (qp[PKG_LANE_W-1:0] == lane_id);
     endfunction
-    // lane 局部索引（S4）：qp 去掉低 LANE_BITS 位。
+    // lane 局部索引：qp 去掉低 LANE_BITS 位。
     function automatic logic [QP_LW-1:0] qp_local(input logic [QP_W-1:0] qp);
         qp_local = qp[QP_W-1:LANE_BITS];
     endfunction
-    // S6：CQ 16 → 64。CQ_W 随 CQ_NUM 走（16 时 4、64 时 6）。**不要在任何地方再写死 4**：
-    // CQ 编号 N 与 N&15 撞号是最可能的事故模式（与 S4 的 QP68/QP4 同型：高位静默截断，
+    // CQ 16 → 64。CQ_W 随 CQ_NUM 走（16 时 4、64 时 6）。**不要在任何地方再写死 4**：
+    // CQ 编号 N 与 N&15 撞号是最可能的事故模式（与 QP 扩到 128 时 QP68/QP4 撞号同型：高位静默截断，
     // 编译与仿真都不报错，只是 CQE 写进了别的 CQ 的环）。定向台子 test/sim/roce_cq64 钉住这一点。
     localparam int CQ_NUM      = 64;
     localparam int CQ_W        = (CQ_NUM > 1) ? $clog2(CQ_NUM) : 1;
@@ -44,13 +44,13 @@ package roce_pkg;
         return CQ_W <= CQ_FIELD_W;
     endfunction
     localparam int MR_NUM      = 64;
-    // S7：MTT 8192 → 131072（16×）。每页 4 KB，单 MR 上限从 32 MiB 变 512 MiB。
+    // MTT 8192 → 131072（16×）。每页 4 KB，单 MR 上限从 32 MiB 变 512 MiB。
     // **必须与 code/rdmasw/include/yuanrdma_hw.h 的 YNRDMA_MAX_MTT 同步**。
     // MTT_IDX_W / MTT_ADDR_W 在 roce_tbl 内部按本值派生（见该文件「MTT 池位宽」一节）：
-    //   8192 → 13 / 12（与 S7 之前写死的值逐位相同），131072 → 17 / 16。
+    //   8192 → 13 / 12（与扩池前写死的值逐位相同），131072 → 17 / 16。
     // 池必须是 2 的幂，roce_tbl 的 initial 里有 $fatal 兜底。
     localparam int MTT_NUM     = 131072;
-    localparam int QPN_BASE    = 128;   // S4：必须是 QP_NUM 的整数倍（见 8-9 行）
+    localparam int QPN_BASE    = 128;   // 必须是 QP_NUM 的整数倍（见 8-9 行）
 
     localparam logic [31:0] ID_MAGIC   = 32'h524f_4345;
     localparam logic [31:0] HW_VERSION = 32'h0001_0000;
@@ -246,7 +246,7 @@ package roce_pkg;
     localparam logic [3:0] WQE_SEND      = 4'd2;
     localparam logic [3:0] WQE_SEND_IMM  = 4'd3;
     localparam logic [3:0] WQE_READ      = 4'd4;
-    // UD 发送（G2.1 Step 2）。**这是 WQE 编码，不是线上 opcode**——UD 真正发到线上的
+    // UD 发送。**这是 WQE 编码，不是线上 opcode**——UD 真正发到线上的
     // BTH opcode 是 OP_SEND_ONLY_UD(0x64) / OP_SEND_ONLY_UD_IMM(0x65)，由 roce_req 的
     // tx_opcode_of() 从这两个 WQE opcode 翻译出来。与 RC 的 WQE_SEND/WQE_SEND_IMM(2/3)
     // 是两套独立编码，不要因为「都是 SEND」就复用。
@@ -355,8 +355,8 @@ package roce_pkg;
 
     // QPC 字段（512 bit，dw i 在 [i*32 +: 32]），布局见 yuanrdma_hw.h struct ynrdma_qpc
     //
-    // S6 改了 dw0 的位域布局（CQ 4 bit → 6 bit）。新旧对照（dw0 内）：
-    //     位      旧（S4 及以前）        新（S6）
+    // CQ 扩到 64 时改了 dw0 的位域布局（CQ 4 bit → 6 bit）。新旧对照（dw0 内）：
+    //     位      旧（CQ 16）            新（CQ 64）
     //     [2:0]   state                  state               不变
     //     [5:3]   pmtu                   pmtu                不变（roce_resp 的 {qpc_rd_data, 3'd0} 仍成立）
     //     [11:8]  send_cq (4 bit)        ——                  旧位段作废
@@ -368,7 +368,7 @@ package roce_pkg;
     //     [18]    ——                     remote_write
     //     [19]    ——                     remote_read
     //     [20]    ——                     remote_atomic（原先无对应位，MPT 权限才是权威）
-    //     [21]    ——                     qp_type（0 = RC，1 = UD；G2.1 加）
+    //     [21]    ——                     qp_type（0 = RC，1 = UD；支持 UD 时新增）
     //     [31:22] 保留                   ——                  保留
     // 跨 RTL / 内核 / provider / 台子的契约。改这里必须同步改：
     //   code/rdmasw/include/yuanrdma_hw.h（struct ynrdma_qpc 的 dw0 注释）
@@ -388,7 +388,7 @@ package roce_pkg;
     function automatic logic [5:0]  qpc_rcq    (input logic [511:0] qp_context); return qp_context[17:12];      endfunction
     function automatic logic        qpc_rwrite (input logic [511:0] qp_context); return qp_context[18];         endfunction
     function automatic logic        qpc_rread  (input logic [511:0] qp_context); return qp_context[19];         endfunction
-    /* QP 类型（G2.1）：1 = UD、0 = RC。RTL 用它把「WQE opcode 是 UD」与「QP 本身是 UD」
+    /* QP 类型：1 = UD、0 = RC。RTL 用它把「WQE opcode 是 UD」与「QP 本身是 UD」
      * 分开校验 —— 只看 WQE opcode 的话，RC QP 里混一条 UD WQE 就直接发出 0x64，而
      * 驱动侧没有 UD/RC 开关，运行期完全靠这一位；反过来 UD QP 发 RC WQE 也一样。
      * 取值只有 1 bit，不枚举 IBV_QPT_*：RTL 只需要区分「这个 QP 能不能发 UD」。
@@ -449,7 +449,7 @@ package roce_pkg;
     localparam int RTX_EPOCH_W = 4;
 
     // TX 包任务（每个任务一个包）。
-    // S3（QP 128 改造）：组头所需的 QPC 字段（dmac/dip/sport/dqpn/ttl/tos）与 IP 校验和静态部分
+    // 组头所需的 QPC 字段（dmac/dip/sport/dqpn/ttl/tos）与 IP 校验和静态部分
     // 由**生成任务的一方**（roce_req / roce_resp / CNP）从自己已装载的上下文填进任务，roce_tx 不再
     // 按 qp_index 查 QPC——原来那里是 512 位 × QP_NUM 选 1 的组合选路，128 QP 时必挂。
     typedef struct packed {
@@ -467,9 +467,9 @@ package roce_pkg;
         logic [12:0] payload_length;           // payload 字节数，0..4096
         logic [63:0] physical_address0;           // payload 首字节物理地址
         logic [63:0] physical_page1;           // 跨页时下一页物理页地址
-        // 组头字段（S3）：数据包/ACK 取 QPC 的 TOS；CNP 取 cnp_tos（NVIDIA 默认 cnp_dscp = 48，ECN=00）。
+        // 组头字段：数据包/ACK 取 QPC 的 TOS；CNP 取 cnp_tos（NVIDIA 默认 cnp_dscp = 48，ECN=00）。
         logic [7:0]  tos;
-        // S3 起 tos 恒有效（CNP 的覆盖由引擎在生成任务时直接填 cnp_tos），原 tos_valid 二选一已删。
+        // tos 恒有效（CNP 的覆盖由引擎在生成任务时直接填 cnp_tos），原 tos_valid 二选一已删。
         logic [7:0]  ttl;
         logic [47:0] dmac;
         logic [31:0] dip;
@@ -486,7 +486,7 @@ package roce_pkg;
         logic [6:0]  header_skip;           // 128 - header_length，直接喂 skip_align.meta_skip
         logic [15:0] ip_total_length;       // 44 + extension_length + payload_length + pad_count
         logic [12:0] frame_length;          // 54 + extension_length + payload_length + pad_count
-        // UD 的 DETH 载荷（G2.1 Step 2）。**仅 op_is_ud(opcode) 为真时有效，其它 opcode 恒 0。**
+        // UD 的 DETH 载荷。**仅 op_is_ud(opcode) 为真时有效，其它 opcode 恒 0。**
         // 目的 QPN 不在这里：复用上面的 dqpn（BTH Dest QP 本来就是 UD 的目的 QPN），
         // DETH 里只有 Q_Key 和源 QPN 需要另带（IBTA §9.8.5：DETH = Q_Key 4 B + src QP 3 B + 保留 1 B）。
         // roce_tx 在组头时把 deth_qkey 写 [432 +: 32]、deth_src_qp 写 [464 +: 24]、字节 61 保留 0。
@@ -561,7 +561,7 @@ package roce_pkg;
                (opcode == OP_SEND_ONLY_UD_IMM);
     endfunction
     // UD：BTH 后跟 DETH 8 B（不是 RETH）。判据只认这两个 opcode，**不要**写成
-    // `opcode[7:5] == 3'b011`：0x60..0x67 里还有 RDMA WRITE_ONLY 等 UD 变体，本引擎 Step 1
+    // `opcode[7:5] == 3'b011`：0x60..0x67 里还有 RDMA WRITE_ONLY 等 UD 变体，本引擎目前
     // 只支持 SEND_ONLY / SEND_ONLY_IMM，其余必须落到 bad 帧而不是被当 SEND 收下。
     function automatic logic op_is_ud(input logic [7:0] opcode);
         return (opcode == OP_SEND_ONLY_UD) || (opcode == OP_SEND_ONLY_UD_IMM);

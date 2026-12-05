@@ -35,7 +35,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) r
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_req.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_tx.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_tx_out.sv]
-# Phase 1（B6394）：2 lane 引擎 + PCIe hub + RX QPN 分流
+# 多 lane（B6394 起）：lane 引擎 + PCIe hub + RX QPN 分流
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_pcie_hub.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_rx_qpn_split.sv]
 # B6417：u_arb ↔ u_dma 之间的全寄存器 skid（roce_engine 里例化）
@@ -43,9 +43,9 @@ set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) r
 # 2026-11-09：PFC 控制器（收发两个方向）与每 lane TX 出口门控
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_pfc_egress.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_pfc.sv]
-# ECN / CNP（阶段 2）：端口级限频与仲裁；CNP 报文由各 lane 的 roce_engine 组
+# ECN / CNP：端口级限频与仲裁；CNP 报文由各 lane 的 roce_engine 组
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_cnp.sv]
-# DCQCN（阶段 3）：每 QP 的速率上下文（RP 侧），CTRL.EN 默认 0 = 不改变既有行为
+# DCQCN：每 QP 的速率上下文（RP 侧），CTRL.EN 默认 0 = 不改变既有行为
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_dcqcn.sv]
 set_global_assignment -name SYSTEMVERILOG_FILE [file join $::quartus(qip_path) roce_engine.sv]
 # B6407 方案 A：CDC 之前的按 dest_qpn 分流（取代单份 parse + qpn_split 的 HOL 阻塞结构）

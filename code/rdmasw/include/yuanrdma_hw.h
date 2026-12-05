@@ -59,17 +59,17 @@
 #define YNRDMA_HW_VERSION        0x00010000u
 
 /* 资源规格（v1） */
-/* S4：QP 16 → 128（roce_pkg.sv QP_NUM=128 / QP_W=7 / 每 lane 32 项）。
+/* QP 16 → 128（roce_pkg.sv QP_NUM=128 / QP_W=7 / 每 lane 32 项）。
  * QPN 落在 YNRDMA_QPN_BASE..+YNRDMA_MAX_QP-1 这一连续窗口，且 YNRDMA_QPN_BASE 必须是
  * YNRDMA_MAX_QP 的整数倍——roce_rx_parse 直接拿 dest_qpn[QP_W-1:0] 当 qp_index，只有基址
  * 对齐时「低 7 位」才等于「QPN - 基址」。改这里必须同步改 RTL 的 QP_NUM/QPN_BASE。 */
 #define YNRDMA_MAX_QP            128
-/* S6：CQ 16 → 64。QPC dw0 的 send_cq/recv_cq 各扩到 6 bit（见下方 struct ynrdma_qpc 的 dw0），
+/* CQ 16 → 64。QPC dw0 的 send_cq/recv_cq 各扩到 6 bit（见下方 struct ynrdma_qpc 的 dw0），
  * 硬件上限即 64 个 CQ。**改这个宏必须同时改 RTL 的 CQ_NUM**（roce_pkg.sv 的 CQ_W 随之从 4 变 6），
  * 否则 CQ 编号高位被静默截断：CQ 40 会落到 CQ 8（40 & 15 == 8），CQE 写进别人的环且不报错。 */
 #define YNRDMA_MAX_CQ            64
 #define YNRDMA_MAX_MR            64
-/* S7：MTT 8192 → 131072（16×），单 MR 上限 = 131072 × 4 KB = 512 MiB（原 32 MiB）。
+/* MTT 8192 → 131072（16×），单 MR 上限 = 131072 × 4 KB = 512 MiB（原 32 MiB）。
  * 必须与 roce_pkg.sv 的 MTT_NUM 同步；RTL 侧索引位宽由 MTT_NUM 派生（MTT_W=17）。
  * TBL_MTT 一次仍写 8 项（YUANRDMA_MTT_GROUP），一个 512 MiB MR 要 16384 条表命令。 */
 #define YNRDMA_MAX_MTT           131072
@@ -230,11 +230,11 @@ enum ynrdma_qp_state {
 struct ynrdma_qpc {
 	__u32 dw0;          /* [2:0]state [5:3]pmtu(ibv_mtu 1..5) [11:6]send_cq [17:12]recv_cq
 			     * [18]remote_write [19]remote_read [20]remote_atomic
-			     * [21]qp_type（1 = UD、0 = RC；G2.1）—— roce_req 用它校验
+			     * [21]qp_type（1 = UD、0 = RC）—— roce_req 用它校验
 			     *     「WQE opcode 是 UD」与「QP 本身是 UD」必须一致，不一致报
 			     *     WCS_LOC_OP_ERR。驱动侧 UD/RC 不再有开关（2026-11-21），
 			     *     运行期靠这一位区分。
-			     * S6 改了布局：send_cq/recv_cq 从 4 bit 扩到 6 bit（CQ 16 → 64），
+			     * CQ 扩到 64 时改了布局：send_cq/recv_cq 从 4 bit 扩到 6 bit（CQ 16 → 64），
 			     * remote_write/read 从 [16]/[17] 挪到 [18]/[19]（让位给 recv_cq）。
 			     * 这是跨 RTL / 内核 / provider / 台子的契约，改这里必须同步改
 			     * roce_pkg.sv 的 qpc_scq/qpc_rcq 与 sim 的 pack_qpc()。
@@ -404,7 +404,7 @@ struct ynrdma_cqe {
  *   1) 始终先判 owner = dw0[31]（现有逻辑不变）。
  *   2) `wc.src_qp`：先判 dw4[24]（src_qp_valid），为 1 时
  *        wc.src_qp = le32toh(cqe->dw4) & 0xffffff;
- *      为 0 时保持 0。**不要无条件读 dw4[23:0]**——S6 之前 dw4 一直是 rsvd，
+ *      为 0 时保持 0。**不要无条件读 dw4[23:0]**——早期镜像里 dw4 一直是 rsvd，
  *      老环里的残留数据会让 RC 完成报出随机 src_qp。
  *   3) UD 接收缓冲：provider 下发 RQ WQE 时把地址后移 40 B（IB 语义：UD 缓冲前 40 B 是 GRH 区），
  *      RTL 只管从 RQ WQE 的 addr 起写载荷；wc.byte_len = CQE byte_len + 40。
@@ -451,8 +451,8 @@ struct ynrdma_cqe {
 #define   YNRDMA_DBG_CORE_RESPONDER   0x04u  /* [3:0]main_state [6:4]out_state */
 #define   YNRDMA_DBG_CORE_DISPATCH    0x08u  /* [0]busy [1]owner */
 #define   YNRDMA_DBG_CORE_TX_BUILD    0x0Cu  /* [1:0]build [3:2]mux [6:4]skip_align [10:7]inflight */
-#define   YNRDMA_DBG_CORE_ACTIVE_QP   0x10u  /* [QP_W-1:0]qpn（S4 起 7 bit）[QP_W+2:QP_W]state [31:QP_W+3]next_psn
-                                             * S4 起布局改变：旧版是 [3:0]qpn [6:4]state [31:8]next_psn。
+#define   YNRDMA_DBG_CORE_ACTIVE_QP   0x10u  /* [QP_W-1:0]qpn（QP 128 时 7 bit）[QP_W+2:QP_W]state [31:QP_W+3]next_psn
+                                             * QP 扩到 128 后布局改变：旧版是 [3:0]qpn [6:4]state [31:8]next_psn。
                                              * 0x0560 的旧别名 A_QP_ACTIVE 仍按 [3:0] 截断，只用于兼容老脚本。 */
 #define   YNRDMA_DBG_CORE_DMA         0x14u  /* [9:0]read_credit [10]2nd_phase [13:11]fifo 状态 */
 #define   YNRDMA_DBG_CORE_BAS         0x18u  /* [7:0]BAS live [15:8]未完成 AR（全卡共享） */
@@ -552,7 +552,7 @@ enum ynrdma_cnp_cnt {
 
 /* ---- DCQCN（0x0B00，RP 侧；roce_dcqcn.sv） ----
  * RP = 发送网卡：收到 CNP 降速，超时/按字节升速。每 QP 一份上下文。
- * S5（2026-11-14）：DCQCN 扩到全部 128 个 QP（roce_top 的 DCQCN_QP_NUM = QP_NUM = 128）。
+ * 2026-11-14 起 DCQCN 扩到全部 128 个 QP（roce_top 的 DCQCN_QP_NUM = QP_NUM = 128）。
  * STATUS 仍是 32 位（内部 STATUS_W = min(QP_NUM,32) 封顶 32）；A_QP 选择范围改为 0..127。
  * 参数默认值照 NVIDIA DOCA（names in comments）。CTRL.EN 默认 **0**：不开就完全不限制，
  * 行为与没有本模块时逐位一致（上板 A/B 对照用）。
@@ -577,15 +577,15 @@ enum ynrdma_cnp_cnt {
 #define YNRDMA_DCQCN_INC_BYTES       0x0B20u  /* RW rpg_byte_reset 字节（默认 2097152 = 32767×64 B） */
 #define YNRDMA_DCQCN_MIN_RATE        0x0B24u  /* RW rpg_min_rate Mb/s（默认 1） */
 #define YNRDMA_DCQCN_LINE            0x0B28u  /* RW 线速 Mb/s（默认 400000） */
-#define YNRDMA_DCQCN_STATUS          0x0B2Cu  /* RO [min(QP_NUM,32)-1:0] 当前被限速（credit=0）的 QP；S5 起 QP_NUM=128，STATUS_W=32 */
-#define YNRDMA_DCQCN_QP              0x0B30u  /* RW 选择要读的 QP（0..127，S5 起扩到 128）*/
+#define YNRDMA_DCQCN_STATUS          0x0B2Cu  /* RO [min(QP_NUM,32)-1:0] 当前被限速（credit=0）的 QP；QP_NUM=128 时 STATUS_W=32 */
+#define YNRDMA_DCQCN_QP              0x0B30u  /* RW 选择要读的 QP（0..127）*/
 #define YNRDMA_DCQCN_QP_RC           0x0B34u  /* RO 选中 QP 的 RC（Mb/s） */
 #define YNRDMA_DCQCN_QP_RT           0x0B38u  /* RO 选中 QP 的 RT（Mb/s） */
 #define YNRDMA_DCQCN_QP_ALPHA        0x0B3Cu  /* RO 选中 QP 的 α（10 bit 小数，1023 = 1.0） */
 #define YNRDMA_DCQCN_QP_CREDIT       0x0B40u  /* RO 选中 QP 的信用（1/2048 字节；0 = 等待） */
 #define YNRDMA_DCQCN_QP_STATE        0x0B44u  /* RO [4:0]iT [5]cnp_seen [13:8]iB */
 #define YNRDMA_DCQCN_QP_CNP          0x0B48u  /* RO 选中 QP 收到 CNP 的累计次数 */
-#define YNRDMA_DCQCN_INIT_ALPHA      0x0B4Cu  /* RW α 初值（B6434，复位 1023）；写入即重载全部 QP（S5 起 128 个） */
+#define YNRDMA_DCQCN_INIT_ALPHA      0x0B4Cu  /* RW α 初值（B6434，复位 1023）；写入即重载全部 QP（128 个） */
 #define YNRDMA_DCQCN_G               0x0B50u  /* RW g ×1024（B6434，复位 5，即 g = 5/1024） */
 #define YNRDMA_DCQCN_MAX_HAI_F       0x0B54u  /* RW HAI 步长倍数上限（B6434，复位 1） */
 #define YNRDMA_DCQCN_CNT(k)          (0x0B80u + 4u * (k))  /* RO 8 个 */

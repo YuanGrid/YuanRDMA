@@ -82,7 +82,7 @@ module roce_rx_parse
                           (opcode == OP_WRITE_LAST_IMM) || (opcode == OP_WRITE_ONLY_IMM) ||
                           (opcode == OP_SEND_ONLY_UD_IMM);
     // CNP（0x81）不在 0x00..0x11 区间里，单独放行：它是 4 B BTH + **16 B 保留**（不是 RETH），
-    // 所以 extension_length 要按 16 算，payload 恒 0。阶段 3 的 RP 逻辑从这里消费它。
+    // 所以 extension_length 要按 16 算，payload 恒 0。DCQCN 的 RP 逻辑从这里消费它。
     wire        opcode_is_cnp      = op_is_cnp(opcode);
     // UD（0x64/0x65）：BTH 后跟 DETH 8 B。**RoCEv2 线上没有 40 B GRH**——GRH 是 RoCEv1/IB
     // 的线格式，v2 里 GRH 由接收侧从 IP 头合成后写进接收缓冲（IBTA §9.8.5 / Annex A17），
