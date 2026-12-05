@@ -986,7 +986,24 @@ perftest 单 QP 六项之外的基线项目用 `roce_func_test.sh` 一次跑完�
 ./tools/roce_func_test.sh --label <固件版本>        # 全部组：q4 ud cm loop nccl gdr ncclgdr
 ./tools/roce_func_test.sh --only cm,loop           # 只跑指定的组
 ./tools/roce_func_test.sh --skip nccl,ncclgdr      # 跳过指定的组
+./tools/roce_func_test.sh --only ud --ud-pairs 2   # UD 组，多对 UD 接收用 2 对（默认 4，0 = 不跑）
 ```
+
+`ud` 组除了单对 UD 两项 × 两个方向，还量本卡的 UD 接收能力：
+
+- **单对 UD 服务端**（对端 1 个进程发、本机收）：数字受对端主机单线程发包能力限制（实测约 5 Mpps），
+  量的不是本卡接收能力。另做对账：前后各读一次本卡 `read_counters` 与对端 `ethtool -S`，
+  要求本卡 `RX_PKTS` 增量与对端 `tx_packets_phy` 增量相等、对端没收到 pause。
+  两者正常每对差 18～20 个，是 perftest 建链的 TCP 帧，容差 `UD_PKT_TOL`，默认 50。
+- **多对 UD 接收 `ud_multi`**：对端起 N 个 `ib_send_bw -c UD` 发送进程，各 1 个 QP、各绑一核、各用一个端口，
+  并发发给本机 N 个服务端；N 默认 4，用 `--ud-pairs` 改。报合计 Mpps 与 Gb/s，判据：
+  - 两边包数差 ≤ N × `UD_PKT_TOL`；
+  - `RX_DROP` 为 0；
+  - `RX_BAD_QP`（RQ 暂时用空丢的包）占收包 ≤ 0.01%；
+  - 合计包率 ≥ `UD_MULTI_MIN`，默认 3.75 Mpps × N；对端主机发得慢时调低。
+
+  本机服务端默认绑在不接网卡中断的核上（编号大的优先），并加 `--rx-depth=$SRV_RX_DEPTH`（默认 2048）。
+  服务端所在的核被别的进程占着时 RQ 补不及，`RX_BAD_QP` 会大涨；主机上有别的重负载时用 `UD_MULTI_LCPU` 指定空闲核。
 
 NCCL 两组需要两端都有 GPU、NCCL 与 nccl-tests（路径用 `NCCL_HOME` / `NCCL_TESTS` 指定）和同版本 OpenMPI；
 GPUDirect 两组需要 NVIDIA 开源内核模块（dma-buf）。缺前提的组标 SKIP 并给出原因，不影响其他组。

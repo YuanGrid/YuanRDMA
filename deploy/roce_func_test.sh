@@ -5,14 +5,15 @@
 #   roce_perf_test.sh   RC 六项（write / read / send 的带宽与时延）× 两个方向，单 QP，主机内存
 #   roce_func_test.sh   本脚本，基线里其余的项目，按组跑：
 #     q4       4 QP write_bw / read_bw × 两个方向（调 roce_perf_test.sh --qp 4）
-#     ud       UD：ud_send_bw / ud_pingpong × 两个方向（调 roce_perf_test.sh）
+#     ud       UD：ud_send_bw / ud_pingpong × 两个方向（调 roce_perf_test.sh），FPGA 作服务端的 ud_send_bw 另核对两边包数；
+#              再加多对 UD 接收（ud_multi）：对端起 N 个发送进程并发发给本机，量本卡 UD 接收能力
 #     cm       RDMA CM 互通 9 项 × 两个方向：rping、ucmatose、ucmatose 4 连接、rdma_server / rdma_client、
 #              perftest -R（write / send / read 带宽，read 时延）、udaddy
 #     loop     本机环回：服务端和客户端都是本机 yuanrdma0 的 CM 10 项，再连跑 N 次本机 rping
 #     nccl     NCCL 双机六个集合（all_reduce / all_gather / reduce_scatter / broadcast / alltoall / sendrecv），主机内存
 #     gdr      GPUDirect RDMA：本机 perftest 收发 GPU 显存（--use_cuda --use_cuda_dmabuf），write / read / send × 两个方向
 #     ncclgdr  NCCL 六个集合，本端开 GPUDirect（dma-buf）
-#   默认按上面的顺序全跑（D=30 时约 25 分钟）。单项失败不停，跑完打印汇总表；有 FAIL 时退出码为 1。
+#   默认按上面的顺序全跑（D=30 时约 26 分钟）。单项失败不停，跑完打印汇总表；有 FAIL 时退出码为 1。
 #
 # 用法：
 #   ./roce_func_test.sh --label B0141                 # 全部组
@@ -21,6 +22,7 @@
 #   ./roce_func_test.sh --check                       # 只做测前检查（两端驱动 / 链路 / 占用 / GPU / NCCL），不跑流量
 #   ./roce_func_test.sh -D 10                         # q4 / ud / gdr 每项 10 秒（默认 30）
 #   ./roce_func_test.sh --loop-rping 50               # 本机 rping 连跑 50 次（默认 200，0 = 不跑）
+#   ./roce_func_test.sh --only ud --ud-pairs 2        # 多对 UD 接收用 2 对（默认 4，0 = 不跑）
 #
 # 每一项先打一句说明（测什么、怎么测），再打出两端实际执行的命令（对端命令不带 ssh 外壳，口令不上屏），
 # 最后是结果行。
@@ -33,6 +35,19 @@
 #         只记录、不告警的：RX_BAD_QP / RX_DUP / RX_RNR_NAK，以及 gdr / ncclgdr 收进显存时的
 #         RX_DROP / RX_SEQ_ERR / TX_NAK / RX_NAK / RETX_NAK（P2P 写显存跟不上线速，go-back-N 重传，数据不错）；
 #   SKIP  缺前提（没有 GPU、没有 NCCL / nccl-tests、对端缺文件、驱动不支持 dma-buf），给出原因。
+#   UD 有两项另做对账（不满足即 FAIL）：前后各读一次本卡 read_counters 与对端 ethtool -S PEER_IF。
+#     FPGA 作服务端的 ud_send_bw（单对）：
+#       - 本卡 RX_PKTS 增量与对端 tx_packets_phy 增量相差 ≤ UD_PKT_TOL；
+#       - 对端收到的 pause（802.3x 与 PFC 之和）≤ UD_PAUSE_MAX（默认 0）。
+#       这一项的吞吐受对端主机单线程发包能力限制（实测约 5 Mpps），量的不是本卡的接收能力。
+#     ud_multi（多对）：对端起 N 个发送进程并发发给本机 N 个服务端，量本卡的 UD 接收能力：
+#       - 两边包数相差 ≤ N × UD_PKT_TOL；
+#       - RX_DROP 为 0；
+#       - RX_BAD_QP 占收包 ≤ 0.01%；
+#       - 合计包率（本机各服务端报的 MsgRate 之和）≥ UD_MULTI_MIN；
+#       - 对端收到的 pause 只记录。
+#   RX_PKTS 只数进了 RoCE 引擎的帧（RX_DROP 丢的不算），对端 tx_packets_phy 还含 perftest 建链的 TCP 帧、ARP 等，
+#   正常每对差 18～20 个。本卡计数是 32 位的：RX_PKTS 按对端 64 位的计数推回绕次数，其余按回绕一次补 2^32。
 #   某一项出现 QP 错误后后面全部不通时，先 yuancli register soft_reset 复位数据通路再测（重载驱动不复位引擎）。
 #
 # 前提：
@@ -57,6 +72,15 @@
 #   MPI_IF      mpirun 用的管理网口，默认取本机到 PEER_HOST 的路由出口（两端网口名要相同）
 #   NCCL_WRAP   NCCL 进程包装脚本放在两端的路径，默认 /tmp/yuannic_nccl_wrap.sh（每次运行重新生成）
 #   OUT         结果目录，默认 <脚本目录>/work/func/<label>-<时间>（run.log、summary.txt、各组原始日志、计数快照）
+#   UD_PAIRS    多对 UD 接收的对数，默认 4（同 --ud-pairs，0 = 不跑）
+#   UD_MULTI_MIN   多对 UD 合计包率门限（Mpps），默认 3.75 × 对数（4 对 = 15）；对端主机发得慢时调低
+#   UD_PKT_TOL  UD 对账时每对允许本卡收包与对端发包差几个，默认 50（帧）
+#   UD_PAUSE_MAX   单对 UD 允许对端收到几个 pause，默认 0
+#   SRV_RX_DEPTH   同 roce_perf_test.sh：FPGA 作服务端的小消息 send 加 --rx-depth（默认 2048，0 = 不加）；
+#               本脚本用在多对 UD 的本机服务端上（perftest 默认 512，5 Mpps 时只够约 100 µs，主机一抖 RQ 就空）
+#   UD_MULTI_LCPU / UD_MULTI_PCPU  多对 UD 时本机服务端 / 对端客户端各绑哪些核（如 "1 2 3 5" 或 "1-3,5"，按对依次取）。
+#               默认本机取与网卡同 NUMA 节点、非 CPU 0、不接 ifc_mcdma 重中断的核，对端取网卡 NUMA 节点上非 CPU 0 的核，
+#               都从编号大的取起；本机服务端所在的核被别的进程占着时 RQ 补不及，RX_BAD_QP 会大涨
 
 set -uo pipefail
 # 判断模块是否已加载：读 /proc/modules，不用 `lsmod | grep -q`（pipefail 下会被 SIGPIPE 误判）
@@ -101,6 +125,13 @@ MPI_IF=${MPI_IF:-}
 OUT=${OUT:-}
 DURATION=${DURATION:-30}
 LOOP_RPING=${LOOP_RPING:-200}
+UD_PAIRS=${UD_PAIRS:-4}
+UD_MULTI_MIN=${UD_MULTI_MIN:-}
+UD_PKT_TOL=${UD_PKT_TOL:-50}
+UD_PAUSE_MAX=${UD_PAUSE_MAX:-0}
+SRV_RX_DEPTH=${SRV_RX_DEPTH:-2048}
+UD_MULTI_LCPU=${UD_MULTI_LCPU:-}
+UD_MULTI_PCPU=${UD_MULTI_PCPU:-}
 LABEL=${LABEL:-}
 
 ALL_GROUPS="q4 ud cm loop nccl gdr ncclgdr"
@@ -126,6 +157,7 @@ while [ $# -gt 0 ]; do
         --skip)         SKIP="$2"; shift ;;
         -D|--duration)  DURATION="$2"; shift ;;
         --loop-rping)   LOOP_RPING="$2"; shift ;;
+        --ud-pairs)     UD_PAIRS="$2"; shift ;;
         --out)          OUT="$2"; shift ;;
         --check)        CHECK_ONLY=1 ;;
         -h|--help)      usage 0 ;;
@@ -133,6 +165,12 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+case "$UD_PAIRS" in ''|*[!0-9]*) echo "--ud-pairs / UD_PAIRS 要是非负整数：$UD_PAIRS"; exit 1 ;; esac
+for v in UD_PKT_TOL UD_PAUSE_MAX SRV_RX_DEPTH; do
+    case "${!v}" in ''|*[!0-9]*) echo "$v 要是非负整数：${!v}"; exit 1 ;; esac
+done
+case "${UD_MULTI_MIN:-0}" in .|*[!0-9.]*|*.*.*) echo "UD_MULTI_MIN 要是数字（Mpps）：$UD_MULTI_MIN"; exit 1 ;; esac
 
 say()  { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*"; }
@@ -160,7 +198,9 @@ perf_desc() # <组> <用例> <client|server>
     esac
     case "$g" in
         q4)  echo "$who，4 个 QP 并发，$dir，1 MiB 消息跑 ${DURATION}s；看多 QP 能否打满端口（单 QP 由 roce_perf_test.sh 测）" ;;
-        ud)  if [ "$t" = ud_send_bw ]; then echo "$who，$dir，消息为 1 个 MTU，跑 ${DURATION}s；测 UD 吞吐与包率"
+        ud)  if [ "$t:$side" = ud_send_bw:server ]; then
+                 echo "$who，$dir，消息为 1 个 MTU，跑 ${DURATION}s；测 UD 吞吐与包率（数字受对端主机单线程发包能力限制），另核对两边包数相等（差 ≤ $UD_PKT_TOL）、对端没收到 pause"
+             elif [ "$t" = ud_send_bw ]; then echo "$who，$dir，消息为 1 个 MTU，跑 ${DURATION}s；测 UD 吞吐与包率"
              else echo "$who，$dir；测 UD 往返时延"; fi ;;
         gdr) echo "$who，$dir，本机这一侧的数据放在 GPU $CUDA_DEV 显存（dma-buf 注册 MR），1 MiB 跑 ${DURATION}s；验证网卡直接读写显存（GPUDirect RDMA）" ;;
     esac
@@ -428,7 +468,8 @@ step_begin() { STEP=$((STEP + 1)); STEP_ID=$(printf '%02d_%s' "$STEP" "$1"); sna
 step_end()
 {
     local g=$1 it=$2 sd=$3 st=$4 info=$5 extra=${6:-} hard soft
-    snap "$OUT/cnt/$STEP_ID.after"
+    # UD 对账会先读好 after 快照（与对端快照紧挨着读），这里就不再读
+    [ -s "$OUT/cnt/$STEP_ID.after" ] || snap "$OUT/cnt/$STEP_ID.after"
     { read -r hard; read -r soft; } < <(delta "$OUT/cnt/$STEP_ID.before" "$OUT/cnt/$STEP_ID.after" "$extra")
     if [ -n "$hard" ]; then info="$info  [错误计数 $hard]"; [ "$st" = OK ] && st=WARN; fi
     [ -n "$soft" ] && info="$info  [记录 $soft]"
@@ -449,10 +490,12 @@ reap() # <pid> <进程名>
 perf_seg()
 {
     local g=$1 side=$2 t=$3 extra=$4; shift 4
-    local log="$OUT/perf/$g-$side-$t.log" line st info rc
+    local log="$OUT/perf/$g-$side-$t.log" line st info rc bad=""
     step_begin "$g-$side-$t"
+    [ "${UD_ACCT:-0}" = 1 ] && peer_snap "$OUT/cnt/$STEP_ID.peer.before"
     desc "$t" "$(perf_desc "$g" "$t" "$side")"
     show_cmd 本机 "$PERF" --label "${LABEL:-func}" --sides "$side" --only "$t" -D "$DURATION" --keep-going "$@"
+    [ "${UD_ACCT:-0}" = 1 ] && show_cmd "对端（对账）" "$UD_PEER_CNT_SHOW"
     ( export PEER_HOST PEER_IP NIC_IP GID_LOCAL GID_REMOTE BDF
       export PEER_PASS=${PEER_PASS:-unused}      # roce_perf_test.sh 要求非空；免密时 sshpass 的口令用不上
       export DIAG_DIR="$OUT/diag" SRV_LOG_DIR="$OUT/srv" UD_LOG_DIR="$OUT/ud"
@@ -468,6 +511,18 @@ perf_seg()
     else
         st=OK; info=$(echo "$line" | awk '{$1 = ""; print}' | sed 's/^ *//')
     fi
+    if [ "${UD_ACCT:-0}" = 1 ]; then
+        # 单对 UD 服务端：两边包数相等、对端没收到 pause（见文件头「判定」）
+        snap "$OUT/cnt/$STEP_ID.after"; peer_snap "$OUT/cnt/$STEP_ID.peer.after"
+        if ud_acct_read "$OUT/cnt/$STEP_ID"; then
+            info="$info  对账 收 $UD_RX / 发 $UD_PTX（差 $UD_DIFF），对端收 pause $UD_PAUSE_TXT"
+            [ "${UD_DIFF#-}" -le "$UD_PKT_TOL" ] || bad="两边包数差 $UD_DIFF（> $UD_PKT_TOL）"
+            [ $((UD_PAUSE + UD_PFC)) -le "$UD_PAUSE_MAX" ] || bad="${bad:+$bad、}对端收到 $((UD_PAUSE + UD_PFC)) 个 pause（> $UD_PAUSE_MAX）"
+        else
+            bad="$UD_ACCT_ERR"
+        fi
+        [ -n "$bad" ] && { st=FAIL; info="$info  不满足：$bad"; }
+    fi
     step_end "$g" "$t" "$side" "$st" "$info" "$extra"
 }
 
@@ -482,9 +537,192 @@ run_ud()
 {
     local side t
     for side in client server; do
-        for t in ud_send_bw ud_pingpong; do perf_seg ud "$side" "$t" ""; done
+        for t in ud_send_bw ud_pingpong; do
+            [ "$t:$side" = ud_send_bw:server ] && UD_ACCT=1
+            perf_seg ud "$side" "$t" ""
+            UD_ACCT=0
+        done
+    done
+    [ "$UD_PAIRS" -gt 0 ] && run_ud_multi "$UD_PAIRS"
+}
+
+# ---------------------------------------------------------------- ud：对账与多对接收
+# "0-3,8,10-11" → 每行一个核号
+cpulist_expand()
+{
+    local part IFS=','
+    for part in $1; do
+        case "$part" in
+            *-*) seq "${part%-*}" "${part#*-}" ;;
+            "") ;;
+            *) echo "$part" ;;
+        esac
     done
 }
+
+# 对端数据面网口的计数快照（mlx5 的计数名）：发包数、收到的 802.3x pause 与各优先级 PFC、收方向丢包（后两类只留档）
+UD_PEER_CNT_SHOW="ethtool -S $PEER_IF（前后各读一次 tx_packets_phy、rx_pause_ctrl_phy、rx_prioN_pause）"
+peer_snap() # <文件>
+{
+    timeout 20 $SSH "ethtool -S $PEER_IF" 2>/dev/null \
+        | grep -E '^ *(tx_packets_phy|rx_pause_ctrl_phy|rx_prio[0-7]_pause|rx_out_of_buffer|rx_discards_phy):' > "$1"
+}
+
+# ud_acct_read <快照前缀>：读 <前缀>.before / .after（本卡）与 .peer.before / .peer.after（对端），设置
+#   UD_RX     本卡 RX_PKTS 增量            UD_PTX   对端 tx_packets_phy 增量      UD_DIFF  UD_PTX − UD_RX
+#   UD_PAUSE  对端收到的 802.3x pause      UD_PFC   对端收到的 PFC（各优先级之和）  UD_PAUSE_TXT  给人看的 pause 数
+#   UD_DROP / UD_BADQP  本卡 RX_DROP / RX_BAD_QP 增量
+# 四个快照缺一个、或缺 RX_PKTS / tx_packets_phy 时返回 1，原因放在 UD_ACCT_ERR。
+# 本卡计数是 32 位的（43 Mpps 时约 100 s 回绕一次）：RX_PKTS 按对端 64 位的增量推回绕次数，其余按回绕一次补 2^32。
+ud_acct_read()
+{
+    local p=$1 r
+    UD_ACCT_ERR="计数读不到（本卡 read_counters 或对端 ethtool -S $PEER_IF，快照 $p.*）"
+    [ -s "$p.before" ] && [ -s "$p.after" ] && [ -s "$p.peer.before" ] && [ -s "$p.peer.after" ] || return 1
+    r=$(awk '
+        FNR == 1 { f++ }
+        f <= 2 && /^[A-Z][A-Z0-9_]+ +[0-9]+/ { v[f, $1] = $2 }
+        f >= 3 { k = $1; sub(/:$/, "", k); v[f, k] = $2; if (k ~ /^rx_prio[0-7]_pause$/) pfc[f] += $2 }
+        function d32(k,  x) { x = v[2, k] - v[1, k]; if (x < 0) x += 4294967296; return x }
+        function d64(k) { return v[4, k] - v[3, k] }
+        END { if (f != 4 || !((1, "RX_PKTS") in v) || !((2, "RX_PKTS") in v) \
+                  || !((3, "tx_packets_phy") in v) || !((4, "tx_packets_phy") in v)) exit 1
+              ptx = d64("tx_packets_phy"); rx = d32("RX_PKTS")
+              while (ptx - rx > 2147483648) rx += 4294967296
+              printf "%.0f %.0f %.0f %.0f %.0f %.0f %.0f\n", rx, ptx, ptx - rx, d64("rx_pause_ctrl_phy"), pfc[4] - pfc[3],
+                     d32("RX_DROP"), d32("RX_BAD_QP") }' \
+        "$p.before" "$p.after" "$p.peer.before" "$p.peer.after") || return 1
+    read -r UD_RX UD_PTX UD_DIFF UD_PAUSE UD_PFC UD_DROP UD_BADQP <<< "$r"
+    [ -n "${UD_BADQP:-}" ] || return 1
+    UD_PAUSE_TXT=$UD_PAUSE
+    [ "$UD_PFC" = 0 ] || UD_PAUSE_TXT="$UD_PAUSE（另有 PFC $UD_PFC）"
+}
+
+# UD 消息长度 = 本卡 active_mtu（UD 报文不能超过它）
+ud_mtu()
+{
+    local m
+    m=$( ( source "$NIC/env.sh" > /dev/null 2>&1; ibv_devinfo -d yuanrdma0 -v 2>/dev/null ) | awk '/active_mtu:/ {print $2; exit}')
+    echo "${m:-1024}"
+}
+
+# 多对 UD 的本机核：UD_MULTI_LCPU 给了就用；否则候选 = 与网卡同 NUMA 节点的核 − CPU 0 − 接 ifc_mcdma 重中断的核，
+# 从编号大的取 n 个。重中断的判法同 roce_perf_test.sh 的绑核：累计次数 ≥ max(1000, 最重那个的 5%)，
+# 排除它现在指向的核（effective_affinity_list）和它历史上在其上累计过门限的核。
+ud_local_cpus() # <n>
+{
+    [ -n "$UD_MULTI_LCPU" ] && { cpulist_expand "${UD_MULTI_LCPU// /,}" | tr '\n' ' '; return; }
+    local node="" list="" irq
+    node=$(cat "/sys/bus/pci/devices/$BDF/numa_node" 2>/dev/null)
+    [ "${node:--1}" -ge 0 ] 2>/dev/null && list=$(cat "/sys/devices/system/node/node$node/cpulist" 2>/dev/null)
+    [ -n "$list" ] || list=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)
+    irq=" $(awk 'NR == 1 { n = NF; for (i = 1; i <= NF; i++) { c = $i; sub(/^CPU/, "", c); id[i] = c }; next }
+                 $NF ~ /ifc_mcdma|yuan/ { k++; L[k] = $0; t = 0; for (i = 1; i <= n; i++) t += $(i + 1); T[k] = t; if (t > m) m = t }
+                 END { th = m * 0.05; if (th < 1000) th = 1000
+                       for (j = 1; j <= k; j++) {
+                           if (T[j] < th) continue
+                           split(L[j], f, " "); q = f[1]; sub(/:$/, "", q); print "IRQ " q
+                           for (i = 1; i <= n; i++) if (f[i + 1] + 0 >= th) print id[i]
+                       } }' /proc/interrupts 2>/dev/null \
+           | while read -r a b; do
+                 if [ "$a" = IRQ ]; then cpulist_expand "$(cat "/proc/irq/$b/effective_affinity_list" 2>/dev/null)"; else echo "$a"; fi
+             done | tr '\n' ' ') "
+    cpulist_expand "$list" | sort -rn \
+        | awk -v irq="$irq" -v n="$1" '$1 != 0 && index(irq, " " $1 " ") == 0 && k < n { print; k++ }' | tr '\n' ' '
+}
+
+# 多对 UD 的对端核：UD_MULTI_PCPU 给了就用；否则取对端网卡 NUMA 节点上非 CPU 0 的核，从编号大的取 n 个
+ud_peer_cpus() # <n>
+{
+    [ -n "$UD_MULTI_PCPU" ] && { cpulist_expand "${UD_MULTI_PCPU// /,}" | tr '\n' ' '; return; }
+    local list
+    list=$(timeout 20 $SSH "n=\$(cat /sys/class/infiniband/$PEER_DEV/device/numa_node 2>/dev/null); \
+        [ \"\${n:--1}\" -ge 0 ] 2>/dev/null || n=0; cat /sys/devices/system/node/node\$n/cpulist" 2>/dev/null)
+    cpulist_expand "$list" | sort -rn | awk -v n="$1" '$1 != 0 && k < n { print; k++ }' | tr '\n' ' '
+}
+
+# 多对 UD 接收：对端起 n 个 ib_send_bw -c UD 客户端（各 1 个 QP、各绑一核、各用一个端口）并发发给本机的 n 个服务端。
+# 单对 UD 服务端的数字受对端主机单线程发包能力限制，量不出本卡的接收能力；多对并发时对端发得够快，看本卡能否全收下。
+# 判据见文件头「判定」。
+run_ud_multi() # <n>
+{
+    local n=$1 size base min tol i port lc pc pcmd="" up alive pid prc="" got sum_m sum_g per sent sent_n bad="" info ratio why rxd=""
+    local L="$OUT/ud/multi" st=OK
+    local -a LC PC BG=() SRV=()
+    step_begin "ud-server-ud_multi"
+    size=$(ud_mtu)
+    read -ra LC <<< "$(ud_local_cpus "$n")"
+    read -ra PC <<< "$(ud_peer_cpus "$n")"
+    min=${UD_MULTI_MIN:-$(awk -v n="$n" 'BEGIN { printf "%.2f", n * 3.75 }')}
+    tol=$((n * UD_PKT_TOL))
+    base=$(( 24000 + (RANDOM % 500) * 8 ))
+    [ "$SRV_RX_DEPTH" -gt 0 ] && rxd="--rx-depth=$SRV_RX_DEPTH"
+    desc "ud_multi_x$n" "对端 CX7 起 $n 个 UD 发送进程（各 1 个 QP、各绑一核、各用一个端口）并发发给本机的 $n 个服务端，消息为 1 个 MTU（$size B），跑 ${DURATION}s；单对的数字受对端主机单线程发包能力限制，这一项量本卡 UD 接收能力。判据：两边包数差 ≤ $tol、RX_DROP 为 0、RX_BAD_QP ≤ 0.01%、合计 ≥ $min Mpps"
+    # 清场：两端按名字清掉残留的 ib_send_bw 和对端上次的日志
+    pkill -x ib_send_bw 2>/dev/null
+    timeout 15 $SSH "pkill -x ib_send_bw; rm -f /tmp/yn_udm_*.log" > /dev/null 2>&1
+    sleep 0.5
+    peer_snap "$OUT/cnt/$STEP_ID.peer.before"
+    for ((i = 0; i < n; i++)); do
+        port=$((base + i)); lc=${LC[i]:-}; pc=${PC[i]:-}
+        show_cmd "本机（服务端 $((i + 1))）" ${lc:+taskset -c $lc} "$NIC/bin/ib_send_bw" -d yuanrdma0 -x "$GID_LOCAL" -p "$port" -s "$size" -c UD -D "$DURATION" --report_gbits $rxd
+        ( source "$NIC/env.sh" > /dev/null 2>&1
+          exec timeout $((DURATION + 60)) ${lc:+taskset -c $lc} "$NIC/bin/ib_send_bw" -d yuanrdma0 -x "$GID_LOCAL" -p "$port" \
+              -s "$size" -c UD -D "$DURATION" --report_gbits $rxd ) > "$L-$i.srv" 2>&1 < /dev/null &
+        BG+=($!); SRV+=("$L-$i.srv")
+        pcmd="$pcmd timeout $((DURATION + 60)) ${pc:+taskset -c $pc} ib_send_bw -d $PEER_DEV -x $GID_REMOTE -p $port -s $size -c UD -D $DURATION --report_gbits $NIC_IP > /tmp/yn_udm_$i.log 2>&1 < /dev/null &"
+    done
+    for ((i = 0; i < n; i++)); do
+        pc=${PC[i]:-}
+        show_cmd "对端（客户端 $((i + 1))）" ${pc:+taskset -c $pc} ib_send_bw -d "$PEER_DEV" -x "$GID_REMOTE" -p $((base + i)) -s "$size" -c UD -D "$DURATION" --report_gbits "$NIC_IP"
+    done
+    show_cmd "对端（对账）" "$UD_PEER_CNT_SHOW"
+    sleep 3
+    up=0; for pid in "${BG[@]}"; do kill -0 "$pid" 2>/dev/null && up=$((up + 1)); done
+    if [ "$up" -lt "$n" ]; then
+        why=$(grep -hvE '^\s*$|^[-* ]*$|Waiting for client' "${SRV[@]}" 2>/dev/null | tail -1 | sed 's/^ *//' | cut -c1-80)
+        bad="本机服务端只起来 $up / $n 个${why:+（$why）}"
+    else
+        # 对端 n 个客户端一起起、一起等，结束后把各自的输出带回来
+        timeout $((DURATION + 90)) $SSH "$pcmd wait; for i in \$(seq 0 $((n - 1))); do echo \"== \$i\"; cat /tmp/yn_udm_\$i.log; done" \
+            > "$L.cli" 2>&1
+        prc=$?
+    fi
+    # 本机服务端最多再等 15 秒自己退出，还在就按名字杀掉；对端也清一遍
+    for i in $(seq 1 30); do
+        alive=0; for pid in "${BG[@]}"; do kill -0 "$pid" 2>/dev/null && alive=1; done
+        [ "$alive" = 0 ] && break; sleep 0.5
+    done
+    pkill -x ib_send_bw 2>/dev/null; wait "${BG[@]}" 2>/dev/null
+    timeout 15 $SSH "pkill -x ib_send_bw; rm -f /tmp/yn_udm_*.log" > /dev/null 2>&1
+    snap "$OUT/cnt/$STEP_ID.after"; peer_snap "$OUT/cnt/$STEP_ID.peer.after"
+
+    # 收包率取本机各服务端的结果行（#bytes #iterations BW_peak BW_avg MsgRate），对端各客户端的发包率另记
+    read -r got sum_m sum_g per < <(awk '
+        NF == 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $5 ~ /^[0-9.]+$/ { l[FILENAME] = $0 }
+        END { for (i = 1; i < ARGC; i++) { f = ARGV[i]
+                  if (!(f in l)) { s = s " -"; continue }
+                  split(l[f], a, " "); g++; m += a[5]; b += a[4]; s = s " " sprintf("%.2f", a[5]) }
+              printf "%d %.2f %.1f%s\n", g, m, b, s }' "${SRV[@]}")
+    read -r sent_n sent < <(awk 'NF == 5 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $5 ~ /^[0-9.]+$/ { k++; m += $5 }
+        END { printf "%d %.2f\n", k, m }' "$L.cli" 2>/dev/null)
+    [ -z "$bad" ] && [ "${got:-0}" -lt "$n" ] && bad="本机服务端 $((n - ${got:-0})) 个没有结果行（见 $L-*.srv）"
+    [ -z "$bad" ] && [ "${sent_n:-0}" -lt "$n" ] && bad="对端客户端 $((n - ${sent_n:-0})) 个没有结果行（ssh rc=${prc:-?}，见 $L.cli）"
+    info="$n 对合计收 ${sum_m:-0} Mpps / ${sum_g:-0} Gb/s（各对 ${per:--}；对端合计发 ${sent:-0} Mpps）"
+    if ud_acct_read "$OUT/cnt/$STEP_ID"; then
+        ratio=$(awk -v b="$UD_BADQP" -v r="$UD_RX" 'BEGIN { printf "%.4f", (r > 0 ? b * 100 / r : 0) }')
+        info="$info  对账 收 $UD_RX / 发 $UD_PTX（差 $UD_DIFF），RX_DROP $UD_DROP，RX_BAD_QP 占 $ratio%，对端收 pause $UD_PAUSE_TXT"
+        [ "${UD_DIFF#-}" -le "$tol" ] || bad="${bad:+$bad、}两边包数差 $UD_DIFF（> $tol）"
+        [ "$UD_DROP" = 0 ] || bad="${bad:+$bad、}RX_DROP $UD_DROP"
+        awk -v b="$UD_BADQP" -v r="$UD_RX" 'BEGIN { exit !(b * 10000 > r) }' && bad="${bad:+$bad、}RX_BAD_QP 占 $ratio%（> 0.01%）"
+    else
+        bad="${bad:+$bad、}$UD_ACCT_ERR"
+    fi
+    awk -v m="${sum_m:-0}" -v t="$min" 'BEGIN { exit !(m + 0 < t + 0) }' && bad="${bad:+$bad、}合计 ${sum_m:-0} Mpps < $min"
+    [ -n "$bad" ] && { st=FAIL; info="$info  不满足：$bad"; }
+    step_end ud "ud_multi_x$n" server "$st" "$info"
+}
+
 run_gdr()
 {
     local side t
@@ -769,7 +1007,7 @@ for g in $GROUPS_RUN; do
     echo
     case "$g" in
         q4)      say "== q4：4 QP write_bw / read_bw × 两个方向（每项 ${DURATION}s）==" ;;
-        ud)      say "== ud：UD send_bw / pingpong × 两个方向 ==" ;;
+        ud)      say "== ud：UD send_bw / pingpong × 两个方向$([ "$UD_PAIRS" -gt 0 ] && echo " + 多对 UD 接收（$UD_PAIRS 对）") ==" ;;
         cm)      say "== cm：RDMA CM 互通（本机 yuanrdma0 ↔ 对端 $PEER_DEV），9 项 × 两个方向 ==" ;;
         loop)    say "== loop：本机环回 CM 10 项 + 本机 rping 连跑 $LOOP_RPING 次 ==" ;;
         nccl)    say "== nccl：NCCL 双机六个集合，主机内存 ==" ;;
