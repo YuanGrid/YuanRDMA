@@ -2059,7 +2059,7 @@ module roce_req
                 adp_short_q         <= adp_short_now;
                 adp_lvl_up_q        <= adp_reach_now ? adp_q_now : adp_lvl_sum[4:0];
                 //   retry_left / recovering / event_kind 在 WAIT2 → DECIDE 之间也不变（DECIDE 只能从本状态进入），
-                //   NAK / 超时分支的判定与扣完之后的值一并寄存。§161：升到有效 Q 的那一次扣 2（retry_left ≤ 1 时报错）。
+                //   NAK / 超时分支的判定与扣完之后的值一并寄存：升到有效 Q 的那一次扣 2（retry_left ≤ 1 时报错）。
                 rty_exc_q           <= adp_promote_now ? (retry_left <= 3'd1) : ((retry_left == 3'd0) && !adp_free_now);
                 rty_dec_q           <= !(event_kind == EVENT_NAK_SEQUENCE && recovering) && !adp_free_now;
                 rty_next_q          <= retry_left - (adp_promote_now ? 3'd2 : 3'd1);
