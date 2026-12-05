@@ -60,7 +60,7 @@ module roce_tbl
     output wire  [QPC_RD_PORTS*16-1:0]  qpc_rdp_addr_q,
     output wire  [QPC_RD_PORTS-1:0]     qpc_rdp_fresh,
     // S3：所有 QP 都要并行看到的小字段（寄存器阵列，与 QPC 同沿写入，时序与原组合读等价）：
-    //   timeout 给 roce_req 的重传定时器，prio = TOS[7:5] 给 PFC 准入（req 派发、engine 回包）。
+    //   timeout 给 roce_req 的重传定时器，prio = dw14 vlan_en ? eth_prio : TOS[7:5] 给 PFC 准入（req 派发、engine 回包）。
     output wire  [QP_NUM*5-1:0]     qp_timeout_o,
     output wire  [QP_NUM*3-1:0]     qp_prio_o,
     // S3：最近一次 QPC 写入的数据（寄存一拍，与 qp_state_change 同拍有效）。qp_state_change 只由表写
@@ -222,7 +222,10 @@ module roce_tbl
         if (qpc_ram_we) begin
             qpc_last_write                       <= table_write_data;
             qp_timeout_store[command_local] <= table_write_data[7*32 +: 5];        // qpc_timeout
-            qp_prio_store[command_local]    <= table_write_data[7*32+16+5 +: 3];   // qpc_tos[7:5]
+            // PFC 派发准入的优先级（与 roce_tx 的 egress_prio 同一规则，不看 trust）：
+            // dw14 vlan_en ? dw14 eth_prio（= 帧上的 PCP）: qpc_tos[7:5]。旧驱动 dw14 = 0 → 与改前相同。
+            qp_prio_store[command_local]    <= table_write_data[14*32+7] ? table_write_data[14*32+4 +: 3]
+                                                                         : table_write_data[7*32+16+5 +: 3];
         end
 
     // CSR 的 QPC 表读回口（表读那一拍给地址，下一拍出数据）

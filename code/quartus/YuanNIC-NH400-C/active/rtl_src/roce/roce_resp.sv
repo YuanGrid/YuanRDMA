@@ -547,6 +547,7 @@ module roce_resp
         logic [31:0] dip;
         logic [15:0] sport;
         logic [23:0] dqpn;
+        logic [15:0] vlan_sb;           // {vlan_en, eth_prio, vid}（QPC dw14）
     } response_entry_t;
     response_entry_t       response_in, response_out;
     reg         response_in_valid;
@@ -787,6 +788,7 @@ module roce_resp
             response_in.dip             <= qpc_dip(qp_context);
             response_in.sport           <= qpc_sport(qp_context);
             response_in.dqpn            <= qpc_dqpn(qp_context);
+            response_in.vlan_sb         <= qpc_vlan_sb(qp_context);
             // 80 位等值（qp_context 寄存器 vs 准静态的本机 MAC / IP，3 级 LUT）直接进寄存器，与上面各字段并列。
             response_in_lb              <= LB_RESP_GATE && (qpc_dmac(qp_context) == local_mac) && (qpc_dip(qp_context) == local_ip);
         end
@@ -1404,6 +1406,7 @@ module roce_resp
     // 回包任务的组头字段 + 派生长度（S3 与 B6439 的字段在同一处装，避免两版各自漂移）
     task automatic fill_job_hdr(input logic [7:0] opcode, input logic [12:0] payload_length);
         tx_job.tos       <= entry.tos;
+        tx_job.vlan_sb   <= entry.vlan_sb;
         tx_job.ttl       <= entry.ttl;
         tx_job.dmac      <= entry.dmac;
         tx_job.dip       <= entry.dip;

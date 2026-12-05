@@ -95,7 +95,7 @@ module roce_req
     input  wire  [15:0]            qpc_rd1_addr_q,
     input  wire                    qpc_rd1_fresh,
     input  wire  [QP_NUM*5-1:0]    qp_timeout_i,   // 每 QP 重传超时指数（定时器并行扫描用）
-    input  wire  [QP_NUM*3-1:0]    qp_prio_i,      // 每 QP 优先级 = TOS[7:5]（PFC 准入用）
+    input  wire  [QP_NUM*3-1:0]    qp_prio_i,      // 每 QP 优先级 = vlan_en ? PCP : TOS[7:5]（PFC 准入用，roce_tbl 算好）
     input  wire  [511:0]           qpc_last_write, // 与 qp_state_change 同拍：触发它的那次 QPC 写入值
     output wire  [31:0]            debug_qp_context_low,   // 当前 QP 的 QPC dw0（roce_debug 0x0570 用）
     input  wire  [QP_NUM*3-1:0]    qp_state_i,     // QPC 的 [2:0] 单独引出，见 roce_tbl.sv
@@ -971,6 +971,7 @@ module roce_req
     // 只挡「新 WQE 派发」：已开始的包（REQ_TX_*）发完，ACK/NAK/READ RESP 由 roce_resp 直接出，不受影响。
     // 优先级 = TOS[7:5] = DSCP[5:3]（与 QDMA 路径 pfc_parser 的 IPv4 分类同口径）。
     //   qpc_tos 在 dw7[23:16]，即 qpc[7*32+16 +: 8]（roce_pkg::qpc_tos），其 [7:5] 直接位选 qpc[7*32+16+5 +: 3]。
+    //   带 tag 的 QP（dw14 vlan_en）改取 dw14 eth_prio（= 帧上的 PCP），与出口门控同一规则、不看 trust；roce_tbl 写 QPC 时算好。
     // 与 tx_eligible_q 同拍寄存，选路逻辑上只多一个 QP_NUM 位的与。
     reg  [LANE_QPS-1:0] tx_pfc_blocked_q;  // S4：lane 局部域（32 位）
     // 本机环回准入（LB_ADMIT）：环回 FIFO 过 XOFF 水位（lb_xoff）时，目的是本机的 QP 同样被这道闸挡住派发，
@@ -1878,6 +1879,7 @@ module roce_req
                 tx_job.physical_page1         <= physical_page1;
                 // S3：组头字段随任务带给 roce_tx（qp_context 在 REQ_LOAD 已装载、本拍稳定）
                 tx_job.tos       <= qpc_tos(qp_context);
+                tx_job.vlan_sb   <= qpc_vlan_sb(qp_context);        // {vlan_en, eth_prio, vid}（QPC dw14）
                 tx_job.ttl       <= qpc_ttl(qp_context);
                 tx_job.dmac      <= qpc_dmac(qp_context);
                 tx_job.dip       <= qpc_dip(qp_context);

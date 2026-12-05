@@ -57,6 +57,7 @@ module roce_tx
     output wire                    frame_last,
     output wire  [$clog2(DW/8)-1:0] frame_last_bytes,
     output wire  [$clog2(DW/8)-1:0] frame_last_beat_bytes,     // 末拍（不含 ICRC）有效字节数，0 表示 DW/8
+    output wire  [TX_SB_W-1:0]     frame_sb,                  // 本帧发送边带 {egress_prio, vlan_en, PCP, VID}（roce_pkg TX_SB_W），整帧每拍相同
     input  wire  [1:0]             cnp_bth_flags,             // B6434：{FECN, BECN}，只对 CNP 生效（默认 2'b01）
     // 重传代际的下发边带（B6461，来自同一 lane 的 roce_req；见 roce-optimization-log.md §111）。
     // roce_req 在**每次** REQ_RESTART 把该 QP 的代际 +1 并在那一拍发一个脉冲；本模块按 QP 记下当前值。
@@ -376,6 +377,10 @@ module roce_tx
     wire [12:0] frame_length_with_icrc = frame_length + 13'd4;
     reg  [LBW-1:0] info_last_bytes [0:3];
     reg  [LBW-1:0] info_last_beat_bytes [0:3];
+    reg  [TX_SB_W-1:0] info_sb [0:3];           // 与末拍字节数同一个队列，队头在本帧末拍被取走前不变 → 每拍相同
+    // 出口 PFC 门控用的优先级（发方向不看 trust，同 ConnectX）：带 tag 取 PCP（= QPC dw14 eth_prio / CNP_PCP），
+    // 不带取 TOS[7:5]（= 帧头 header_tos，与改前逐帧相同）。派发准入（roce_tbl qp_prio）用同一规则。
+    wire [2:0]     egress_prio = build_job.vlan_sb[15] ? build_job.vlan_sb[14:12] : build_job.tos[7:5];
     reg  [1:0]  info_head, info_tail;
     wire        info_push = align_meta_valid && align_meta_ready;
     wire        info_pop  = frame_valid && frame_ready && frame_last;
@@ -387,6 +392,7 @@ module roce_tx
             if (info_push) begin
                 info_last_bytes[info_tail]      <= frame_length_with_icrc[LBW-1:0];
                 info_last_beat_bytes[info_tail] <= frame_length[LBW-1:0];
+                info_sb[info_tail]              <= {egress_prio, build_job.vlan_sb};
                 info_tail <= info_tail + 2'd1;
             end
             if (info_pop) info_head <= info_head + 2'd1;
@@ -394,6 +400,7 @@ module roce_tx
     end
     assign frame_last_bytes  = info_last_bytes[info_head];
     assign frame_last_beat_bytes = info_last_beat_bytes[info_head];
+    assign frame_sb              = info_sb[info_head];
 
     // ------------------------------------------------------------ B 级状态机
     // 在途 FIFO 只在 PREP 拍、且 skip_align 真的能同时收下元数据和首拍时才弹出任务

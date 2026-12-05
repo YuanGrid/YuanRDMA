@@ -47,6 +47,11 @@
 // 2026-12-02：带 tag 的 MAC Control 帧也不进 QDMA——单层 0x8100 / 0x88A8 后接 0x8808，或双层（外 0x8100 / 0x88A8、
 //   内 0x8100）后接 0x8808（判据与实现见 rx_mux_nto1.sv）。计数并进 0x010 / 0x014，MC_PASS 同样放行它们。
 //     0x00C  标识升为 0x52464C03（版本 3）；脚本按低 8 位 ≥ 3 判断「带 tag 的也挡」。
+//
+// 2026-12-03 起：单层 C-tag（0x8100）的 RoCE 数据帧也不进 QDMA（RoCE 引擎经 roce_vlan_rx 剥 tag 后收它们；
+//   判据与实现见 rx_mux_nto1.sv）。计数并进 0x004 / 0x008。使能 = 0x000 bit0 & REG_VLAN_CTRL.RX_EN（新输入 vlan_rx_en，
+//   roce_top 的 core_clk 域准静态寄存器，这里两级同步后与 bit0 相与再寄存一拍）：RX_EN = 0 时引擎不收带 tag 的帧，这里也放行。
+//     0x00C  标识升为 0x52464C04（版本 4）；脚本按低 8 位 ≥ 4 判断「带 tag 的 RoCE 也挡」。
 //////////////////////////////////////////////////////////////////////////////////  
 
 module rx_pkt_rcv_top#(
@@ -89,6 +94,7 @@ module rx_pkt_rcv_top#(
     output  [63:0]                  eth_plen_err_cnt      , 
     output  [63:0]                  eth_fifo_full_err_cnt , 
     input                           link_up0,
+    input                           vlan_rx_en,          // REG_VLAN_CTRL.RX_EN（roce_top，core_clk 域准静态）
     input                           mac_rstn,
     input                           axil_rstn,
     input                           pcie_rstn,
@@ -99,7 +105,7 @@ module rx_pkt_rcv_top#(
 );
 
     // ---------------------------------------------------------------- 寄存器文件
-    localparam [31:0]   RX_FILT_ID     = 32'h52464C03; // 版本 2（加 MAC Control 过滤）；版本 3（带 tag 的 0x8808 也挡）
+    localparam [31:0]   RX_FILT_ID     = 32'h52464C04;     // 版本 2（加 MAC Control 过滤）；版本 3（带 tag 的 0x8808 也挡）；版本 4（单层 C-tag 的 RoCE 也挡）
     wire                reg_en         ;
     wire                reg_we         ;
     wire [27:0]         reg_addr       ;
@@ -161,6 +167,11 @@ module rx_pkt_rcv_top#(
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     reg     [1:0]       mc_filt_en_sync; // MAC Control 过滤使能 = ~MC_PASS，同样两级同步（准静态）
     always @(posedge mac_clk) mc_filt_en_sync <= {mc_filt_en_sync[0], ~mc_pass_cfg};
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg     [1:0]       vlan_rx_en_sync;         // REG_VLAN_CTRL.RX_EN 两级同步（准静态）
+    always @(posedge mac_clk) vlan_rx_en_sync <= {vlan_rx_en_sync[0], vlan_rx_en};
+    reg                 roce_vfilt_en;           // 带 tag 的 RoCE 过滤使能 = bit0 & RX_EN，寄存后进 rx_mux_nto1 A 级第 2 级 LUT
+    always @(posedge mac_clk) roce_vfilt_en <= roce_filt_en_sync[1] & vlan_rx_en_sync[1];
 
     // ---------------------------------------------------------------- 收包合并
     // 唯一的收包通路：两个 MAC 口的 AXIS 合并成一路。
@@ -197,6 +208,7 @@ module rx_pkt_rcv_top#(
         .eth_plen_err_cnt           (eth_plen_err_cnt       ),
         .eth_fifo_full_err_cnt      (eth_fifo_full_err_cnt  ),
         .roce_filt_en               (roce_filt_en_sync[1]   ),
+        .roce_vfilt_en              (roce_vfilt_en          ),
         .roce_filt_cnt              (roce_filt_cnt          ),
         .mc_filt_en                 (mc_filt_en_sync[1]     ),
         .mc_filt_cnt                (mc_filt_cnt            )

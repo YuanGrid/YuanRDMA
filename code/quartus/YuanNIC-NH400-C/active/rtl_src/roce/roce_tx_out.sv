@@ -14,7 +14,8 @@
 `default_nettype none
 `timescale 1ns/1ps
 module roce_tx_out #(
-    parameter int DW = 2048
+    parameter int DW = 2048,
+    parameter int SB_W = 19                     // 整帧边带位宽（= roce_pkg::TX_SB_W）
 )(
     input  wire              clk,
     input  wire              rst,
@@ -27,11 +28,13 @@ module roce_tx_out #(
     input  wire              frame_last,
     input  wire  [$clog2(DW/8)-1:0] frame_last_bytes,
     input  wire  [$clog2(DW/8)-1:0] frame_last_beat_bytes,
+    input  wire  [SB_W-1:0] frame_sb,          // 发送边带 {vlan_en, PCP, VID}，整帧每拍相同，原样带到 mac_sb
     output wire              mac_valid,
     input  wire              mac_ready,
     output wire  [1023:0]    mac_data,
     output wire  [6:0]       mac_last_bytes,
-    output wire              mac_last
+    output wire              mac_last,
+    output wire  [SB_W-1:0] mac_sb             // 与 mac_data 同拍（含 ICRC 补拍、2048 → 1024 拆出的高半拍）
 );
     localparam int BEAT_BYTES = DW / 8;
     localparam int LBW        = $clog2(BEAT_BYTES);
@@ -59,20 +62,21 @@ module roce_tx_out #(
     wire [BEAT_BYTES-1:0] staging_keep;
     wire [LBW-1:0] staging_last_bytes;
     wire [LBW-1:0] staging_last_beat_bytes;
+    wire [SB_W-1:0] staging_sb;
     // S_READY_REG=1：frame_ready 是寄存器输出。B0138 core_clk 第三组（+0.021 / +0.035，lv3-4）是本 FIFO 的
     // s_rst_sync3_reg → s_axis_tready（与 full 比较同一级）→ roce_tx → u_read_data_skid main_data 使能；frame_push 也经它
     // 进 u_icrc（u_tx reduce_nor → u_icrc din_reg +0.040）。改后这两条都从寄存器起步。代价：FIFO 满→不满时 ready 晚 1 拍。
     axis_async_fifo #(
         .DEPTH(64 / PAIR), .DATA_WIDTH(DW), .KEEP_ENABLE(0), .LAST_ENABLE(1),
-        .USER_ENABLE(1), .USER_WIDTH(2*LBW + BEAT_BYTES), .S_READY_REG(1)
+        .USER_ENABLE(1), .USER_WIDTH(SB_W + 2*LBW + BEAT_BYTES), .S_READY_REG(1)
     ) u_staging_fifo (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata(frame_data), .s_axis_tkeep('0), .s_axis_tvalid(frame_valid), .s_axis_tready(frame_ready),
         .s_axis_tlast(frame_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
-        .s_axis_tuser({frame_last_bytes, frame_last_beat_bytes, frame_keep}),
+        .s_axis_tuser({frame_sb, frame_last_bytes, frame_last_beat_bytes, frame_keep}),
         .m_clk(clk), .m_rst(rst),
         .m_axis_tdata(staging_data), .m_axis_tkeep(), .m_axis_tvalid(staging_valid), .m_axis_tready(in_ready),
-        .m_axis_tlast(staging_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser({staging_last_bytes, staging_last_beat_bytes, staging_keep}),
+        .m_axis_tlast(staging_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser({staging_sb, staging_last_bytes, staging_last_beat_bytes, staging_keep}),
         .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
         .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
         .s_status_bad_frame(), .s_status_good_frame(),
@@ -107,6 +111,7 @@ module roce_tx_out #(
     reg  [31:0] extra_icrc;
     reg  [LBW-1:0] extra_last_bytes;
     reg  [LBW-1:0] extra_frame_last_bytes;
+    reg  [SB_W-1:0] extra_sb;                 // 补拍那一拍 staging 已是下一帧，边带要随 extra_frame_last_bytes 一起锁存
 
     function automatic [DW+BEAT_BYTES-1:0] insert_icrc(input [DW-1:0] beat_data, input [BEAT_BYTES-1:0] beat_keep, input [31:0] icrc,
                                    input integer byte_offset);
@@ -132,7 +137,7 @@ module roce_tx_out #(
     wire [DW-1:0] out_data  = extra_beat ? inserted_extra[DW-1:0] : staging_last ? inserted_last[DW-1:0] : staging_data;
     wire          out_valid = extra_beat ? 1'b1 : (staging_valid && (!staging_last || result_valid));
     wire          out_last  = extra_beat ? 1'b1 : (staging_last && !needs_extra_beat);
-    wire [LBW-1:0] out_user = extra_beat ? extra_frame_last_bytes : staging_last_bytes;
+    wire [SB_W+LBW-1:0] out_user = extra_beat ? {extra_sb, extra_frame_last_bytes} : {staging_sb, staging_last_bytes};
     // usef 约定 0 表示一整拍（帧长 ≡ 2 mod 4，实际不会出现）
     assign in_ready = !extra_beat && out_ready_internal && (!staging_last || result_valid);
     assign result_ready = !extra_beat && out_ready_internal && staging_valid && staging_last;
@@ -143,16 +148,17 @@ module roce_tx_out #(
     wire          cdc_valid, cdc_ready, cdc_last;
     wire [DW-1:0] cdc_data;
     wire [LBW-1:0] cdc_last_bytes;
+    wire [SB_W-1:0] cdc_sb;
     axis_async_fifo #(
         .DEPTH(128 / PAIR), .DATA_WIDTH(DW), .KEEP_ENABLE(0), .LAST_ENABLE(1),
-        .USER_ENABLE(1), .USER_WIDTH(LBW), .FRAME_FIFO(1), .DROP_BAD_FRAME(0)
+        .USER_ENABLE(1), .USER_WIDTH(SB_W + LBW), .FRAME_FIFO(1), .DROP_BAD_FRAME(0)
     ) u_cdc (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata(out_data), .s_axis_tkeep('0), .s_axis_tvalid(out_valid), .s_axis_tready(out_ready_internal),
         .s_axis_tlast(out_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(out_user),
         .m_clk(mac_clk), .m_rst(mac_rst),
         .m_axis_tdata(cdc_data), .m_axis_tkeep(), .m_axis_tvalid(cdc_valid), .m_axis_tready(cdc_ready),
-        .m_axis_tlast(cdc_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(cdc_last_bytes),
+        .m_axis_tlast(cdc_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser({cdc_sb, cdc_last_bytes}),
         .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
         .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
         .s_status_bad_frame(), .s_status_good_frame(),
@@ -178,10 +184,10 @@ module roce_tx_out #(
                 if (mac_rst)                    split_phase <= 1'b0;
                 else if (sp_valid && sp_ready)  split_phase <= split_phase ? 1'b0 : !lo_is_last;
             end
-            roce_skid #(.WIDTH(1 + 7 + 1024)) u_split_skid (
+            roce_skid #(.WIDTH(SB_W + 1 + 7 + 1024)) u_split_skid (
                 .clk(mac_clk), .rst(mac_rst),
-                .s_valid(sp_valid), .s_ready(sp_ready), .s_data({sp_last, sp_lb, sp_data}),
-                .m_valid(mac_valid), .m_ready(mac_ready), .m_data({mac_last, mac_last_bytes, mac_data})
+                .s_valid(sp_valid), .s_ready(sp_ready), .s_data({cdc_sb, sp_last, sp_lb, sp_data}),
+                .m_valid(mac_valid), .m_ready(mac_ready), .m_data({mac_sb, mac_last, mac_last_bytes, mac_data})
             );
         end else begin : gen_nosplit
             assign mac_valid      = cdc_valid;
@@ -189,6 +195,7 @@ module roce_tx_out #(
             assign mac_data       = cdc_data[1023:0];
             assign mac_last       = cdc_last;
             assign mac_last_bytes = cdc_last_bytes[6:0];
+            assign mac_sb         = cdc_sb;
         end
     endgenerate
 
@@ -202,6 +209,7 @@ module roce_tx_out #(
             extra_icrc           <= result_icrc;
             extra_last_bytes     <= last_beat_bytes;
             extra_frame_last_bytes <= staging_last_bytes;
+            extra_sb             <= staging_sb;
         end
     end
 endmodule

@@ -1,5 +1,5 @@
 // roce_loopback.sv
-// 本机环回（MAC 时钟域）：RoCE 发往**本机**（DMAC == 本机 MAC 且 DIP == 本机 IP）的帧不出 MAC，
+// 本机环回（MAC 时钟域）：RoCE 发往**本机**（DMAC == 本机 MAC 且 DIP + 发送边带 VLAN 命中本机 GID 表）的帧不出 MAC，
 // 直接转回本卡的 RoCE 接收路径。用途：NCCL 的 GDR flush（连回自己的 QP 上发 1 字节 RDMA READ）、
 // 同一张卡上两个 QP 互连、ib_write_bw 之类本机自测。
 //
@@ -8,17 +8,24 @@
 //   接收：u_rx_front（线路帧，ICRC 已校验）→ 【合流】→ u_rx_demux
 //   两侧都在 mac_clk，没有新的跨时钟。
 //
-// 判据与 roce_rx_front 的 is_roce_frame 逐项相同（DMAC / EtherType 0x0800 / IPv4 IHL=5 / UDP / DIP /
-//   dport 4791，外加 REG_CTRL.ENABLE 与 ~REG_CTRL.LB_DIS）：环回的帧恰好就是「从线路回来会被 rx_front
-//   收下」的那些。发送侧的帧都由 roce_tx 组出、带 ICRC，不再校验；接收侧绕过 rx_front，所以环回帧不进
+// 判据与 roce_rx_front 的 is_roce_frame 逐项相同（DMAC / EtherType 0x0800 / IPv4 IHL=5 / UDP / dport 4791，
+//   外加 REG_CTRL.ENABLE 与 ~REG_CTRL.LB_DIS），DIP 与 roce_vlan_rx 用同一个 roce_pkg::gid_entry_hit：
+//   GID 表 16 项 + REG_IPV4（下标 16），每项「IP 相等 && VID 条件」，VID_STRICT 的语义见 roce_pkg。环回帧还没插 tag
+//   （roce_vlan_tx 在环回之后），「帧带 tag / VID」取发送边带 USERF[LB_W +: 16] = {vlan_en, PCP, VID}，也就是这帧上线后
+//   roce_vlan_rx 会看到的 tag。所以环回的帧恰好就是「从线路回来会被 rx_front 收下」的那些；VID_STRICT = 1 时 sgid 与
+//   目的 GID 的 VLAN 不同的本机互发判为「不是本机」，照常上线（待对端 CX7 核实）。
+//   发送侧的帧都由 roce_tx 组出、带 ICRC，不再校验；接收侧绕过 rx_front，所以环回帧不进
 //   RX_ICRC_ERR / RX_DROP / 每 lane 帧数与 PFC 水位统计，TX_PKTS（roce_tx 出口计）与 RX_PKTS（rx_disp 计）照常计。
 //
 // 时序（mac_clk 390.63 MHz，tx_clkout ch23 余量只有 +0.017 ns）：判断与合流全部打拍，新逻辑不接进已有的组合路径。
-//   分流：in（u_lane_tx_mux 的输出寄存片）→ sk1【寄存：数据 + 7 段比较结果 + sop】→ sk2【寄存：数据 + lb 位】
+//   分流：in（u_lane_tx_mux 的输出寄存片）→ sk1【寄存：数据 + 每项 IP 两段 / VID 比较 + MAC / 常量 5 段 + sop】
+//         → skh【寄存：数据 + 17 项命中 + MAC / 常量段全中】→ sk2【寄存：数据 + lb 位】
 //         → lb=0：sk3（寄存片）→ u_tx_mux；lb=1：环回 FIFO。
-//         比较拆两级：sk1 输入端每段只做 ≤ 24 位输入的等值比较（2 级 LUT），sk2 输入端做 7 段与 + sop 选择。
+//         比较拆三级：sk1 输入端每段只做 ≤ 24 位输入的等值比较（16 位 IP 段 / 12 位 VID 对寄存器，2 级 LUT）；
+//         skh 输入端是每项的 gid_entry_hit（类别 4 位 + 5 个比较位 = 9 输入，2 级）与 MAC / 常量 5 段 + lb_on 的与（1 级）；
+//         sk2 输入端是 17 项命中的或 + sop 选择（2 级）。
 //         sk2 的 m_ready 只是 lb 位选 sk3.s_ready（寄存器）或 FIFO.s_ready（寄存器）。
-//         线路方向的 RoCE 帧固定多 3 拍（≈ 7.7 ns），吞吐不变（skid 每拍一拍）。
+//         线路方向的 RoCE 帧固定多 4 拍（≈ 10.2 ns；加 skh 之前是 3 拍），吞吐不变（skid 每拍一拍）。
 //   合流：线路帧先进 ska，环回帧出 FIFO 后进 skb（输入端把末拍字节数展开成 keep），仲裁只看两个 skid 的
 //         寄存器输出；选路 sel_q 是寄存器，在帧边界前一拍就定好下一帧走哪路，背靠背帧之间没有空拍。
 //         输出直接接 rx_demux（它的输入本身有一级 skid，in_ready 只依赖寄存器）。线路方向多 1 拍。
@@ -48,7 +55,7 @@
 //   counter_lb_rx 合流进 RX 的环回帧数。排空后 LB_FRAMES = LB_RX + LB_DROP。
 `default_nettype none
 `timescale 1ns/1ps
-module roce_loopback #(
+module roce_loopback import roce_pkg::*; #(
     parameter int DATA_W  = 1024,
     parameter int USERF_W = 7,          // 末拍有效字节数（0 = 128），同 roce_tx_mux
     parameter int FIFO_DEPTH = 2048,    // 环回整帧 FIFO 深度（拍）；MTU 4096 帧 33 拍、MTU 1024 帧 9 拍
@@ -68,8 +75,14 @@ module roce_loopback #(
     // 配置（core 域、准静态，内部两级同步到 mac 域，与 roce_rx_front 的 config_sync 相同做法）
     input  wire                 config_enable,      // REG_CTRL.ENABLE
     input  wire                 config_lb_enable,   // ~REG_CTRL.LB_DIS（复位 1 = 环回开）
-    input  wire  [31:0]         config_ip,
+    input  wire  [31:0]         config_ip,          // REG_IPV4（GID 判据的下标 16 项，0 = 无效）
     input  wire  [47:0]         config_mac,
+    // GID 表与 VID_STRICT（REG_GID_* / REG_VLAN_CTRL，core 域、准静态，同上一起两级同步）
+    input  wire                     config_vid_strict,
+    input  wire  [GID_NUM*32-1:0]   config_gid_ip,      // 第 k 项 [k*32 +: 32]，网络序字节 0 在 [7:0]（同 REG_IPV4）
+    input  wire  [GID_NUM*12-1:0]   config_gid_vid,
+    input  wire  [GID_NUM-1:0]      config_gid_vlan_en,
+    input  wire  [GID_NUM-1:0]      config_gid_valid,
     // 发送：来自 u_lane_tx_mux
     input  wire                 tx_in_valid,
     output wire                 tx_in_ready,
@@ -102,21 +115,52 @@ module roce_loopback #(
     output wire  [31:0]         counter_lb_rx
 );
     localparam int KEEP_W = DATA_W / 8;
+    // USERF 的低 LB_W 位是末拍字节数，往上是发送边带（roce_pkg TX_SB_W，VLAN / 出口优先级）。
+    // 发往 u_tx_mux 的帧原样带着边带（roce_vlan_tx 要用）；环回帧不插 tag，进环回 FIFO 时只留末拍字节数。
+    localparam int LB_W   = $clog2(KEEP_W);
     localparam int TXW    = DATA_W + USERF_W + 1;          // {last, last_bytes, data}
 
     // ------------------------------------------------------------ 配置同步
+    // 本模块自带一份（不复用 rx_front 已同步好的那份，两个模块在布局上可能离得远），约 818 位 × 2 级。
+    localparam int NE      = GID_NE;                     // GID 表 16 项 + REG_IPV4（下标 16）
+    localparam int O_VALID = 0;
+    localparam int O_VEN   = O_VALID + GID_NUM;
+    localparam int O_VID   = O_VEN   + GID_NUM;
+    localparam int O_GIP   = O_VID   + GID_NUM*12;
+    localparam int O_STR   = O_GIP   + GID_NUM*32;
+    localparam int O_MAC   = O_STR   + 1;
+    localparam int O_IP    = O_MAC   + 48;
+    localparam int O_ON    = O_IP    + 32;
+    localparam int CFG_W   = O_ON    + 1;
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
-    reg [80:0] cfg_sync1;
-    reg [80:0] cfg_sync2;
+    reg [CFG_W-1:0] cfg_sync1;
+    reg [CFG_W-1:0] cfg_sync2;
     always @(posedge mac_clk) begin
-        cfg_sync1 <= {config_enable & config_lb_enable, config_ip, config_mac};
+        cfg_sync1 <= {config_enable & config_lb_enable, config_ip, config_mac, config_vid_strict,
+                      config_gid_ip, config_gid_vid, config_gid_vlan_en, config_gid_valid};
         cfg_sync2 <= cfg_sync1;
     end
-    wire        lb_on     = cfg_sync2[80];
-    wire [31:0] local_ip  = cfg_sync2[79:48];
-    wire [47:0] local_mac = cfg_sync2[47:0];
+    wire                  lb_on       = cfg_sync2[O_ON];
+    wire [31:0]           local_ip    = cfg_sync2[O_IP  +: 32];
+    wire [47:0]           local_mac   = cfg_sync2[O_MAC +: 48];
+    wire                  vid_strict  = cfg_sync2[O_STR];
+    wire [GID_NUM*32-1:0] gid_ip      = cfg_sync2[O_GIP +: GID_NUM*32];
+    wire [GID_NUM*12-1:0] gid_vid     = cfg_sync2[O_VID +: GID_NUM*12];
+    wire [GID_NUM-1:0]    gid_vlan_en = cfg_sync2[O_VEN +: GID_NUM];
+    wire [GID_NUM-1:0]    gid_valid   = cfg_sync2[O_VALID +: GID_NUM];
 
-    // ------------------------------------------------------------ 分流第 1 级：7 段比较 + sop
+    // 配置派生（准静态，只依赖 CSR）：每项类别 {u_ok, t_any, t_en, t_noen} 寄存一拍（同 roce_vlan_rx 的做法）。
+    // 比较的 IP / VID 直接用 cfg_sync2（已是寄存器，拼接不加逻辑）。
+    wire [NE*32-1:0] e_ip      = {local_ip, gid_ip};
+    wire [NE*12-1:0] e_vid     = {12'd0, gid_vid};
+    wire [NE-1:0]    e_valid   = gid_ne_valid(gid_valid, local_ip);
+    wire [NE-1:0]    e_vlan_en = gid_ne_vlan_en(gid_vlan_en);
+    reg  [NE*4-1:0]  e_cls;
+    always @(posedge mac_clk)
+        for (int k = 0; k < NE; k++)
+            e_cls[k*4 +: 4] <= gid_entry_class(e_valid[k], e_vlan_en[k], vid_strict);
+
+    // ------------------------------------------------------------ 分流第 1 级：比较 + sop
     // 输入来自 u_lane_tx_mux 的输出寄存片，比较只做 ≤ 16 位等值（每段 2 级 LUT），结果随数据寄存进 sk1。
     reg  in_frame;                                        // 输入侧：正处于帧中（已过首拍）
     wire in_fire = tx_in_valid && tx_in_ready;
@@ -124,37 +168,79 @@ module roce_loopback #(
         if (mac_rst)      in_frame <= 1'b0;
         else if (in_fire) in_frame <= !tx_in_last;
     end
-    // 每段 ≤ 24 位输入（16 位对寄存器 = 32 输入，或 24 位对常量），都是 2 级 6 输入 LUT。
-    wire [6:0] cmp_part;
-    assign cmp_part[0] = (tx_in_data[0 +: 16]      == local_mac[15:0]);
-    assign cmp_part[1] = (tx_in_data[16 +: 16]     == local_mac[31:16]);
-    assign cmp_part[2] = (tx_in_data[32 +: 16]     == local_mac[47:32]);
-    assign cmp_part[3] = (tx_in_data[30*8 +: 16]   == local_ip[15:0]);
-    assign cmp_part[4] = (tx_in_data[32*8 +: 16]   == local_ip[31:16]);
+    // 发送边带：USERF[LB_W +: 16] = {vlan_en, PCP, VID}，整帧每拍相同。USERF 里没有边带（老接法 / 台子）时按不带 tag。
+    wire        in_tagged;
+    wire [11:0] in_vid;
+    if (USERF_W >= LB_W + 16) begin : g_sb
+        assign in_tagged = tx_in_last_bytes[LB_W + 15];
+        assign in_vid    = tx_in_last_bytes[LB_W +: 12];
+    end else begin : g_nosb
+        assign in_tagged = 1'b0;
+        assign in_vid    = 12'd0;
+    end
+    // 每段 ≤ 24 位输入（16 位对寄存器 = 32 输入，12 位 VID 对寄存器 = 24 输入，或 24 位对常量），都是 2 级 6 输入 LUT。
+    wire [4:0] cmp_fix;
+    assign cmp_fix[0] = (tx_in_data[0 +: 16]      == local_mac[15:0]);
+    assign cmp_fix[1] = (tx_in_data[16 +: 16]     == local_mac[31:16]);
+    assign cmp_fix[2] = (tx_in_data[32 +: 16]     == local_mac[47:32]);
     // 其余固定字段（常量比较）：EtherType 0x0800 + IPv4 IHL=5；UDP + dport 4791
-    assign cmp_part[5] = (tx_in_data[12*8 +: 16]   == 16'h0008) && (tx_in_data[14*8 +: 8] == 8'h45);
-    assign cmp_part[6] = (tx_in_data[23*8 +: 8]    == 8'h11)    && (tx_in_data[36*8 +: 16] == 16'hB712);
+    assign cmp_fix[3] = (tx_in_data[12*8 +: 16]   == 16'h0008) && (tx_in_data[14*8 +: 8] == 8'h45);
+    assign cmp_fix[4] = (tx_in_data[23*8 +: 8]    == 8'h11)    && (tx_in_data[36*8 +: 16] == 16'hB712);
+    // GID 表每项：DIP 高低两段、VID（下标 16 = REG_IPV4，VID 恒 0）
+    wire [NE-1:0] cmp_ip_lo, cmp_ip_hi, cmp_vid;
+    for (genvar k = 0; k < NE; k++) begin : g_cmp
+        assign cmp_ip_lo[k] = (tx_in_data[30*8 +: 16] == e_ip[k*32 +: 16]);
+        assign cmp_ip_hi[k] = (tx_in_data[32*8 +: 16] == e_ip[k*32 + 16 +: 16]);
+        assign cmp_vid[k]   = (in_vid == e_vid[k*12 +: 12]);
+    end
+    wire cmp_vid_zero = (in_vid == 12'd0);
 
-    wire             s1_valid, s1_ready;
-    wire [TXW-1:0]   s1_beat;
-    wire [6:0]       s1_part;
-    wire             s1_sop;
-    roce_skid #(.WIDTH(TXW + 8)) u_sk1 (
+    localparam int C1X = 1 + 5 + 2 + 3*NE;                // {sop, fix, tagged, vid_zero, vid_eq, ip_hi, ip_lo}
+    wire             c1_valid, c1_ready;
+    wire [TXW-1:0]   c1_beat;
+    wire             c1_sop, c1_tagged, c1_vid_zero;
+    wire [4:0]       c1_fix;
+    wire [NE-1:0]    c1_ip_lo, c1_ip_hi, c1_vid_eq;
+    roce_skid #(.WIDTH(TXW + C1X)) u_sk1 (
         .clk(mac_clk), .rst(mac_rst),
         .s_valid(tx_in_valid), .s_ready(tx_in_ready),
-        .s_data({!in_frame, cmp_part, tx_in_last, tx_in_last_bytes, tx_in_data}),
-        .m_valid(s1_valid), .m_ready(s1_ready),
-        .m_data({s1_sop, s1_part, s1_beat})
+        .s_data({!in_frame, cmp_fix, in_tagged, cmp_vid_zero, cmp_vid, cmp_ip_hi, cmp_ip_lo,
+                 tx_in_last, tx_in_last_bytes, tx_in_data}),
+        .m_valid(c1_valid), .m_ready(c1_ready),
+        .m_data({c1_sop, c1_fix, c1_tagged, c1_vid_zero, c1_vid_eq, c1_ip_hi, c1_ip_lo, c1_beat})
     );
 
-    // ------------------------------------------------------------ 分流第 2 级：整帧判定
-    // 首拍：lb = 开关 && 7 段全中；后续拍沿用首拍的判定（lb_hold）。
+    // ------------------------------------------------------------ 分流第 2 级：每项命中
+    // gid_entry_hit 与 roce_vlan_rx 的 sop_hit 是同一个函数。非首拍的命中位无意义（下一级只在首拍取用）。
+    wire [NE-1:0] c1_hit;
+    for (genvar k = 0; k < NE; k++) begin : g_hit
+        assign c1_hit[k] = gid_entry_hit(e_cls[k*4 +: 4], c1_ip_lo[k] && c1_ip_hi[k], c1_tagged, c1_vid_eq[k], c1_vid_zero);
+    end
+    wire c1_fix_ok = lb_on && (&c1_fix);
+
+    // u_skh 的输出沿用加 skh 之前 u_sk1 输出的名字 s1_*：下面的整帧判定与小帧余量几行不动
+    // （test/sim/roce_sys/lb_inject_hook.sh 按这几行原文打补丁）。
+    wire             s1_valid, s1_ready, s1_sop, s1_fix_ok;
+    wire [NE-1:0]    s1_hit;
+    wire [TXW-1:0]   s1_beat;
+    roce_skid #(.WIDTH(TXW + 2 + NE)) u_skh (
+        .clk(mac_clk), .rst(mac_rst),
+        .s_valid(c1_valid), .s_ready(c1_ready),
+        .s_data({c1_sop, c1_fix_ok, c1_hit, c1_beat}),
+        .m_valid(s1_valid), .m_ready(s1_ready),
+        .m_data({s1_sop, s1_fix_ok, s1_hit, s1_beat})
+    );
+
+    // ------------------------------------------------------------ 分流第 3 级：整帧判定
+    // 首拍：lb = 开关 && MAC / 常量段全中 && 17 项任一命中；后续拍沿用首拍的判定（lb_hold）。
+    // 17 输入或 = 3 个 LUT，再与 fix_ok / sop / lb_hold 合成 1 个 6 输入 LUT，共 2 级。
     reg  lb_hold;
-    wire s1_fire = s1_valid && s1_ready;
-    wire s1_lb   = s1_sop ? (lb_on && (&s1_part)) : lb_hold;
+    wire s1_fire  = s1_valid && s1_ready;
+    wire s1_local = s1_fix_ok && (|s1_hit);
+    wire s1_lb    = s1_sop ? s1_local : lb_hold;
     always @(posedge mac_clk) begin
         if (mac_rst)                lb_hold <= 1'b0;
-        else if (s1_fire && s1_sop) lb_hold <= lb_on && (&s1_part);
+        else if (s1_fire && s1_sop) lb_hold <= s1_local;
     end
 
     // 小帧余量：首拍时 hd = 水位 && 不是末拍（多拍帧），后续拍沿用首拍的判定（hd_hold）。
@@ -200,17 +286,17 @@ module roce_loopback #(
     wire              lbq_m_valid, lbq_m_ready, lbq_m_last, lbq_overflow;
     wire [LBQ_AW:0]   lbq_depth;
     wire [DATA_W-1:0] lbq_m_data;
-    wire [USERF_W-1:0] lbq_m_last_bytes;
+    wire [LB_W-1:0]   lbq_m_last_bytes;
     axis_async_fifo #(
         .DEPTH(FIFO_DEPTH), .DATA_WIDTH(DATA_W), .KEEP_ENABLE(0), .LAST_ENABLE(1),
-        .USER_ENABLE(1), .USER_WIDTH(USERF_W),
+        .USER_ENABLE(1), .USER_WIDTH(LB_W),
         .FRAME_FIFO(1), .DROP_OVERSIZE_FRAME(1), .DROP_BAD_FRAME(0), .DROP_WHEN_FULL(1)
     ) u_lb_fifo (
         .s_clk(mac_clk), .s_rst(mac_rst),
         .s_axis_tdata(s2_beat[DATA_W-1:0]), .s_axis_tkeep('0),
         .s_axis_tvalid(s2_valid && s2_lb && !s2_hd), .s_axis_tready(lbq_s_ready),
         .s_axis_tlast(s2_beat[TXW-1]), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
-        .s_axis_tuser(s2_beat[DATA_W +: USERF_W]),
+        .s_axis_tuser(s2_beat[DATA_W +: LB_W]),
         .m_clk(mac_clk), .m_rst(mac_rst),
         .m_axis_tdata(lbq_m_data), .m_axis_tkeep(), .m_axis_tvalid(lbq_m_valid), .m_axis_tready(lbq_m_ready),
         .m_axis_tlast(lbq_m_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(lbq_m_last_bytes),
@@ -223,7 +309,8 @@ module roce_loopback #(
 
     // 水位：s_status_depth 是 FIFO 写侧的寄存器（wr_ptr_reg − 同步过来的读指针，含正在写的半帧，读指针滞后 3 拍，
     // 只会偏大），这里与常量比较后再寄存一拍。占用 ≥ LB_HI 时 hw_q = 1。
-    // 判定滞后：wr_ptr → s_depth_reg 1 拍、→ hw_q 1 拍、首拍从 sk1 输出到写进 FIFO 再 1～2 拍，合计 ≤ 4 拍；
+    // 判定滞后：wr_ptr → s_depth_reg 1 拍、→ hw_q 1 拍、首拍从 skh 输出（s1）到写进 FIFO 再 1～2 拍，合计 ≤ 4 拍
+    // （skh 在 hd 判定之前，判定到写 FIFO 之间仍是 sk2 一级，滞后不变）；
     // 加上水位前刚放行的一个多拍帧（≤ 33 拍），多拍帧最多占到 LB_HI + 37，单拍帧至少还有 SINGLE_RESERVE − 37 拍。
     always @(posedge mac_clk) begin
         if (mac_rst) hw_q <= 1'b0;
@@ -260,7 +347,7 @@ module roce_loopback #(
     // synthesis translate_on
 
     // ------------------------------------------------------------ 合流输入级
-    function automatic [KEEP_W-1:0] keep_from_length(input [USERF_W-1:0] n);
+    function automatic [KEEP_W-1:0] keep_from_length(input [LB_W-1:0] n);
         keep_from_length = (n == '0) ? {KEEP_W{1'b1}} : ((KEEP_W'(1) << n) - KEEP_W'(1));
     endfunction
     localparam int RXW = DATA_W + KEEP_W + 1;              // {last, keep, data}

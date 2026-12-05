@@ -43,6 +43,15 @@ module roce_csr
     output reg                  soft_rst,       // 单拍
     output reg   [47:0]         local_mac,      // [7:0] 为线上第 0 字节
     output reg   [31:0]         local_ip,       // [7:0] 为线上第 0 字节
+    // REG_VLAN_CTRL / REG_GID_*（准静态，各使用方自行过域）
+    output reg                  vlan_rx_en,
+    output reg                  vlan_vid_strict,
+    output reg                  vlan_trust_pcp,
+    output reg   [2:0]          vlan_cnp_pcp,
+    output reg   [GID_NUM*32-1:0] gid_ip,
+    output reg   [GID_NUM*12-1:0] gid_vid,
+    output reg   [GID_NUM-1:0]  gid_vlan_en,
+    output reg   [GID_NUM-1:0]  gid_valid,
     input  wire                 link_up,
     // 表写口
     output reg                  table_request,        // 单拍
@@ -346,6 +355,51 @@ module roce_csr
         cnt_bank_hit_q <= (pre_offset[19:8] == REG_CNT[19:8]);
     end
 
+    // ---------------- VLAN / GID 表
+    // 单独一个 always 块（不动 REG_ADP 那几行）。读回同上面的计数器：用 pre_offset 提前一拍译码、选好值，
+    // register_enable 那拍只多一个已寄存的命中位，33 选 1 不进关键路径。
+    wire            gid_wr_hit  = (register_offset >= REG_GID_BASE) && (register_offset <= REG_GID_BASE + 20'(GID_NUM*8 - 4));
+    wire [3:0]      gid_wr_idx  = 4'((register_offset - REG_GID_BASE) >> 3);
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            vlan_rx_en      <= 1'b1;
+            vlan_vid_strict <= 1'b1;
+            vlan_trust_pcp  <= 1'b1;    // 复位 trust PCP，同 ConnectX 出厂（mlnx_qos 默认 trust pcp）
+            vlan_cnp_pcp    <= 3'd6;
+            gid_ip          <= '0;
+            gid_vid         <= '0;
+            gid_vlan_en     <= '0;
+            gid_valid       <= '0;
+        end else if (register_write) begin
+            if (register_offset == REG_VLAN_CTRL) begin
+                vlan_rx_en      <= register_write_value[0];
+                vlan_vid_strict <= register_write_value[1];
+                vlan_trust_pcp  <= register_write_value[2];
+                vlan_cnp_pcp    <= register_write_value[6:4];
+            end
+            if (gid_wr_hit && !register_offset[2])
+                gid_ip[gid_wr_idx*32 +: 32] <= register_write_value;
+            if (gid_wr_hit && register_offset[2]) begin
+                gid_vid[gid_wr_idx*12 +: 12] <= register_write_value[11:0];
+                gid_vlan_en[gid_wr_idx]      <= register_write_value[12];
+                gid_valid[gid_wr_idx]        <= register_write_value[31];
+            end
+        end
+    end
+    wire            pre_gid_hit = (pre_offset >= REG_GID_BASE) && (pre_offset <= REG_GID_BASE + 20'(GID_NUM*8 - 4));
+    wire [3:0]      pre_gid_idx = 4'((pre_offset - REG_GID_BASE) >> 3);
+    reg             vlan_read_hit_q;
+    reg  [31:0]     vlan_read_value_q;
+    always @(posedge clk) begin
+        vlan_read_hit_q <= pre_gid_hit || (pre_offset == REG_VLAN_CTRL);
+        if (pre_offset == REG_VLAN_CTRL)
+            vlan_read_value_q <= {25'd0, vlan_cnp_pcp, 1'b0, vlan_trust_pcp, vlan_vid_strict, vlan_rx_en};
+        else if (!pre_offset[2])
+            vlan_read_value_q <= gid_ip[pre_gid_idx*32 +: 32];
+        else
+            vlan_read_value_q <= {gid_valid[pre_gid_idx], 18'd0, gid_vlan_en[pre_gid_idx], gid_vid[pre_gid_idx*12 +: 12]};
+    end
+
     always @(posedge clk) begin
         if (register_enable) begin
             if (debug_read_hit)
@@ -354,6 +408,8 @@ module roce_csr
                 register_read_value <= command_read_data[register_offset[5:2]];
             else if (cnt_bank_hit_q)
                 register_read_value <= cnt_value_q;
+            else if (vlan_read_hit_q)
+                register_read_value <= vlan_read_value_q;
             else case (register_offset)
                 REG_ID:         register_read_value <= ID_MAGIC;
                 REG_VERSION:    register_read_value <= HW_VERSION;

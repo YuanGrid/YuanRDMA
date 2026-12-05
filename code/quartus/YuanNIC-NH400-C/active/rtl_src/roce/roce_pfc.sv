@@ -14,7 +14,8 @@
 //   pause[p] = rx_pfc[p] && HONOR[p] && !rx_wd_hit[p]      802.1Qbb：只停优先级 p
 //   CTRL2.ANY_ALL：任一优先级被暂停 ⇒ 8 个优先级全停（对端只能整体暂停/映射对不上时的兜底）
 //   CTRL.RX_EN=0 时 pause 恒 0（A/B 对照用）。
-//   落点有三处（都按 QPC 的 TOS[7:5] 取优先级，与 rx_front 发 XOFF 的分类口径一致）：
+//   落点有三处（都按 QPC 的 TOS[7:5] 取优先级——带 tag 的 QP 取 PCP，发方向不看 trust；
+//   trust DSCP 时与 rx_front 发 XOFF 的分类口径一致）：
 //     ① roce_req 派发新 WQE（pause_core）                —— 不让新包进流水
 //     ② roce_resp 发 ACK / READ RESP（pause_core，CTRL.RESP_GATE）
 //     ③ 每 lane TX 出口按帧头 TOS 在帧边界挡（pause_mac，CTRL.EGRESS_GATE，roce_pfc_egress.sv）

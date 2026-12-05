@@ -26,7 +26,7 @@ module roce_engine
     import roce_pkg::*;
 #(
     parameter int DATA_W         = 1024,
-    parameter int USERF_W        = 7,
+    parameter int USERF_W        = 7 + 19,     // {整帧边带 TX_SB_W, 末拍字节数 7}
     parameter int CORE_CLOCK_MHZ = 250,
     parameter int LANES          = 2,
     parameter int LANE_ID        = 0,
@@ -99,6 +99,7 @@ module roce_engine
     input  wire                   cnp_en,
     input  wire                   cnp_np_en,            // B6434：NP_EN，挂起位与已锁存 grant 都受它约束
     input  wire  [7:0]            cnp_tos,
+    input  wire  [2:0]            cnp_pcp,              // REG_VLAN_CTRL.CNP_PCP（core 域准静态，复位 6）
     input  wire                   cnp_becn,             // B6434：CNP 的 BTH BECN（0xA14[0]）
     input  wire                   cnp_fecn,             // B6434：CNP 的 BTH FECN（0xA14[1]）
     output wire                   cnp_request,
@@ -880,6 +881,7 @@ module roce_engine
     reg  [15:0] cnp_sport;
     reg  [23:0] cnp_dqpn;
     reg  [19:0] cnp_csum_base;
+    reg  [15:0] cnp_vlan_sb;            // {vlan_en, -, vid} 取自 QPC dw14，PCP 用 cnp_pcp
     // 发出（被 roce_tx 取走）的那一拍清挂起位。cnp_grant 是 roce_cnp 的寄存器输出，
     // 与它同拍的 cnp_job_valid 一定能被 roce_tx 看到（槽 0 的 issue_take 只看在途 FIFO
     // 有没有空位），所以不需要额外的 skid。ready 就是 roce_tx 槽 0 的 ready。
@@ -914,6 +916,7 @@ module roce_engine
             cnp_sport     <= qpc_sport(resp_qp_context);
             cnp_dqpn      <= qpc_dqpn(resp_qp_context);
             cnp_csum_base <= ip_csum_base(qpc_dip(resp_qp_context), qpc_ttl(resp_qp_context), local_ip);
+            cnp_vlan_sb   <= qpc_vlan_sb(resp_qp_context);
         end
     end
     assign event_cnp_sent = cnp_sent;
@@ -959,7 +962,9 @@ module roce_engine
         deth_src_qp: 24'd0,
         // B6461：CNP 不是重传任务。代际判据必须与 rtx 相与，这里显式清零（同 §76.5 的口径）。
         rtx: 1'b0,
-        rtx_epoch: '0
+        rtx_epoch: '0,
+        // VLAN 跟 QP（QPC dw14），PCP 用 CNP_PCP（对齐 mlx5 cnp_802p_prio，默认 6）
+        vlan_sb: {cnp_vlan_sb[15], cnp_pcp, cnp_vlan_sb[11:0]}
     };
 
     // ------------------------------------------------------------ TX
@@ -1009,6 +1014,7 @@ module roce_engine
     wire [RD_DW-1:0]   tx_frame_data;
     wire [RD_DW/8-1:0] tx_frame_keep;
     wire [$clog2(RD_DW/8)-1:0] tx_frame_last_bytes, tx_frame_last_beat_bytes;
+    wire [TX_SB_W-1:0] tx_frame_sb;        // 整帧边带 {egress_prio, vlan_en, PCP, VID}
 
     roce_tx #(.DW(RD_DW)) u_tx (
         .clk(core_clk), .rst(rst_tx), .local_mac(local_mac), .local_ip(local_ip),
@@ -1027,6 +1033,7 @@ module roce_engine
         .frame_data(tx_frame_data), .frame_keep(tx_frame_keep), .frame_last(tx_frame_last),
         .frame_last_bytes(tx_frame_last_bytes),
         .frame_last_beat_bytes(tx_frame_last_beat_bytes),
+        .frame_sb(tx_frame_sb),
         .cnp_bth_flags({cnp_fecn, cnp_becn}),
         // B6461：重传代际边带（来自同一 lane 的 u_req，直连不锁存）
         .rtx_epoch_valid(req_rtx_epoch_valid),
@@ -1059,14 +1066,21 @@ module roce_engine
     wire          egress_valid, egress_ready, egress_last;
     wire [DATA_W-1:0]  egress_data;
     wire [USERF_W-1:0] egress_last_bytes;
-    roce_tx_out #(.DW(RD_DW)) u_tx_out (
+    // tx_last_bytes / USERF = {整帧边带, 末拍字节数[6:0]}，roce_top 按 7 + TX_SB_W 例化（见 roce_pkg TX_SB_W）
+    wire [6:0]         egress_lb;
+    wire [TX_SB_W-1:0] egress_sb;
+    assign egress_last_bytes = {egress_sb, egress_lb};
+    // synthesis translate_off
+    initial if (USERF_W != 7 + TX_SB_W) $fatal(1, "roce_engine: USERF_W=%0d 应为 7 + TX_SB_W=%0d", USERF_W, 7 + TX_SB_W);
+    // synthesis translate_on
+    roce_tx_out #(.DW(RD_DW), .SB_W(TX_SB_W)) u_tx_out (
         .clk(core_clk), .rst(rst_tx_out), .mac_clk(mac_clk), .mac_rst(dp_mac_rst),
         .frame_valid(tx_frame_valid), .frame_ready(tx_frame_ready),
         .frame_data(tx_frame_data), .frame_keep(tx_frame_keep), .frame_last(tx_frame_last),
         .frame_last_bytes(tx_frame_last_bytes),
-        .frame_last_beat_bytes(tx_frame_last_beat_bytes),
+        .frame_last_beat_bytes(tx_frame_last_beat_bytes), .frame_sb(tx_frame_sb),
         .mac_valid(egress_valid), .mac_ready(egress_ready),
-        .mac_data(egress_data), .mac_last_bytes(egress_last_bytes), .mac_last(egress_last)
+        .mac_data(egress_data), .mac_last_bytes(egress_lb), .mac_last(egress_last), .mac_sb(egress_sb)
     );
 
     // PFC 出口门控（mac 域）：pause 生效后本 lane 至多再发完当前帧，见 roce_pfc_egress.sv。
@@ -1074,7 +1088,8 @@ module roce_engine
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     reg [1:0] gate_dis_mac_sync;
     always @(posedge mac_clk) gate_dis_mac_sync <= {gate_dis_mac_sync[0], pfc_gate_enable};
-    roce_pfc_egress #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_pfc_egress (
+    // 出口优先级取边带里的 egress_prio（USERF[25:23]，roce_tx 按 vlan_en ? PCP : TOS[7:5] 算好）
+    roce_pfc_egress #(.DATA_W(DATA_W), .USERF_W(USERF_W), .PRIO_SB_LSB(7 + 16)) u_pfc_egress (
         .clk(mac_clk), .rst(dp_mac_rst),
         .gate_enable(egress_gate && gate_dis_mac_sync[1]),
         .pause(pause_mac),

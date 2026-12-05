@@ -512,6 +512,7 @@ axis_keep_pack #(
     wire    [9:0]                   axis_to_segm_dbg;
     wire    [136:0]                 roce_mac_debug  ;
     wire    [107:0]                 roce_pcie_debug ;
+    wire                            roce_vlan_rx_en ;   // roce_top REG_VLAN_CTRL.RX_EN（core_clk 域准静态）→ u7_rx_filet 过滤使能
     // RoCE：u91 输出先经 roce_top 做 2:1 包仲裁，再到 qdma_to_select_*
     wire                            qdma_to_roce_tvalid;
     wire    [DATA_W-1:0]            qdma_to_roce_tdata ;
@@ -974,6 +975,7 @@ axis_keep_pack #(
         .eth_plen_err_cnt                   (eth_plen_err_cnt         ),
         .eth_fifo_full_err_cnt              (eth_fifo_full_err_cnt    ),
         .link_up0                           (eth_rx_pcs_ready         ),
+        .vlan_rx_en                         (roce_vlan_rx_en          ),
         .mac_rstn                           (mac_clk_rstn[1]          ),
         .axil_rstn                          (axil_clk_rstn[1]         ),
         .pcie_rstn                          (pcie_rstn_rxf         ),
@@ -1403,6 +1405,7 @@ axis_keep_pack #(
         .rx_tempty                          ({rx_to_rcv_tempty[1], rx_to_rcv_tempty[0]}),
         .rx_tuerr                           ({rx_to_rcv_tuerr[1],  rx_to_rcv_tuerr[0] }),
         .rx_tlast                           ({rx_to_rcv_tlast[1],  rx_to_rcv_tlast[0] }),
+        .vlan_rx_en                         (roce_vlan_rx_en    ),
         /* 调试观测（eth_mac_clk / pcie_app_clk 域），位段见 roce/roce_debug.sv。
          * 只观测，不改变任何数据通路信号。 */
         .mac_debug                          (roce_mac_debug     ),

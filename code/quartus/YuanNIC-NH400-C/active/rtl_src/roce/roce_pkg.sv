@@ -71,11 +71,11 @@ package roce_pkg;
     //   [1] ADP 自适应短超时（REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO 存在）
     //   [2] REG_ADP 有 DEC_MODE / INIT_SPAN 两个字段，ADP 开时 retry 总时长按 CX7（≈ retry_cnt × Ttr）
     //   [3] REG_ACK_TMO_MIN 存在（ack timeout 下限）
+    //   [4] VLAN / GID 表（REG_VLAN_CTRL、REG_GID_IP/L2(i)、QPC dw14）
     //   [5] REG_DBG_RX_DROP 与计数器 DBG_RX_DROP 存在（收方向按类型丢 ACK / NAK 的调试开关）
     //   [7] REG_ADP[1] LB_NO_ADP 存在（本机目的 QP 是否走 ADP 短档的运行时开关）
-    //   （[4]、[6] 留给 VLAN）
     localparam logic [19:0] REG_CAPS2      = 20'h00024;
-    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF;
+    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF | 32'h0000_0010;   // [0][1][2][3][5][7] | [4] VLAN
     // RW 请求方 ADP 自适应短超时（roce_req）。CAPS2[1] = 0 的镜像读这里回 0xdeadbeef；CAPS2[2] = 0 的镜像 [31:18] 读 0、写无效。
     // 复位值 0x03310A03 = 对端 CX7（fw 28.39.1002，ADP 默认 profile 0）实测行为+ LB_NO_ADP 开。
     //   [0]     EN        复位 1：开（对齐 CX7 roce_adp_retrans_en 默认 1）；0 = 只按 QP ack_timeout 超时（IBTA C9-141）
@@ -105,6 +105,40 @@ package roce_pkg;
     //                     每接收一个匹配包跳 16 步（相邻两次不相关、不成串）、TYPE = 0 时回到种子：每次从关到开，第 k 个匹配包丢不丢是确定的（可复现）
     //   只看 opcode = Acknowledge 的包（READ 响应不在内）；只丢通过 QP / 状态检查的包。丢掉的计 CNT_DBG_RX_DROP。
     localparam logic [19:0] REG_DBG_RX_DROP = 20'h00034;
+    // 带 VLAN 的 RoCE。CAPS2[4] = 0 的镜像读这些地址回 0xdeadbeef。
+    // RW REG_VLAN_CTRL：[0] RX_EN 收单层 C-tag（0x8100）的 RoCE，复位 1；[1] VID_STRICT 目的 IP 与 VID 须属同一 GID 项（rxe 语义），复位 1；
+    //                   [2] TRUST_PCP 1 = PCP（带 tag 取 PCP、不带为 0；复位，同 ConnectX 出厂）/ 0 = DSCP（TOS[7:5]）；
+    //                   [6:4] CNP_PCP 复位 6（NVIDIA cnp_802p_prio 默认）。复位值 0x67。
+    // RW REG_GID_IP(i) = REG_GID_BASE + 8i（IPv4，字节序同 REG_IPV4）、REG_GID_L2(i) = +4：[11:0] VID、[12] VLAN_EN、[31] VALID；i = 0..15，复位全 0。
+    //    REG_IPV4 仍有效：当作第 16 项（不带 VLAN、非 0 即有效），旧驱动只写它时行为与改前相同。
+    localparam logic [19:0] REG_VLAN_CTRL  = 20'h00030;
+    localparam logic [19:0] REG_GID_BASE   = 20'h00040;   // .. 0x000BC
+    localparam int          GID_NUM        = 16;
+    // GID 表的单项命中——收方向 roce_vlan_rx、环回判本机 roce_loopback、环回准入 roce_req 共用这一份判据，不各写各的。
+    //   表 = GID 表 16 项 + REG_IPV4（第 16 项：不带 VLAN，值非 0 即有效，旧驱动只写它）。
+    //   第 k 项命中 = 目的 IP 与该项相等 && VID 条件：
+    //     VID_STRICT = 1：该项 vlan_en = 1 → 帧带 tag 且 VID 相等；vlan_en = 0 → 帧不带 tag 或 VID 0（priority tag）。
+    //     VID_STRICT = 0：不看 VID。
+    //   「帧带 tag / VID」：收方向取线上的 tag；环回与准入取发送边带 / QPC dw14 的 {vlan_en, vid}（同一帧上线后的样子）。
+    //   用法：配置派生 gid_entry_class（只依赖 CSR，准静态，各模块自己寄存一拍）；数据侧把 IP / VID 比较结果寄存后调 gid_entry_hit。
+    localparam int          GID_NE         = GID_NUM + 1;
+    function automatic logic [GID_NE-1:0] gid_ne_valid(input logic [GID_NUM-1:0] gid_valid, input logic [31:0] legacy_ip);
+        return {(legacy_ip != 32'd0), gid_valid};
+    endfunction
+    function automatic logic [GID_NE-1:0] gid_ne_vlan_en(input logic [GID_NUM-1:0] gid_vlan_en);
+        return {1'b0, gid_vlan_en};
+    endfunction
+    // 单项类别 {u_ok, t_any, t_en, t_noen}：u_ok = 帧不带 tag 时可命中；带 tag 时 t_any 不看 VID、t_en 要 VID 相等、t_noen 要 VID 为 0
+    function automatic logic [3:0] gid_entry_class(input logic valid, input logic vlan_en, input logic vid_strict);
+        return {valid && (!vid_strict || !vlan_en),
+                valid && !vid_strict,
+                valid && vid_strict && vlan_en,
+                valid && vid_strict && !vlan_en};
+    endfunction
+    function automatic logic gid_entry_hit(input logic [3:0] cls, input logic ip_eq, input logic frame_tagged,
+                                           input logic vid_eq, input logic vid_zero);
+        return ip_eq && (frame_tagged ? (cls[2] || (cls[1] && vid_eq) || (cls[0] && vid_zero)) : cls[3]);
+    endfunction
     localparam logic [19:0] REG_CMD_DATA   = 20'h00100; // 16 x 32 bit
     localparam logic [19:0] REG_CMD        = 20'h00140;
     localparam logic [19:0] REG_CMD_STATUS = 20'h00144;
@@ -385,6 +419,14 @@ package roce_pkg;
     // （yuanrdma_hw.h YNRDMA_SQ_DBR_OFFSET）。页内 +0 是 sq_dbr（provider 写 producer），
     // +64 是 sq_arm（硬件空闲时写 epoch）。
     function automatic logic        qpc_sq_dbr_en(input logic [511:0] qp_context); return qp_context[13*32]; endfunction
+    // 带 VLAN 的 RoCE（QPC dw14，原保留、旧驱动写 0 = 不带 tag、优先级 0）：驱动在 modify_qp(AV) 时按源 GID 填——
+    //   [3:0] sgid_index（选源 IP 用）、[6:4] eth_prio = sl & 7、[7] vlan_en、[19:8] vid（rdma_read_gid_l2_fields）。
+    // qpc_vlan_sb = {vlan_en, eth_prio, vid}，就是 tx_job_t.vlan_sb / roce_vlan_tx 的边带格式（CNP 的 PCP 另取 CNP_PCP）。
+    function automatic logic [3:0]  qpc_sgid_index(input logic [511:0] qp_context); return qp_context[14*32 +: 4]; endfunction
+    function automatic logic [2:0]  qpc_eth_prio  (input logic [511:0] qp_context); return qp_context[14*32+4 +: 3]; endfunction
+    function automatic logic [15:0] qpc_vlan_sb   (input logic [511:0] qp_context);
+        return {qp_context[14*32+7], qp_context[14*32+4 +: 3], qp_context[14*32+8 +: 12]};
+    endfunction
     // ibv_mtu 1..5 -> 256..4096 字节
     function automatic logic [12:0] pmtu_bytes (input logic [2:0] mtu_code); return 13'd128 << mtu_code; endfunction
 
@@ -465,7 +507,17 @@ package roce_pkg;
         // rtx=0（首次发送 / 响应方 / CNP）时这两项恒 0，**永不被丢弃**——丢弃判据必须与 rtx 相与。
         logic        rtx;
         logic [RTX_EPOCH_W-1:0] rtx_epoch;
+        // ---- 发送边带 {vlan_en, PCP, VID}（= qpc_vlan_sb；CNP 的 PCP 换成 REG_VLAN_CTRL.CNP_PCP）。
+        // roce_tx 按帧放进帧信息队列、每拍随帧送出，roce_tx_out / pfc_egress / tx_mux / loopback 透传，
+        // roce_vlan_tx 在 loopback 之后按它插 802.1Q tag。vlan_en = 0（旧驱动 dw14 = 0）时帧不变。
+        // 同步义务同上（CNP 赋值、roce_hw.py 的 TX_JOB_FIELDS 末尾、pack_tx_job 默认值）。
+        logic [15:0] vlan_sb;
     } tx_job_t;
+    // roce_tx 送出的整帧边带 = {egress_prio[2:0], vlan_sb[15:0]}，每拍相同。
+    // egress_prio = vlan_en ? PCP : tos[7:5]（发方向不看 trust，同 ConnectX；派发准入 roce_tbl qp_prio 同一规则），在 roce_tx
+    // 入帧信息队列时算好，roce_pfc_egress 直接拿它做 8 选 1 的索引（PRIO_SB_LSB），与原来取帧头 TOS[7:5] 级数相同；不带 tag 时两者逐帧相等。
+    // mac 侧 USERF = {tx_sb, last_bytes[6:0]}：last_bytes [6:0]、vlan_sb [22:7]、egress_prio [25:23]。
+    localparam int TX_SB_W = 19;
 
     function automatic logic [19:0] ip_csum_base(input logic [31:0] dip, input logic [7:0] ttl,
                                                  input logic [31:0] local_ip);

@@ -81,6 +81,9 @@ module roce_top
     input  wire  [13:0]           rx_tempty,
     input  wire  [5:0]            rx_tuerr,
     input  wire  [1:0]            rx_tlast,
+    // REG_VLAN_CTRL.RX_EN（core_clk 域准静态寄存器）给顶层 u7_rx_filet（rx_pkt_rcv_top），
+    // 那边两级同步后作为「单层 C-tag 的 RoCE 不进 QDMA」的使能（与 RoCE 引擎收不收带 tag 的帧同一个开关）
+    output wire                   vlan_rx_en,
     // 调试观测（eth_mac_clk 域，顶层采集；位段见 roce_debug.sv 的 mac_debug 端口）
     //   [7:0]   tx_valid   {gap_to_mac, reg_to_h2l, segm_to_reg, select_to_segm,
     //                       qdma_to_select, qdma_to_regslice, qdma_h2d, 1'b0}
@@ -160,6 +163,7 @@ module roce_top
     (* dont_merge *) reg [LANES-1:0] dp_mac_rst_lane;
     (* dont_merge *) reg dp_mac_rst_demux, dp_mac_rst_mux01, dp_mac_rst_mux23, dp_mac_rst_lmux, dp_mac_rst_mux, dp_mac_rst_dbg;
     (* dont_merge *) reg dp_mac_rst_lb; // 本机环回（与 demux / lane mux 同一级、同拍释放）
+    (* dont_merge *) reg dp_mac_rst_vtx;    // roce_vlan_tx（同一级、同拍释放）
     always @(posedge mac_clk) begin
         dp_mac_rst_lane  <= {LANES{dp_mac_rst_s1}};
         dp_mac_rst_lb    <= dp_mac_rst_s1;
@@ -168,6 +172,7 @@ module roce_top
         dp_mac_rst_mux23 <= dp_mac_rst_s1;
         dp_mac_rst_lmux  <= dp_mac_rst_s1;
         dp_mac_rst_mux   <= dp_mac_rst_s1;
+        dp_mac_rst_vtx   <= dp_mac_rst_s1;
         dp_mac_rst_dbg   <= dp_mac_rst_s1;
     end
     wire dp_pcie_rst_raw = pcie_rst | soft_rst_pcie_sync[1];
@@ -248,6 +253,12 @@ module roce_top
     wire [15:0]  dbg_rx_drop_rate;
     wire [47:0]  local_mac;
     wire [31:0]  local_ip;
+    // VLAN / GID 表（core 域 CSR，rx_front 内两级寄存过到 mac 域）
+    wire         vlan_vid_strict, vlan_trust_pcp;      // vlan_rx_en 是输出端口
+    wire [2:0]   vlan_cnp_pcp;              // CNP 的 PCP（各 lane roce_engine）
+    wire [16*32-1:0] gid_ip;
+    wire [16*12-1:0] gid_vid;
+    wire [15:0]  gid_vlan_en, gid_valid;
     wire         table_request, table_write_enable, table_ack, table_error;
     wire [3:0]   table_select;
     wire [23:0]  table_index;
@@ -320,6 +331,8 @@ module roce_top
         .upstream_wait(csr_wait), .upstream_read_data(csr_read_data), .upstream_read_valid(csr_read_valid), .upstream_response(),
         .upstream_write_response(csr_write_response),
         .ctrl_enable(ctrl_enable), .pfc_gate_enable(pfc_gate_enable), .loopback_enable(loopback_enable), .soft_rst(soft_rst), .local_mac(local_mac), .local_ip(local_ip),
+        .vlan_rx_en(vlan_rx_en), .vlan_vid_strict(vlan_vid_strict), .vlan_trust_pcp(vlan_trust_pcp), .vlan_cnp_pcp(vlan_cnp_pcp),
+        .gid_ip(gid_ip), .gid_vid(gid_vid), .gid_vlan_en(gid_vlan_en), .gid_valid(gid_valid),
         .adp_enable(adp_enable), .adp_min_exp(adp_min_exp), .adp_step(adp_step),
         .adp_dec_mode(adp_dec_mode), .adp_init_span(adp_init_span), .ack_tmo_min(ack_tmo_min),
         .adp_lb_no_adp(adp_lb_no_adp),
@@ -477,6 +490,8 @@ module roce_top
         // 帧序号只跟 MAC 硬复位走（与 rx_path_avst 同一个 mac_rst_n），不并软复位，见 roce_rx_front 文件头
         .mac_seq_rst(mac_rst),
         .config_enable(ctrl_enable), .config_ip(local_ip), .config_mac(local_mac),
+        .config_vlan_rx_en(vlan_rx_en), .config_vid_strict(vlan_vid_strict), .config_trust_pcp(vlan_trust_pcp),
+        .config_gid_ip(gid_ip), .config_gid_vid(gid_vid), .config_gid_vlan_en(gid_vlan_en), .config_gid_valid(gid_valid),
         .rx_valid(rx_tvalid), .rx_data(rx_tdata), .rx_last_bytes(rx_tempty), .rx_error(rx_tuerr),
         .rx_last(rx_tlast),
         .out_valid(rx_frame_valid), .out_ready(rx_frame_ready), .out_data(rx_frame_data), .out_keep(rx_frame_keep), .out_last(rx_frame_last),
@@ -664,7 +679,10 @@ module roce_top
 
     wire [LANES-1:0]          lane_tx_valid, lane_tx_ready, lane_tx_last;
     wire [LANES*DATA_W-1:0]   lane_tx_data;
-    wire [LANES*USERF_W-1:0]  lane_tx_last_bytes;
+    // RoCE 发送链（各 lane → 三级 mux → 环回 → roce_vlan_tx）的 USERF = {整帧边带 TX_SB_W, 末拍字节数 7}，
+    // 与 QDMA 合流的 u_tx_mux 仍是 USERF_W（7）。边带格式见 roce_pkg TX_SB_W。
+    localparam int TXU_W = USERF_W + TX_SB_W;
+    wire [LANES*TXU_W-1:0]    lane_tx_last_bytes;
     wire [LANES*128-1:0]      lane_req_debug_state;
     wire [LANES*7-1:0]        lane_resp_debug_state;
     wire [LANES*10-1:0]       lane_tx_debug_state;
@@ -677,7 +695,7 @@ module roce_top
     generate
         for (lane = 0; lane < LANES; lane = lane + 1) begin : gen_lane
             roce_engine #(
-                .DATA_W(DATA_W), .USERF_W(USERF_W), .CORE_CLOCK_MHZ(CORE_CLOCK_MHZ),
+                .DATA_W(DATA_W), .USERF_W(TXU_W), .CORE_CLOCK_MHZ(CORE_CLOCK_MHZ),
                 .LANES(LANES), .LANE_ID(lane), .RX_DW(RX_DW), .WR_DW(ENGINE_WR_DW)
             ) u_engine (
                 .core_clk(core_clk), .dp_rst(dp_rst_lane[lane]), .pcie_clk(pcie_clk), .dp_pcie_rst(dp_pcie_rst),
@@ -686,6 +704,7 @@ module roce_top
                 .resp_gate(pfc_resp_gate), .pause_mac(pfc_pause_mac), .egress_gate(pfc_egress_gate_mac),
                 .egress_hold(lane_egress_hold[lane]),
                 .cnp_grant(cnp_grant[lane]), .cnp_en(cnp_en), .cnp_np_en(cnp_np_en), .cnp_tos(cnp_tos),
+                .cnp_pcp(vlan_cnp_pcp),
                 .cnp_becn(cnp_becn), .cnp_fecn(cnp_fecn),
                 .cnp_request(cnp_request[lane]),
                 .event_ecn_marked(lane_event[EV_ECN_MARK][lane]),
@@ -728,7 +747,7 @@ module roce_top
                 .cq_dma_write_valid(cq_dma_write_valid && (cq_dma_lane == LANE_W'(lane))),
                 .cq_dma_write_ready(lane_cq_dma_write_ready[lane]), .cq_dma_write_data(cq_dma_data),
                 .tx_valid(lane_tx_valid[lane]), .tx_ready(lane_tx_ready[lane]),
-                .tx_data(lane_tx_data[lane*DATA_W +: DATA_W]), .tx_last_bytes(lane_tx_last_bytes[lane*USERF_W +: USERF_W]),
+                .tx_data(lane_tx_data[lane*DATA_W +: DATA_W]), .tx_last_bytes(lane_tx_last_bytes[lane*TXU_W +: TXU_W]),
                 .tx_last(lane_tx_last[lane]),
                 .event_tx_packet(lane_event[EV_TX_PACKET][lane]), .event_rx_packet(lane_event[EV_RX_PACKET][lane]),
                 .event_duplicate(lane_event[EV_DUPLICATE][lane]), .event_sequence_error(lane_event[EV_SEQ_ERR][lane]),
@@ -772,18 +791,18 @@ module roce_top
     //      所以级联不改变公平性。反压逐级回填，任一级没接回去整条 TX 都会挂死。
     wire               pair01_tx_valid, pair01_tx_ready, pair01_tx_last;
     wire [DATA_W-1:0]  pair01_tx_data;
-    wire [USERF_W-1:0] pair01_tx_last_bytes;
+    wire [TXU_W-1:0]   pair01_tx_last_bytes;
     wire               pair23_tx_valid, pair23_tx_ready, pair23_tx_last;
     wire [DATA_W-1:0]  pair23_tx_data;
-    wire [USERF_W-1:0] pair23_tx_last_bytes;
+    wire [TXU_W-1:0]   pair23_tx_last_bytes;
     wire [2:0]         pair01_mux_debug, pair23_mux_debug;
     wire [15:0]        pair01_mux_aborts, pair23_mux_aborts;
 
     // 第一级左：lane0 / lane1
-    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_tx_mux_01 (
+    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(TXU_W)) u_tx_mux_01 (
         .clk(mac_clk), .rst_n(~dp_mac_rst_mux01),
         .in_valid(lane_tx_valid[1:0]), .in_data(lane_tx_data[2*DATA_W-1:0]),
-        .in_last_bytes(lane_tx_last_bytes[2*USERF_W-1:0]),
+        .in_last_bytes(lane_tx_last_bytes[2*TXU_W-1:0]),
         .in_last(lane_tx_last[1:0]), .in_ready(lane_tx_ready[1:0]),
         .out_valid(pair01_tx_valid), .out_data(pair01_tx_data), .out_last_bytes(pair01_tx_last_bytes),
         .out_last(pair01_tx_last), .out_ready(pair01_tx_ready),
@@ -792,10 +811,10 @@ module roce_top
     );
 
     // 第一级右：lane2 / lane3
-    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_tx_mux_23 (
+    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(TXU_W)) u_tx_mux_23 (
         .clk(mac_clk), .rst_n(~dp_mac_rst_mux23),
         .in_valid(lane_tx_valid[3:2]), .in_data(lane_tx_data[4*DATA_W-1:2*DATA_W]),
-        .in_last_bytes(lane_tx_last_bytes[4*USERF_W-1:2*USERF_W]),
+        .in_last_bytes(lane_tx_last_bytes[4*TXU_W-1:2*TXU_W]),
         .in_last(lane_tx_last[3:2]), .in_ready(lane_tx_ready[3:2]),
         .out_valid(pair23_tx_valid), .out_data(pair23_tx_data), .out_last_bytes(pair23_tx_last_bytes),
         .out_last(pair23_tx_last), .out_ready(pair23_tx_ready),
@@ -806,11 +825,11 @@ module roce_top
     // 第二级：两棵子树 2:1 → lanes 流
     wire               lanes_tx_valid, lanes_tx_ready, lanes_tx_last;
     wire [DATA_W-1:0]  lanes_tx_data;
-    wire [USERF_W-1:0] lanes_tx_last_bytes;
+    wire [TXU_W-1:0]   lanes_tx_last_bytes;
     wire [2:0]         lane_mux_debug_state;
     // 第二级输入侧开 IN_SKID（两级 mux 之间的 valid / ready 环，B0138 mac_clk 最差 +0.000，见 roce_tx_mux.sv）。
     // RoCE 发送多 1 个 mac_clk 拍；第一级与 u_tx_mux（与 QDMA 合流）不变。
-    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W), .IN_SKID(1'b1)) u_lane_tx_mux (
+    roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(TXU_W), .IN_SKID(1'b1)) u_lane_tx_mux (
         .clk(mac_clk), .rst_n(~dp_mac_rst_lmux),
         .in_valid({pair23_tx_valid, pair01_tx_valid}),
         .in_data({pair23_tx_data, pair01_tx_data}),
@@ -828,12 +847,15 @@ module roce_top
     // 在 rx_front 与 demux 之间按帧轮询合流；其余帧照常去 u_tx_mux。判断与合流都打拍，详见 roce_loopback.sv。
     wire               wire_tx_valid, wire_tx_ready, wire_tx_last;
     wire [DATA_W-1:0]  wire_tx_data;
-    wire [USERF_W-1:0] wire_tx_last_bytes;
+    wire [TXU_W-1:0]   wire_tx_last_bytes;
     wire [31:0]        counter_lb_frames, counter_lb_drop, counter_lb_rx;
-    roce_loopback #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_loopback (
+    roce_loopback #(.DATA_W(DATA_W), .USERF_W(TXU_W)) u_loopback (
         .mac_clk(mac_clk), .mac_rst(dp_mac_rst_lb), .core_clk(core_clk),
         .config_enable(ctrl_enable), .config_lb_enable(loopback_enable),
         .config_ip(local_ip), .config_mac(local_mac),
+        // 本机判据与 roce_vlan_rx 同一张 GID 表、同一个 VID_STRICT（core 域，u_loopback 自己两级同步）
+        .config_vid_strict(vlan_vid_strict), .config_gid_ip(gid_ip), .config_gid_vid(gid_vid),
+        .config_gid_vlan_en(gid_vlan_en), .config_gid_valid(gid_valid),
         .tx_in_valid(lanes_tx_valid), .tx_in_ready(lanes_tx_ready), .tx_in_data(lanes_tx_data),
         .tx_in_last_bytes(lanes_tx_last_bytes), .tx_in_last(lanes_tx_last),
         .tx_out_valid(wire_tx_valid), .tx_out_ready(wire_tx_ready), .tx_out_data(wire_tx_data),
@@ -846,13 +868,29 @@ module roce_top
         .counter_lb_frames(counter_lb_frames), .counter_lb_drop(counter_lb_drop), .counter_lb_rx(counter_lb_rx)
     );
 
+    // ------------------------------------------------------------ 插 802.1Q tag
+    // 环回之后（环回帧不带 tag）、与 QDMA 合流之前；边带 {vlan_en, PCP, VID} = USERF[22:7]，vlan_en = 0 原样通过。
+    // ICRC 已在 roce_tx_out 算完（ICRC 不含 L2）；出口 PFC 门控已在各 lane 的 pfc_egress 按 egress_prio 做完。
+    wire               vtx_valid, vtx_ready, vtx_last;
+    wire [DATA_W-1:0]  vtx_data;
+    wire [USERF_W-1:0] vtx_last_bytes;
+    roce_vlan_tx #(.DATA_W(DATA_W), .LB_W(USERF_W), .SB_W(16)) u_vlan_tx (
+        .clk(mac_clk), .rst(dp_mac_rst_vtx),
+        .s_valid(wire_tx_valid), .s_ready(wire_tx_ready), .s_data(wire_tx_data),
+        .s_last_bytes(wire_tx_last_bytes[USERF_W-1:0]), .s_last(wire_tx_last),
+        .s_sb(wire_tx_last_bytes[USERF_W +: 16]),
+        .m_valid(vtx_valid), .m_ready(vtx_ready), .m_data(vtx_data),
+        .m_last_bytes(vtx_last_bytes), .m_last(vtx_last),
+        .extra_beat()
+    );
+
     roce_tx_mux #(.DATA_W(DATA_W), .USERF_W(USERF_W)) u_tx_mux (
         .clk(mac_clk), .rst_n(~dp_mac_rst_mux),
-        .in_valid({wire_tx_valid, qdma_tvalid}),
-        .in_data({wire_tx_data, qdma_tdata}),
-        .in_last_bytes({wire_tx_last_bytes, qdma_tusef}),
-        .in_last({wire_tx_last, qdma_tlast}),
-        .in_ready({wire_tx_ready, qdma_tready}),
+        .in_valid({vtx_valid, qdma_tvalid}),
+        .in_data({vtx_data, qdma_tdata}),
+        .in_last_bytes({vtx_last_bytes, qdma_tusef}),
+        .in_last({vtx_last, qdma_tlast}),
+        .in_ready({vtx_ready, qdma_tready}),
         .out_valid(tx_tvalid), .out_data(tx_tdata), .out_last_bytes(tx_tusef), .out_last(tx_tlast),
         .out_ready(tx_tready),
         .debug_state(qdma_merge_debug),

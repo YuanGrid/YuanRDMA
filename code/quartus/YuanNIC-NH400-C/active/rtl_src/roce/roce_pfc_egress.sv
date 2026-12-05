@@ -21,7 +21,8 @@
 `timescale 1ns/1ps
 module roce_pfc_egress #(
     parameter int DATA_W  = 1024,
-    parameter int USERF_W = 7
+    parameter int USERF_W = 7,
+    parameter int PRIO_SB_LSB = -1            // ≥ 0 时出口优先级取 s_last_bytes[PRIO_SB_LSB +: 3]，否则取 TOS[7:5]
 )(
     input  wire                 clk,          // mac_clk
     input  wire                 rst,
@@ -53,7 +54,16 @@ module roce_pfc_egress #(
     end
 
     reg  in_packet;                                     // 已放行当前帧的首拍
-    wire [2:0] head_prio = s_data[15*8 + 5 +: 3];       // IPv4 TOS[7:5]（以太网头 14 B 后第 2 字节）
+    // PRIO_SB_LSB ≥ 0 时优先级取 s_last_bytes 里 roce_tx 算好的 egress_prio（vlan_en ? PCP : TOS[7:5]，
+    // 见 roce_pkg TX_SB_W），否则取帧头 IPv4 TOS[7:5]（以太网头 14 B 后第 2 字节）。两种都是寄存器位直接做 8 选 1 索引。
+    wire [2:0] head_prio;
+    generate
+        if (PRIO_SB_LSB >= 0) begin : g_prio_sb
+            assign head_prio = s_last_bytes[PRIO_SB_LSB +: 3];
+        end else begin : g_prio_tos
+            assign head_prio = s_data[15*8 + 5 +: 3];
+        end
+    endgenerate
     // CNP 旁路（B6435）：CNP 是拥塞的**解除**信号，被出口门控挡住就成死锁——
     // 对端在 CNP 自己的优先级（默认 DSCP 48 → prio6）上按住 PFC 或 802.3x 时，
     // 本端 CNP 永远出不去，对端收不到降速信号、PFC 也不会撤，正反馈锁死。

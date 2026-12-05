@@ -98,6 +98,7 @@
 #define   YNRDMA_CAPS2_ADP         (1u << 1) /* 请求方 ADP 自适应短超时：REG_ADP 与计数器 ADP_RETX / ADP_RETX_TO */
 #define   YNRDMA_CAPS2_ADP_DEC     (1u << 2) /* REG_ADP 有 DEC_MODE / INIT_SPAN；ADP 开时 retry 总时长 ≈ retry_cnt × Ttr；ADP_RETX_TO 恒 0 */
 #define   YNRDMA_CAPS2_ACK_TMO_MIN (1u << 3) /* REG_ACK_TMO_MIN（ack timeout 下限）存在 */
+#define   YNRDMA_CAPS2_VLAN        (1u << 4) /* 带 VLAN 的 RoCE：REG_VLAN_CTRL、REG_GID_IP/L2(i) */
 #define   YNRDMA_CAPS2_DBG_RX_DROP (1u << 5) /* REG_DBG_RX_DROP（收方向按类型丢 ACK / NAK 的调试开关）与计数器 DBG_RX_DROP 存在 */
 #define   YNRDMA_CAPS2_LB_NO_ADP   (1u << 7) /* REG_ADP[1] LB_NO_ADP 存在（本机目的 QP 是否走 ADP 短档的运行时开关） */
 #define   YNRDMA_CAPS2_ABSENT      0xdeadbeefu
@@ -142,6 +143,25 @@
 #define   YNRDMA_DBG_DROP_RATE_SHIFT 16                /* [31:16] 每个匹配包按 RATE / 65535 的概率丢；0 = 不丢。伪随机序列按匹配包
                                                        * 走步、关（[2:0] = 0）时回种子：每次从关到开，丢包序列相同 */
 #define   YNRDMA_DBG_DROP_RATE_MASK  (0xffffu << 16)
+
+/* RW 带 VLAN tag 的 RoCE（CAPS2[4] = 1 时存在；没有的镜像读回 0xdeadbeef、写无效）。
+ * 收：单层 802.1Q（TPID 0x8100）的 RoCE 帧在 ICRC 校验前剥掉 tag；目的 IP（+ VID）须命中 GID 表某一项或 REG_IPV4。
+ * REG_IPV4 当作第 16 项（不带 VLAN，非 0 即有效），只写它的旧驱动行为不变。复位值 0x00000067。 */
+#define YNRDMA_REG_VLAN_CTRL     0x0030
+#define   YNRDMA_VLAN_RX_EN        (1u << 0)            /* 复位 1：收单层 C-tag 的 RoCE */
+#define   YNRDMA_VLAN_VID_STRICT   (1u << 1)            /* 复位 1：目的 IP 与 VID 须属同一项（VLAN 项要求带 tag 且 VID 相等，
+                                                 * 非 VLAN 项要求不带 tag 或 VID 0）；0 = 只看 IP */
+#define   YNRDMA_VLAN_TRUST_PCP    (1u << 2)            /* 复位 1 = trust PCP（PFC 优先级带 tag 取 PCP，不带为 0；同 ConnectX 出厂）；
+                                                 * 0 = trust DSCP（取 TOS[7:5]，相当于 mlnx_qos --trust dscp） */
+#define   YNRDMA_VLAN_CNP_PCP_SHIFT 4                   /* [6:4] CNP 的 PCP，复位 6（发送侧） */
+#define   YNRDMA_VLAN_CNP_PCP_MASK (0x7u << 4)
+/* GID 表 16 项，下标与内核 GID 表 index 相同（add_gid / del_gid 的 attr->index）；复位全 0（无效）。 */
+#define YNRDMA_GID_NUM           16
+#define YNRDMA_REG_GID_IP(i)     (0x0040 + 8 * (i))    /* IPv4，字节序同 YNRDMA_REG_IPV4 */
+#define YNRDMA_REG_GID_L2(i)     (0x0044 + 8 * (i))
+#define   YNRDMA_GID_VID_MASK      0xfffu               /* [11:0] VID */
+#define   YNRDMA_GID_VLAN_EN       (1u << 12)
+#define   YNRDMA_GID_VALID         (1u << 31)
 
 /* 表写口：先写 CMD_DATA[0..15]，再写 CMD；读回时 CMD_DATA 返回表项 */
 #define YNRDMA_REG_CMD_DATA(i)   (0x0100 + 4 * (i))  /* i = 0..15，共 64 B */
@@ -233,9 +253,23 @@ struct ynrdma_qpc {
 	__u32 dw12;         /* [3:0]log2 sq_depth [7:4]log2 rq_depth [11:8]max_rd_atomic(对端)
 			     * [15:12]max_dest_rd_atomic(本端) [31:16]pd */
 	__u32 dw13;         /* [0]sq_dbr_en（YNRDMA_QPC_SQ_DBR_EN，SQ doorbell record，见下方）[31:1]保留写 0 */
-	__u32 rsvd[2];
+	__u32 dw14;         /* VLAN / 源 GID（YNRDMA_CAPS2_VLAN）：[3:0]sgid_index [6:4]eth_prio [7]vlan_en [19:8]vid
+			     * [31:20]保留写 0。0 = 不带 tag（旧驱动行为，发方向优先级取 TOS[7:5]）。见下方 YNRDMA_QPC_DW14_* */
+	__u32 rsvd;
 };
 #define YNRDMA_QPC_SQ_DBR_EN     (1u << 0)
+/* QPC dw14（roce_pkg.sv qpc_sgid_index / qpc_eth_prio / qpc_vlan_sb）：modify_qp(AV) 时按源 GID 填。
+ *   eth_prio = sl & 7（IBTA A16.8.1：RoCE 的 SL 0..7 直接是以太网优先级；sl > 7 应在驱动里拒绝）；
+ *   vlan_en / vid 取 sgid 所在 netdev 的 VLAN（rdma_read_gid_l2_fields 给出 vlan_id < 0x1000 时 vlan_en = 1）。
+ * 发送：req / resp / CNP 按 {vlan_en, eth_prio, vid} 在帧上插单层 802.1Q tag（CNP 的 PCP 取 REG_VLAN_CTRL.CNP_PCP）；
+ * 发方向优先级（PFC 派发准入与出口门控）：vlan_en = 1 取 eth_prio（= 帧上的 PCP），否则取 TOS[7:5]；与 TRUST_PCP 无关
+ * （trust 只管收方向分类，同 ConnectX）。CAPS2[4] = 0 的镜像忽略 dw14。 */
+#define YNRDMA_QPC_DW14_SGID_MASK    0x0000000fu
+#define YNRDMA_QPC_DW14_PRIO_SHIFT   4
+#define YNRDMA_QPC_DW14_PRIO_MASK    0x00000070u
+#define YNRDMA_QPC_DW14_VLAN_EN      (1u << 7)
+#define YNRDMA_QPC_DW14_VID_SHIFT    8
+#define YNRDMA_QPC_DW14_VID_MASK     0x000fff00u
 
 /* ---------------- SQ doorbell record（YNRDMA_CAPS2_SQ_DBR，QPC dw13[0]=1 时生效） ----------------
  * 目的：硬件忙时 provider 不敲 MMIO 门铃（每次约 150 ns，单线程小消息发包率的墙）。

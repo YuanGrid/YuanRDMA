@@ -26,6 +26,9 @@ module rx_mux_nto1 #(
     output  wire    [RCV_NUM*32-1:0]        eth_fifo_full_err_cnt,
     // RoCEv2 数据面帧不进 QDMA：使能（s_clk 域，调用方已同步，准静态）与每路被挡帧数（s_clk 域计数器）
     input   wire                            roce_filt_en,
+    // 单层 C-tag（0x8100）的 RoCE 数据帧也不进 QDMA：使能 = roce_filt_en & REG_VLAN_CTRL.RX_EN
+    // （调用方两级同步、相与后寄存，准静态；不接 = 0 = 只挡不带 tag 的，即原来的行为）。计数并进 roce_filt_cnt。
+    input   wire                            roce_vfilt_en,
     output  wire    [RCV_NUM*32-1:0]        roce_filt_cnt,
     // MAC Control 帧（EtherType 0x8808：802.3x PAUSE / PFC 等）不进 QDMA：使能（s_clk 域，已同步）与每路被挡帧数
     input   wire                            mc_filt_en,
@@ -47,6 +50,8 @@ module rx_mux_nto1 #(
     reg     [3:0]                           a_user[RCV_NUM-1:0];
     reg     [RF_NM-1:0]                     a_pm[RCV_NUM-1:0];          // 全 1 = IPv4/IHL5/非分片/UDP/dport 4791 且过滤使能
     reg     [RF_NQ-1:0]                     a_pq[RCV_NUM-1:0];          // 全 1 = BTH dest QP == 1
+    localparam int                          RF_NT = 3;                  // 带 tag 的 RoCE：13 + 4 段比较在 A 级先与成 3 组
+    reg     [RF_NT-1:0]                     a_pt[RCV_NUM-1:0];          // 全 1 = 单层 C-tag + IPv4/IHL5/非分片/UDP/dport 4791 + dest QP != 1，且使能
     localparam int                          RF_NP = 3; // EtherType 0x8808：16 位切 3 段（6 / 6 / 4 + 使能）
     reg     [RF_NP-1:0]                     a_pp[RCV_NUM-1:0];          // 全 1 = MAC Control 帧且 MAC Control 过滤使能
     localparam int                          RF_NV = 10; // 带 tag 的 0x8808：字节 12..13 / 16..17 / 20..21 三个字段切 10 段
@@ -147,6 +152,10 @@ module rx_mux_nto1 #(
     //   protocol 17（23）、UDP dport 4791（36..37）；BTH dest QP（47..49）== 1 则豁免
     localparam [61:0] RF_MC = {16'hB712, 8'h11, 8'h00, 6'h00, 8'h45, 16'h0008};
     localparam [23:0] RF_QC = 24'h010000;
+    // 单层 C-tag 的 RoCE：字节 12..13 = 0x8100（[12*8 +: 16] 里是 16'h0081），其余字段整体后移 4 字节：
+    //   EtherType 0x0800（16..17）、版本 / IHL 0x45（18）、MF + offset[12:8]（24 低 6 位）与 offset[7:0]（25）全 0、
+    //   protocol 17（27）、UDP dport 4791（40..41）；BTH dest QP（51..53）== 1 豁免（同 RF_QC）
+    localparam [77:0] RT_MC = {16'hB712, 8'h11, 8'h00, 6'h00, 8'h45, 16'h0008, 16'h0081};
     // EtherType 0x8808（字节 12 = 0x88、13 = 0x08，在 [12*8 +: 16] 里是 16'h0888）
     localparam [15:0] RF_PC = 16'h0888;
     // 带 tag 的 0x8808。三个 16 位字段（[b*8 +: 16] 里低字节是线上先到的字节 b）：
@@ -189,6 +198,23 @@ module rx_mux_nto1 #(
             for(genvar k=0 ; k<RF_NQ ; k=k+1)begin : g_pq
                 assign pq_n[k] = (rf_qv[6*k +: 6] == RF_QC[6*k +: 6]);
             end
+            // 带单层 C-tag 的 RoCE（roce_vlan_rx 剥 tag 后引擎收，这里同样挡）：78 位头部切 13 段、dest QP 24 位切 4 段，
+            // 每段 6 位常数比较 1 级 LUT；第 2 级在 A 级内就与成 3 组寄存进 a_pt——[0] = 段 0..5、[1] = 段 6..11、
+            // [2] = 段 12 & 使能 & ~(QP 4 段全等)（6 输入）。A 级因此是 2 级 LUT：输入 s_axis_rx_tdata 是 rx_path_avst 里
+            // data_concat 的输出寄存器（m_axis_tdata，中间只有连线），不是组合逻辑。B 级的 rf_drop / rf_blk 仍是 2 级（见下方说明）。
+            // 0x88A8、0x9100、双层、带 tag 的 IPv6 / 分片 / 带选项不认（引擎也不收），照常进 QDMA。
+            wire [77:0]       rt_mv = {in_d[40*8 +: 16], in_d[27*8 +: 8], in_d[25*8 +: 8], in_d[24*8 +: 6],
+                                       in_d[18*8 +: 8], in_d[16*8 +: 16], in_d[12*8 +: 16]};
+            wire [23:0]       rt_qv = in_d[51*8 +: 24];
+            wire [12:0]       pt_s;
+            wire [RF_NQ-1:0]  pt_q;
+            for(genvar k=0 ; k<13 ; k=k+1)begin : g_pt
+                assign pt_s[k] = (rt_mv[6*k +: 6] == RT_MC[6*k +: 6]);
+            end
+            for(genvar k=0 ; k<RF_NQ ; k=k+1)begin : g_ptq
+                assign pt_q[k] = (rt_qv[6*k +: 6] == RF_QC[6*k +: 6]);
+            end
+            wire [RF_NT-1:0]  pt_n = {pt_s[12] & roce_vfilt_en & ~(&pt_q), &pt_s[11:6], &pt_s[5:0]};
             // MAC Control：EtherType 16 位切 6 / 6 / 4 位三段常数比较，末段并入使能（5 输入），各 1 级 LUT，寄存进 a_pp。
             // 这里只看字节 12..13（不带 tag 的 0x8808）：802.3 Annex 31B 的 MAC Control 帧不带 VLAN，MAC 也只按这个位置认 pause。
             // 带 tag 的 0x8808（MAC 不认、主机也没人收）由下面的 a_pv 另判。
@@ -221,12 +247,16 @@ module rx_mux_nto1 #(
             always @(posedge s_clk ) begin
                 a_pm[i] <= pm_n;
                 a_pq[i] <= pq_n;
+                a_pt[i] <= pt_n;
                 a_pp[i] <= pp_n;
                 a_pv[i] <= pv_n;
             end
             // B 级用的两个 5 输入与 / 或（各 1 级 LUT），见下方 rf_mc / rf_blk
             wire              rv_x1 = (&a_pv[i][2:0]) & a_pv[i][3] & a_pv[i][4];
             wire              rv_x2 = a_pv[i][5] | (a_pv[i][6] & (&a_pv[i][9:7]));
+            // 带 tag 的 RoCE（&a_pt，3 输入）与 MAC Control（&a_pp，3 输入）先合成一个 6 输入 LUT rf_x
+            wire              rt_hit = &a_pt[i];
+            wire              rf_x   = (&a_pp[i]) | rt_hit;
 
             always @(posedge s_clk ) begin
                 s_axis_fifo_valid[i] <= a_valid[i];
@@ -261,7 +291,7 @@ module rx_mux_nto1 #(
             // 判据（与驱动 fgsi_classify 的头部口径一致，只看固定偏移、不看 MAC / IP 地址）：
             //   EtherType 0x0800、IPv4 版本 / IHL = 0x45、protocol 17、非分片（MF = 0 且 offset = 0）、
             //   UDP dport 4791、BTH dest QP != 1。dest QP = 1（GSI：CM MAD，驱动软件 GSI 收）照常进 QDMA；
-            //   VLAN / IPv6 / 带选项 / 分片的帧引擎本来就不收，也照常进 QDMA。
+            //   VLAN / IPv6 / 带选项 / 分片的帧引擎本来就不收，也照常进 QDMA（单层 C-tag 的 RoCE 引擎收，这里也挡，见下）。
             // 时序（mac_clk，最薄 +0.020）按级寄存：
             //   输入 → a_pm / a_pq：每段 6 位常数比较（末段 2 位 + 使能），1 级 LUT；
             //   A 级 → rf_drop：g0 = &a_pm[5:0]、g1 = &a_pm[10:6]、g2 = ~&a_pq（各 1 个 LUT），
@@ -284,6 +314,10 @@ module rx_mux_nto1 #(
             //   rf_mc  ← &a_pp | (rv_x1 & rv_x2)：第 1 级 &a_pp、rv_x1、rv_x2（各 ≤ 5 输入），第 2 级 3 输入或，2 级；
             //   rf_blk ← g0 & g1 & g2 | &a_pp | (rv_x1 & rv_x2)：第 1 级 6 个 LUT，第 2 级 6 输入，仍是 2 级（不带 tag 时是 4 输入 2 级）。
             //   保持（帧首拍装、保持到下一帧首拍）走寄存器使能；drop_eff 的输入不变。
+            // 带单层 C-tag 的 RoCE 并进 rf_drop / rf_blk（同一个 RoCE 计数、同一条丢弃路径）：
+            //   rf_drop ← g0 & g1 & g2 | rt_hit：第 1 级 g0 / g1 / g2 / rt_hit（3 输入与），第 2 级 4 输入；
+            //   rf_blk  ← g0 & g1 & g2 | rf_x | (rv_x1 & rv_x2)：第 2 级 g0 / g1 / g2 / rf_x / rv_x1 / rv_x2 = 6 输入，仍是 2 级；
+            //   rf_mc 不变。rf_blk ≡ rf_drop | rf_mc 仍成立（下面的仿真断言照旧）。
             always @(posedge s_clk ) begin
                 if(!rst_n) begin
                     rf_in_frame[i] <= 1'b0;
@@ -293,9 +327,9 @@ module rx_mux_nto1 #(
                 end else if(a_valid[i]) begin
                     rf_in_frame[i] <= !a_last[i];
                     if(!rf_in_frame[i]) begin
-                        rf_drop[i] <= (&a_pm[i]) & ~(&a_pq[i]);
+                        rf_drop[i] <= ((&a_pm[i]) & ~(&a_pq[i])) | rt_hit;
                         rf_mc[i]   <= (&a_pp[i]) | (rv_x1 & rv_x2);
-                        rf_blk[i]  <= ((&a_pm[i]) & ~(&a_pq[i])) | (&a_pp[i]) | (rv_x1 & rv_x2);
+                        rf_blk[i]  <= ((&a_pm[i]) & ~(&a_pq[i])) | rf_x | (rv_x1 & rv_x2);
                     end
                 end
             end

@@ -39,6 +39,15 @@ module roce_rx_front #(
     input  wire              config_enable,
     input  wire  [31:0]      config_ip,
     input  wire  [47:0]      config_mac,
+    // VLAN 与 GID 表（clk 域，准静态；REG_VLAN_CTRL / REG_GID_*）。目的 IP 的匹配挪到每路的 roce_vlan_rx 里做，
+    // config_ip（REG_IPV4）作为第 16 项（不带 VLAN）一起比，旧驱动只写它时行为与改前相同。
+    input  wire              config_vlan_rx_en,
+    input  wire              config_vid_strict,
+    input  wire              config_trust_pcp,
+    input  wire  [16*32-1:0] config_gid_ip,
+    input  wire  [16*12-1:0] config_gid_vid,
+    input  wire  [15:0]      config_gid_vlan_en,
+    input  wire  [15:0]      config_gid_valid,
     // 两路输入（mac_clk 域）
     input  wire  [1:0]       rx_valid,
     input  wire  [2047:0]    rx_data,
@@ -94,6 +103,24 @@ module roce_rx_front #(
     wire        mac_enable  = config_sync2[80];
     wire [31:0] mac_local_ip  = config_sync2[79:48];
     wire [47:0] mac_local_mac = config_sync2[47:0];
+    // VLAN / GID 表同样两级寄存过域（准静态）
+    localparam int VCFG_W = 3 + 16*32 + 16*12 + 16 + 16;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    reg [VCFG_W-1:0] vcfg_sync1, vcfg_sync2;
+    always @(posedge mac_clk) begin
+        vcfg_sync1 <= {config_vlan_rx_en, config_vid_strict, config_trust_pcp,
+                       config_gid_ip, config_gid_vid, config_gid_vlan_en, config_gid_valid};
+        vcfg_sync2 <= vcfg_sync1;
+    end
+    wire             mac_vlan_rx_en   = vcfg_sync2[VCFG_W-1];
+    wire             mac_vid_strict   = vcfg_sync2[VCFG_W-2];
+    wire             mac_trust_pcp    = vcfg_sync2[VCFG_W-3];
+    wire [16*32-1:0] mac_gid_ip       = vcfg_sync2[16*12+32 +: 16*32];
+    wire [16*12-1:0] mac_gid_vid      = vcfg_sync2[32 +: 16*12];
+    wire [15:0]      mac_gid_vlan_en  = vcfg_sync2[16 +: 16];
+    wire [15:0]      mac_gid_valid    = vcfg_sync2[0 +: 16];
+    wire [1:0]       vlan_busy;
+    wire [1:0]       vlan_out_valid;
 
     wire [1:0]    frame_valid, frame_ready, frame_last;
     wire [2047:0] frame_data;
@@ -161,18 +188,41 @@ module roce_rx_front #(
     genvar lane;
     generate
         for (lane = 0; lane < 2; lane = lane + 1) begin : gen_lane
+            // ---------------- 单层 802.1Q 剥 tag + 本机地址匹配（见 roce_vlan_rx.sv 文件头）。
+            // 后面的判据、帧长预留、ICRC、staging 看到的都是剥过 tag 的帧；目的 IP 比较换成 v_gid_hit，
+            // 优先级换成 v_prio（trust 已在里面选好）。复位只接 mac_seq_rst（不丢帧、不拆帧，帧序号才不失步）。
+            wire          v_valid, v_last, v_gid_hit, v_tagged;
+            wire [1023:0] v_data;
+            wire [6:0]    v_last_bytes;
+            wire [2:0]    v_error, v_prio;
+            roce_vlan_rx #(.GID_N(16)) u_vlan_rx (
+                .clk(mac_clk), .rst(mac_seq_rst),
+                .cfg_rx_en(mac_vlan_rx_en), .cfg_vid_strict(mac_vid_strict), .cfg_trust_pcp(mac_trust_pcp),
+                .cfg_gid_ip(mac_gid_ip), .cfg_gid_vid(mac_gid_vid), .cfg_gid_vlan_en(mac_gid_vlan_en),
+                .cfg_gid_valid(mac_gid_valid), .cfg_legacy_ip(mac_local_ip),
+                .in_valid(rx_valid[lane]), .in_data(rx_data[lane*1024 +: 1024]), .in_last_bytes(rx_last_bytes[lane*7 +: 7]),
+                .in_error(rx_error[lane*3 +: 3]), .in_last(rx_last[lane]),
+                .out_valid(v_valid), .out_data(v_data), .out_last_bytes(v_last_bytes), .out_error(v_error), .out_last(v_last),
+                .out_gid_hit(v_gid_hit), .out_prio(v_prio), .out_tagged(v_tagged), .busy(vlan_busy[lane])
+            );
+            assign vlan_out_valid[lane] = v_valid;
+
             // ---------------- stage 0：寄存输入
             reg          stage0_valid, stage0_last;
             reg [1023:0] stage0_data;
             reg [6:0]    stage0_length;
             reg [2:0]    stage0_error;
+            reg          stage0_gid_hit;
+            reg [2:0]    stage0_prio;
             reg          in_packet;
             always @(posedge mac_clk) begin
-                stage0_valid <= rx_valid[lane];
-                stage0_last <= rx_last[lane];
-                stage0_data <= rx_data[lane*1024 +: 1024];
-                stage0_length <= rx_last_bytes[lane*7 +: 7];
-                stage0_error <= rx_error[lane*3 +: 3];
+                stage0_valid <= v_valid;
+                stage0_last <= v_last;
+                stage0_data <= v_data;
+                stage0_length <= v_last_bytes;
+                stage0_error <= v_error;
+                stage0_gid_hit <= v_gid_hit;
+                stage0_prio <= v_prio;
                 if (mac_rst)    in_packet <= 1'b0;
                 else if (stage0_valid) in_packet <= !stage0_last;
             end
@@ -183,7 +233,7 @@ module roce_rx_front #(
                            (stage0_data[12*8 +: 16]  == 16'h0008) &&     // EtherType 0x0800
                            (stage0_data[14*8 +: 8]   == 8'h45) &&        // IPv4, IHL=5
                            (stage0_data[23*8 +: 8]   == 8'h11) &&        // UDP
-                           (stage0_data[30*8 +: 32]  == mac_local_ip) &&
+                           stage0_gid_hit &&                             // 目的 IP（+ VID）命中本机 GID 表 / REG_IPV4
                            (stage0_data[36*8 +: 16]  == 16'hB712);       // dport 4791
 
             // ---------------- staging FIFO 占用（按 push/pop 精确计数；SOP 时要能放下一整帧）
@@ -194,7 +244,7 @@ module roce_rx_front #(
             // 结果随 stage0_data 同拍寄存（stage0_reserve / stage0_beat_limit），值与改前逐拍相同、不加拍。
             // B0133 tx_clkout 最差 −0.016 / −0.002 就是这条链：data_concat 输出 → stage0 → 本段算术 → 与占用比较 →
             // drop_event → 计数器，retimer 报 Insufficient Registers，把 stage0 与 drop_event 都挪进了算术中间。
-            wire [15:0] in_ip_total_length  = {rx_data[lane*1024 + 16*8 +: 8], rx_data[lane*1024 + 17*8 +: 8]};
+            wire [15:0] in_ip_total_length  = {v_data[16*8 +: 8], v_data[17*8 +: 8]};
             wire [16:0] in_frame_bytes      = {1'b0, in_ip_total_length} + 17'd14;
             // 拍数 = ceil(frame_bytes / 128)，夹在 [1, MAX_BEATS]
             wire [9:0]  in_frame_beats_raw  = 10'((in_frame_bytes + 17'd127) >> 7);
@@ -242,7 +292,9 @@ module roce_rx_front #(
             //   drop_event 与 frame_prio 也同拍有效（drop_event 是单拍脉冲），直接相与即可。
             //   **不要**再晚一拍采 drop_event：下一帧 SOP 紧跟时 frame_prio 已换成下一帧的。
             reg  [2:0]   frame_prio;
-            wire [2:0]   sop_prio  = stage0_data[15*8 + 5 +: 3];
+            // 优先级由 roce_vlan_rx 按 trust 选好（DSCP：剥后 TOS[7:5]，与改前同一位；PCP：tag 的 PCP，不带 tag 为 0），
+            // 随 stage0 寄存，frame_prio 的 D 端仍是寄存器直入，prio_occupancy 的输入锥不变。
+            wire [2:0]   sop_prio  = stage0_prio;
             always @(posedge mac_clk) begin
                 stage1_push   <= 1'b0;
                 drop_event <= 1'b0;
@@ -613,7 +665,8 @@ module roce_rx_front #(
     // （例如上游丢过帧），把 lane1 的序号改到最接近的合法值：差 >= 2 → 差 1，差 < 0 → 差 0。
     // 256 拍远大于 data_concat 把一个已收完的帧送出来所需的时间，空闲到这时不会还有帧卡在半路。
     reg  [8:0] quiet_count;
-    wire       quiet_now = !merge_in_frame && !(|token_valid) && !(|verdict_valid) && !(|rx_valid);
+    wire       quiet_now = !merge_in_frame && !(|token_valid) && !(|verdict_valid) && !(|rx_valid) &&
+                           !(|vlan_busy) && !(|vlan_out_valid);   // 剥 tag 级里还有拍也不算空闲
     always @(posedge mac_clk) begin
         if (mac_rst || !quiet_now)       quiet_count <= 9'd0;
         else if (quiet_count != 9'h1FF)  quiet_count <= quiet_count + 9'd1;
