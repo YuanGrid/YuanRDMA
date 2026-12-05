@@ -282,7 +282,7 @@ DBG_CONTROL_CLEAR = 0x00000002
 
 # 通道 12（BAS 未完成 AR）的门限，必须与 RTL roce_debug.sv 的
 # `bas_stall_now = (core_bas_outstanding >= 8'd24)` 保持同一个数。
-# 原值 12 低于健康 write_bw 的 p50=18，满速下是本底伪报警（优化记录 §108.1 第 3 条）。
+# 原值 12 低于健康 write_bw 的 p50=18，满速下是本底伪报警。
 DBG_BAS_STALL_THRESHOLD = 24
 
 # TX 流水级名字：(位, 名字)，bit0 最靠近主机
@@ -2559,7 +2559,7 @@ def _decode_core_requester(word):
     RTL 来源：roce_req.sv:1260 的 debug_state 低 20 位（roce_top.sv:759 原样平铺）
       {local_error, recovering, reads_outstanding[4:0], {2'b00, retry_left[2:0]},
        {1'b0, dispatch_reason[1:0]}, state[4:0]}
-    展开成位号就是 §108.4 写的 [19]=local_error [18]=recovering [10:8]=retry_left
+    展开成位号就是 [19]=local_error [18]=recovering [10:8]=retry_left
     [4:0]=state；retry_left 只有 3 位（0..7），[12:11] 恒 0，dispatch_reason 只有
     2 位，[7] 恒 0——所以 (>>8)&0x1F 与 (>>5)&0x7 取到的数值与真实字段相同。
     与旧地址 0x0560（lane0 别名）同一位序；0x0560 只反映 lane0，多 lane 卡死时
@@ -2588,7 +2588,7 @@ def cmd_dump_stall_snapshot(card, as_json, force=False, clear=False):
       通道 11    roce_rx_parse 停在非 CAPTURE0    → RX 解析卡住（payload 没收完）
       通道 12    BAS 未完成读 >= 24               → 读请求发出去没回来，看 SNAP[13] 的 ARADDR
                                                   （门限原为 12，低于健康 write_bw 的 p50=18，
-                                                   满速下必然触发，见优化记录 §108.1 第 3 条）
+                                                   满速下必然触发）
     另外逐 lane 打印组 B 的 requester 字（0x0680 + 0x40*i）：0x0560 只是 lane0 的别名，
     4 QP 场景下哪个 lane 的 req FSM / 重传计数异常，只能从这四个字看。
     """
@@ -2729,7 +2729,7 @@ def cmd_dump_stall_snapshot(card, as_json, force=False, clear=False):
             d = _decode_core_requester(raw)
             mark = ""
             if d["recovering"]:
-                mark = "   <- 正在恢复：此时收到的 NAK-SEQ 可能被丢弃（§108.2）"
+                mark = "   <- 正在恢复：此时收到的 NAK-SEQ 可能被丢弃"
             elif d["local_error"] and d["state"] != "IDLE":
                 mark = "   <- local_error=1，本 lane 判了本地错误"
             print(f"  lane{lane} 0x{raw:08x}  roce_req {d['state']:<20s}"

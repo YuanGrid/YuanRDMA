@@ -808,7 +808,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 		return yuanrdma_gsi_create_qp(qp, init);
 	}
 	/* G2.1／UD：RC 与 UD 都支持，没有开关（2026-11-21 起）。
-	 *   UD —— 契约见 §76：WQE opcode 5/6、dw9=remote_qpn、dw10=remote_qkey、
+	 *   UD —— 软硬件契约：WQE opcode 5/6、dw9=remote_qpn、dw10=remote_qkey、
 	 *         CQE dw4=src_qp、dw0[19]+dw5..dw7=IPv4 信息（provider 合成 GRH）。B6458/B6459 比特流已实测可用；
 	 *         更老的比特流里 WQE 5/6 没有 case，会静默组出 RC 形态的包，
 	 *         那种镜像上不要建 UD QP（见 yuanrdma_driver.h 顶部说明）。

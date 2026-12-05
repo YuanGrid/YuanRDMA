@@ -229,7 +229,7 @@ FPGA_CUDA=${FPGA_CUDA:-}
 #   2) **报文长度不能超过 active_mtu**，perftest 会直接拒绝：
 #      "Max message size in UD cannot be greater than MTU"。所以 UD 的 "1M" 是
 #      **1 个 MTU 大小**，不是 1 MiB——本卡 active_mtu=1024 时就是 1024 B。
-#      想测更大就把两端 MTU 放到 4096（tool/roce_mtu.sh set 4200，见 §8.1）。
+#      想测更大就把两端 MTU 放到 4096（tool/roce_mtu.sh set 4200）。
 #   3) 互通性用 ibv_ud_pingpong（rdma-core 示例），它的 GID 选项是 **-g**，
 #      perftest 是 **-x**——写错报 "Invalid Command line"（2026-11-18 踩过）。
 # 基线口径（2026-11-19）：MQ size = active_mtu、时长 30 s，同 DURATION。
@@ -612,7 +612,7 @@ run_pair()
         # perftest 延迟结果行 9 列：
         #   #bytes #iter t_min t_max t_typical t_avg t_stdev 99% 99.9%
         # 历史上打印的「延迟」一直是 $(NF-1) = **99% 分位**（变量曾误名 tavg）。
-        # 2026-11-08 起照旧把 p99 放在第一列保持与 roce-optimization-log 历史数可比，
+        # 2026-11-08 起照旧把 p99 放在第一列保持与历史测试数据可比，
         # 后面补 typical（中位）/ avg / min——跨版本比 RTL 延迟看 typical，p99 受主机抖动影响大。
         # 延迟用例没有带宽数字，用"迭代次数为 0"当流量判据：一次都没完成说明帧没过去。
         iters=$(echo "$line" | awk '{print $2}')
