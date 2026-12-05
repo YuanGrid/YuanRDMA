@@ -16,6 +16,10 @@
 // 重复请求的回包顺序（IBTA Vol 1 R1.4 C9-110）：收到 PSN 早于「本轮队尾」的重复请求（请求方新一轮 go-back-N 重发），
 //   该 QP 的读响应代号 +1；输出状态机对代号不符的 READ 条目——排队的直接丢、正在回的在包边界中止——不再发旧读响应，
 //   重复 READ 的 FIRST 在受理后最多一包（已进 EMIT 的那包）之后就出。ACK / NAK 条目不丢。见「读响应代号」一段。
+// 中途重发的重复 READ：重复 READ 的 PSN 落在原 READ 中间（请求方从缺口 PSN 起部分重发）时，回包首包是 MIDDLE
+//   （只剩一包时 LAST），起点重发照旧 FIRST / ONLY。CX7 与 Linux rxe 作应答方都这样回；请求方在期望 PSN 上等的是
+//   MIDDLE / LAST，收到 FIRST 按意外 opcode 报 Bad response、QP 进 Error。AETH MSN 用 QP 当前 MSN（与 CX7 相同，
+//   不回原 READ 的 MSN——那会比已经发出过的 MSN 小）。是不是中途靠每 QP 最近 16 条 READ 的历史判，见「READ 历史」一段与 MAIN_DUP_RD。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_resp
@@ -35,16 +39,21 @@ module roce_resp
     // lb FIFO 深度（条目）。请求方每 lane 本机目的 QP 的在途 READ 总数封顶 16（roce_req LB_RD_LANE_MAX），4 个请求 lane
     // 最坏全打到同一个应答 lane 也只有 64 条 READ 条目；另一半留给排在自己 QP 的 READ 后面的 ACK / NAK（同一个 QP 既读又写时；
     // 别的本机 QP 的 ACK / NAK 走 lb ACK FIFO）。真满了才走逃生（会丢帧，见输出状态机）。
-    // 条目 371 位、RAM 指定 M20K（512 × 40），深度 ≤ 512 都是每 lane 10 块，128 不比 64 多占。
+    // 条目 372 位（347 + rd_gen 8 + vlan_sb 16 + rd_mid 1）、RAM 指定 M20K（512 × 40），
+    // 深度 ≤ 512 都是每 lane 10 块，128 不比 64 多占。
     parameter int LB_FIFO_DEPTH = 128,
     // lb ACK FIFO 深度（条目）。只放「本机目的、且该 QP 在 lb FIFO 里没有条目」的 ACK / NAK，不受环回信用门控，
-    // 输出状态机优先于 lb FIFO 取。同样是 371 位 × M20K，深度 ≤ 512 每 lane 10 块；取 128 让它在输出状态机忙着回一整条
+    // 输出状态机优先于 lb FIFO 取。同样是 372 位 × M20K，深度 ≤ 512 每 lane 10 块；取 128 让它在输出状态机忙着回一整条
     // 不被挡的 READ（线路或环回，最长 1 MiB）时也能多攒些 ACK，少让主状态机等。
     parameter int LB_ACK_FIFO_DEPTH = 128,
     // 重复请求按 C9-110 停旧读响应。1 = 完整修法（默认，上板用这个）；其余只给台子做改前 / near-miss 对照：
     //   0 = 改前（不记代号，旧读响应全部照发）；2 = 只丢排队条目、不中止已发出过包的在途流；
     //   3 = 每个重复 READ 都当新一轮（不认同一轮 go-back-N 的后续请求）；4 = 只在 READ_CHUNK 中止、TRANSLATE_WAIT 不查。
-    parameter int DUP_RD_CEASE = 1
+    parameter int DUP_RD_CEASE = 1,
+    // 中途重发（重复 READ 的 PSN 不在原 READ 的起点）的首包 opcode。1 = MIDDLE / LAST（默认，上板用这个，与 CX7 / rxe 相同）；
+    //   0 = FIRST / ONLY（改前，只给台子做对照：不建 READ 历史、不进 MAIN_DUP_RD，行为与改前逐拍相同）。
+    //   两种取值的 AETH MSN 都是 QP 当前 MSN。
+    parameter int DUP_RD_MID = 1
 )(
     input  wire                    clk,
     input  wire                    rst,
@@ -214,6 +223,17 @@ module roce_resp
     reg  [RD_GEN_W-1:0] qp_rd_gen  [LANE_QPS];
     reg         qp_dup_act [LANE_QPS];           // 最近受理的请求是重复请求（q_end 取 qp_dup_end）
     reg  [23:0] qp_dup_end [LANE_QPS];           // 最近受理的重复请求之后的 PSN
+    // ---- READ 历史（判重复 READ 是不是中途重发）
+    // 每 QP 记最近 RDH_N（16）条受理的新 READ：{起始 PSN, 包数}，环形写（qp_rdh_wp），qp_rdh_cnt = 有效条数（饱和 16）。
+    // 16 够用：本端 max_dest_rd_atomic ≤ 16（驱动 clamp），请求方在途 READ 不超过它；会被重发的 READ 都还在途，
+    //   而在途的就是应答方最近受理的那几条（READ 完成按序）。查不到（历史被冲掉 / 请求不合法）就按起点重发回 FIRST（改前行为）。
+    // 存在 M20K（lane 内 32 QP × 16 = 512 项 × 48 位，2 块）：每个新 READ 写一项（MAIN_FINISH），重复 READ 在 MAIN_DUP_RD 里逐项扫。
+    // QP 状态变化与复位清 qp_rdh_cnt / qp_rdh_wp（RAM 内容不清，靠条数判有效）。DUP_RD_MID = 0 时不写不读，综合掉。
+    localparam int RDH_N  = 16;
+    localparam int RDH_AW = 4;                   // $clog2(RDH_N)
+    localparam int RDH_W  = 48;                  // {psn[23:0], npk[23:0]}
+    reg  [RDH_AW-1:0] qp_rdh_wp  [LANE_QPS];
+    reg  [RDH_AW:0]   qp_rdh_cnt [LANE_QPS];
     // 置错总线保持 QP_NUM 位（roce_tbl 按全局索引收，roce_top 把 4 个 lane 或起来）
     reg  [QP_NUM-1:0] qp_set_error_main;
 
@@ -250,6 +270,8 @@ module roce_resp
     reg  [RD_GEN_W-1:0] rd_gen;                   // 工作副本：MAIN_IDLE 装，MAIN_CLASSIFY 新一轮时 +1，入队条目带它
     reg         dup_act;
     reg  [23:0] dup_end;
+    reg  [RDH_AW-1:0] rdh_wp;                     // 工作副本：MAIN_IDLE 装
+    reg  [RDH_AW:0]   rdh_cnt;
 
     // ------------------------------------------------------------ 页级翻译缓存
     // 一条 WRITE 消息的连续包地址线性推进，同一个 4 KB 页内的多个包共享同一条 MTT 映射。
@@ -604,6 +626,7 @@ module roce_resp
         logic [23:0] dqpn;
         logic [15:0] vlan_sb;           // {vlan_en, eth_prio, vid}（QPC dw14）
         logic [RD_GEN_W-1:0] rd_gen;   // 入队时该 QP 的读响应代号（只对 READ 条目有意义）
+        logic        rd_mid;            // 中途重发的重复 READ，首包回 MIDDLE / LAST（DUP_RD_MID = 0 时恒 0）
     } response_entry_t;
     response_entry_t       response_in, response_out;
     reg         response_in_valid;
@@ -748,7 +771,8 @@ module roce_resp
     // ------------------------------------------------------------ 主状态机
     localparam [3:0] MAIN_IDLE = 4'd0, MAIN_LOAD = 4'd1, MAIN_CLASSIFY = 4'd2, MAIN_RQ_FETCH = 4'd3, MAIN_RQ_WAIT = 4'd4,
                      MAIN_TRANSLATE = 4'd5, MAIN_TRANSLATE_WAIT = 4'd6, MAIN_WRITE_REQUEST = 4'd7, MAIN_WRITE_DATA = 4'd8, MAIN_FINISH = 4'd9,
-                     MAIN_CQE = 4'd10, MAIN_ACK = 4'd11, MAIN_DRAIN = 4'd12, MAIN_WRITE_BACK = 4'd13;
+                     MAIN_CQE = 4'd10, MAIN_ACK = 4'd11, MAIN_DRAIN = 4'd12, MAIN_WRITE_BACK = 4'd13,
+                     MAIN_DUP_RD = 4'd14;          // 重复 READ 查 READ 历史（见下）
     reg  [3:0]  main_state;
     // 槽位命中：地址寄存器对得上 && 有效位 && 16 位 index 标签等于队头 rq_consumer。
     // 三个判据缺一不可——这是本设计「错位只退化为串行、绝不写错主机地址」的唯一保证。
@@ -930,6 +954,8 @@ module roce_resp
             response_in.psn             <= ack_psn;
             response_in.syndrome        <= syndrome;
             response_in.msn             <= response_at_ack ? msn : fin_msn;
+            // rdh_mid 只在 MAIN_DUP_RD 置（DUP_RD_MID = 1 且查到中途），每包 MAIN_CLASSIFY 清。
+            response_in.rd_mid          <= response_at_ack && rdh_mid;
             response_in.virtual_address <= header.reth_virtual_address;
             response_in.rkey            <= header.reth_rkey;
             response_in.payload_length  <= header.reth_length;
@@ -953,9 +979,35 @@ module roce_resp
         end
     end
 
+    // ------------------------------------------------------------ READ 历史
+    // 写：MAIN_FINISH 受理新 READ 那一拍寄存写口（rdh_we_q / waddr / wdata），下一拍写进 RAM；同一 QP 的下一个包
+    //   最早 3 拍后才可能在 MAIN_DUP_RD 给读地址，读不到旧值。写使能只挂 MAIN_FINISH，不挂 WRITE_DATA 末拍的 dma_write_ready 握手。
+    // 读：MAIN_DUP_RD 逐拍给地址 {qp_index 局部号, rdh_k}；RAM 寄存读一拍、再寄存一拍（rdh_rd_q2），后面的减法从寄存器起。
+    // 扫描流水（rdh_v 是逐级有效位）：
+    //   给地址（rdh_k） → [0] rdh_rd_q → [1] rdh_rd_q2 = 该项 → [2] rdh_dp = 重复请求 PSN − 起始 PSN（24 位减，模 2^24）
+    //   → [3] rdh_cov = rdh_dp < 包数（24 位比较）、rdh_mid_c = rdh_dp ≠ 0 → 命中则记 rdh_mid、去 MAIN_ACK。
+    //   每级至多一条进位链，起点都是寄存器；main_state 只多吃 rdh_v / rdh_cov / (rdh_k == rdh_cnt) 几个寄存器输入。
+    //   最多 16 项 + 5 拍；没命中（历史里没有覆盖这个 PSN 的 READ）首包回 FIRST（与改前相同）。
+    (* ramstyle = "no_rw_check,m20k" *) reg [RDH_W-1:0] rdh_ram [LANE_QPS*RDH_N];
+    reg                     rdh_we_q;
+    reg  [QP_LW+RDH_AW-1:0] rdh_waddr_q;
+    reg  [RDH_W-1:0]        rdh_wdata_q;
+    reg  [RDH_AW:0]         rdh_k;            // 下一个要读的槽位（0..rdh_cnt）
+    reg  [RDH_W-1:0]        rdh_rd_q, rdh_rd_q2;
+    reg  [3:0]              rdh_v;
+    reg  [23:0]             rdh_dp, rdh_npk_s;
+    reg                     rdh_cov, rdh_mid_c;
+    reg                     rdh_mid;           // 本包（重复 READ）查到原 READ、且 PSN 在它中间：首包回 MIDDLE / LAST
+    always @(posedge clk) begin
+        if (rdh_we_q) rdh_ram[rdh_waddr_q] <= rdh_wdata_q;
+        rdh_rd_q  <= rdh_ram[{qp_index[QP_W-1:LANE_BITS], rdh_k[RDH_AW-1:0]}];
+        rdh_rd_q2 <= rdh_rd_q;
+    end
+
     always @(posedge clk) begin
         rx_header_ready       <= 1'b0;
         done_reg      <= 1'b0;
+        rdh_we_q      <= 1'b0;
         // 回包 FIFO 入口的握手统一在这里清：FINISH 快路径压进条目后立刻回 IDLE，
         // 没有状态能替它撤 valid，所以清除逻辑必须与本状态机无关。
         if (response_in_valid && response_in_ready) begin
@@ -1003,6 +1055,8 @@ module roce_resp
                 end
                 qp_expected_psn[qp[QP_W-1:LANE_BITS]] <= qpc_rq_psn(qpc_last_write);   // S3：同拍的 QPC 写入值
                 qp_dup_act[qp[QP_W-1:LANE_BITS]] <= 1'b0;                           // q_end 随 ePSN 重装
+                qp_rdh_wp[qp[QP_W-1:LANE_BITS]]  <= '0;                             // READ 历史作废（ePSN 随 QPC 重装）
+                qp_rdh_cnt[qp[QP_W-1:LANE_BITS]] <= '0;
                 qp_msn[qp[QP_W-1:LANE_BITS]]  <= 24'd0;
                 qp_nak_sent[qp[QP_W-1:LANE_BITS]]  <= 1'b0;
                 qp_ack_counter[qp[QP_W-1:LANE_BITS]] <= 5'd0;
@@ -1075,6 +1129,7 @@ module roce_resp
                         cursor_offset <= qp_cursor_offset[rx_header.qp_index[QP_W-1:LANE_BITS]];  cursor_wqe_index <= qp_cursor_wqe_index[rx_header.qp_index[QP_W-1:LANE_BITS]];
                         rd_gen  <= qp_rd_gen[rx_header.qp_index[QP_W-1:LANE_BITS]];  dup_act <= qp_dup_act[rx_header.qp_index[QP_W-1:LANE_BITS]];
                         dup_end <= qp_dup_end[rx_header.qp_index[QP_W-1:LANE_BITS]];
+                        rdh_wp  <= qp_rdh_wp[rx_header.qp_index[QP_W-1:LANE_BITS]];  rdh_cnt <= qp_rdh_cnt[rx_header.qp_index[QP_W-1:LANE_BITS]];
                         payload_consumed <= (rx_header.payload_length == 13'd0);
                         need_cqe <= 1'b0; need_ack <= 1'b0; need_error <= 1'b0; need_rq_wqe <= 1'b0;
                         send_len_err <= 1'b0;
@@ -1085,6 +1140,7 @@ module roce_resp
             MAIN_CLASSIFY: begin
                 syndrome     <= AETH_ACK;
                 ack_psn <= header.psn;
+                rdh_mid      <= 1'b0;                // 每包清，只有重复 READ 在 MAIN_DUP_RD 里置
                 if (header.bad || !header.qp_valid || !qp_state_ok || !is_request) begin
                     event_drop <= 1'b1;
                     main_state      <= MAIN_DRAIN;
@@ -1102,7 +1158,10 @@ module roce_resp
                         end
                     end
                     if (is_read_request) begin
-                        main_state <= MAIN_ACK;                                     // 重新执行 READ
+                        // 重新执行 READ。先查 READ 历史判是不是中途重发（MAIN_DUP_RD），再入队。
+                        main_state <= (DUP_RD_MID != 0) ? MAIN_DUP_RD : MAIN_ACK;
+                        rdh_k      <= '0;
+                        rdh_v      <= '0;
                     end else begin
                         need_ack  <= 1'b1;
                         ack_psn <= expected_psn - 24'd1;
@@ -1417,6 +1476,15 @@ module roce_resp
                     main_state <= MAIN_FINISH;
                 end else begin
                     fin_fast_path;
+                    // 新 READ 记进 READ 历史。新 READ 一定从这里收尾（TRANSLATE_WAIT → MAIN_FINISH），
+                    //   WRITE_DATA 末拍的快路径没有 READ，所以写使能不挂 dma_write_ready。
+                    if (DUP_RD_MID != 0 && is_read_request) begin
+                        rdh_we_q    <= 1'b1;
+                        rdh_waddr_q <= {qp_index[QP_W-1:LANE_BITS], rdh_wp};
+                        rdh_wdata_q <= {header.psn, read_packet_count};
+                        qp_rdh_wp[qp_index[QP_W-1:LANE_BITS]]  <= rdh_wp + 1'b1;
+                        qp_rdh_cnt[qp_index[QP_W-1:LANE_BITS]] <= rdh_cnt + {{RDH_AW{1'b0}}, !rdh_cnt[RDH_AW]};
+                    end
                     main_state <= MAIN_IDLE;
                 end
             end
@@ -1480,6 +1548,20 @@ module roce_resp
                     payload_drain <= !(payload_consumed && !need_error);
                 end
             end
+            MAIN_DUP_RD: begin
+                // 在 READ 历史里找覆盖本重复请求 PSN 的那条原 READ（流水见「READ 历史」一段）。
+                rdh_k     <= rdh_k + {{RDH_AW{1'b0}}, (rdh_k != rdh_cnt)};
+                rdh_v     <= {rdh_v[2:0], (rdh_k != rdh_cnt)};
+                rdh_dp    <= header.psn - rdh_rd_q2[47:24];
+                rdh_npk_s <= rdh_rd_q2[23:0];
+                rdh_cov   <= rdh_v[2] && (rdh_dp < rdh_npk_s);
+                rdh_mid_c <= (rdh_dp != 24'd0);
+                if (rdh_v[3] && rdh_cov) begin
+                    rdh_mid    <= rdh_mid_c;
+                    main_state <= MAIN_ACK;
+                end else if (rdh_k == rdh_cnt && rdh_v == 4'd0)
+                    main_state <= MAIN_ACK;                 // 没查到：按起点重发回 FIRST（改前行为）
+            end
             MAIN_DRAIN: if (payload_consumed || (rx_payload_valid && rx_payload_last)) begin
                          // UD 的错误不把 QP 打进 ERR：UD 没有重传，一个坏包不该毁掉整个 QP。
                          // 错误本身仍按路径报（长度不符 → LOCAL_LEN_ERR CQE；翻译失败 → LOC_PROT_ERR）。
@@ -1522,6 +1604,8 @@ module roce_resp
                 qp_rd_gen[lq]            <= '0;
                 qp_dup_act[lq]           <= 1'b0;
                 qp_dup_end[lq]           <= 24'd0;
+                qp_rdh_wp[lq]            <= '0;
+                qp_rdh_cnt[lq]           <= '0;
             end
         end
     end
@@ -1652,7 +1736,8 @@ module roce_resp
                         out_address    <= out_src.virtual_address;
                         out_remaining   <= out_src.payload_length;
                         out_psn   <= out_src.psn;
-                        out_first <= 1'b1;
+                        // 中途重发的重复 READ 首包回 MIDDLE / LAST（CX7 / rxe 口径）；DUP_RD_MID = 0 时恒 1，与改前相同
+                        out_first <= (DUP_RD_MID == 0) || !out_src.rd_mid;
                         out_fresh <= 1'b1;                    // 下一拍 out_stale_q 还是上一个条目的
                         out_state     <= out_src.is_read ? OUT_READ_CHUNK : OUT_ACK;
                         // 恢复做了一半的 lb READ：entry 仍取 lb 队头（没弹出），进度取 lbp_*。
