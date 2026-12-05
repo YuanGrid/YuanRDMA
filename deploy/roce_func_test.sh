@@ -63,8 +63,8 @@
 #   PEER_DEV    对端 RDMA 设备，默认 mlx5_0             PEER_IF    对端数据面网口，默认 port1
 #   GID_LOCAL   本机 GID 索引，默认现场探测 NIC_IP 的 RoCE v2 那条    GID_REMOTE  对端 GID 索引，默认 3
 #   BDF         卡在 PCIe 上的地址（yuancli 用），默认 0000:6f:00.0
-#   NCCL_HOME   NCCL 构建目录（含 lib/libnccl.so），默认依次找 <仓库>/code/github/build/nccl/src/build、/home/roce_build/nccl/build
-#   NCCL_TESTS  nccl-tests 程序目录（含 all_reduce_perf 等），默认依次找 <仓库>/code/github/build/nccl-tests/bin、/home/roce_build/nccl-tests/build
+#   NCCL_HOME   NCCL 构建目录（含 lib/libnccl.so），默认依次找 <仓库>/code/github/build/nccl/src/build、/opt/nccl/build
+#   NCCL_TESTS  nccl-tests 程序目录（含 all_reduce_perf 等），默认依次找 <仓库>/code/github/build/nccl-tests/bin、/opt/nccl-tests/build
 #   PEER_NCCL_HOME / PEER_NCCL_TESTS  对端的这两个目录，默认与本机相同
 #   NCCL_ARGS   nccl-tests 参数，默认 "-b 8 -e 256M -f 4 -g 1 -c 1"     NCCL_TMO  每个集合的超时秒数，默认 900
 #   GDR_PEER    ncclgdr 时对端的 NCCL_NET_GDR_LEVEL，默认 0（对端用主机内存）；对端也开 GDR 时设 SYS
@@ -313,12 +313,12 @@ find_nccl()
 {
     local c
     if [ -z "$NCCL_HOME" ]; then
-        for c in ${REPO:+"$REPO/code/github/build/nccl/src/build"} /home/roce_build/nccl/build; do
+        for c in ${REPO:+"$REPO/code/github/build/nccl/src/build"} /opt/nccl/build; do
             compgen -G "$c/lib/libnccl.so*" > /dev/null && { NCCL_HOME=$c; break; }
         done
     fi
     if [ -z "$NCCL_TESTS" ]; then
-        for c in ${REPO:+"$REPO/code/github/build/nccl-tests/bin"} /home/roce_build/nccl-tests/build; do
+        for c in ${REPO:+"$REPO/code/github/build/nccl-tests/bin"} /opt/nccl-tests/build; do
             [ -x "$c/all_reduce_perf" ] && { NCCL_TESTS=$c; break; }
         done
     fi

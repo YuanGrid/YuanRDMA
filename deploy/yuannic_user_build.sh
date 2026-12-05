@@ -62,10 +62,10 @@ SRC_ABI_HEADER="$ROOT/code/kernel/yuanrdma/yuanrdma_abi_defs.h"
 SRC_KERNEL="$ROOT/code/kernel"
 SRC_YNICTRL="$ROOT/code/ynictrl"
 
-# 编译中间目录（rdma-core/perftest 的源码副本与日志）不放仓库里（2026-11-21 用户要求）：
-# 仓库保持干净，临时件统一落 /home/roce_build 下。
-# 换机器或要回到仓库内编译时用 YUANNIC_BUILD_WORK 覆盖。
-WORK="${YUANNIC_BUILD_WORK:-/home/roce_build/yuannic_build/work}"
+# 编译中间目录（rdma-core/perftest 的源码副本与日志）放仓库外，仓库保持干净：
+# 默认 ~/.cache/yuannic_build/work（设了 XDG_CACHE_HOME 时为 $XDG_CACHE_HOME/yuannic_build/work），
+# 可用 YUANNIC_BUILD_WORK 覆盖。
+WORK="${YUANNIC_BUILD_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/yuannic_build/work}"
 # 产物默认落在 deploy/YuanNIC_User_Package（与 .tgz 同在 deploy/），flash_and_init.sh 与
 # roce_perf_test.sh 在 deploy/ 下运行时也找这里。要改存放位置就设 YUANNIC_PKG_OUT，
 # 三个脚本认同一个变量，不用再改脚本。
