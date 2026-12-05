@@ -140,15 +140,25 @@ module roce_pfc #(
     reg  [9:0]  cfg_xon_thr  [0:7];
 
     // 复位默认：收发都开、8 个优先级都允许暂停/都理会。总占用 448 拍升级为整体暂停。
-    // XOFF / XON = 128 / 64 拍（原 256 / 128）。staging 每 lane 512 拍，SOP 判「放得下整帧」，
+    // XOFF / XON = 128 / 105 拍（XOFF 原 256；XON 原 128，B0141 及以前为 64）。staging 每 lane 512 拍，SOP 判「放得下整帧」，
     // 1 KB 帧实际可用到 495 拍；XOFF 以后能吸收的只有 495 − XOFF。frame FIFO（512 拍）在 staging
     // 下游、不计入水位：单 lane 排空慢时它先满，XOFF 触发时它已是满的，所以把 XOFF 压低不会饿死下游。
     // rx_pfc_headroom 台子（对端 400G 突发、单 QP 全进一个 lane、排空 ≈ 101 Gb/s）：可承受的对端响应
     // 延迟 256 → 约 1.6 µs、160 → 约 2.2 µs、128 → 约 2.3 µs、64 → 约 2.8 µs（64 在延迟 ≥ 3 µs 时排空见底掉吞吐）；
     // 400G 下「我们拉高 → F-tile 等当前帧发完再发 XOFF → 线上 → 对端 905 quanta（1.16 µs）内停发 → 在途帧」
     // 整段在 1.5～2.5 µs，取 128。代价：4 QP 400G 线速、每 lane 排空只比线速高 1.7% 的台子工况下暂停更频繁，
-    // 出口 365 → 350 Gb/s（300 µs）。最短保持 10 µs：100 µs（B6432 及以前）把对端按停太久，无损但
-    // client read 77→41 Gb/s；10 µs 无损且 78.75，2 µs 带宽相同但 pause 帧翻倍。
+    // 出口 365 → 350 Gb/s（300 µs）。最短保持（B6433～B0141 为 10 µs，B6432 及以前 100 µs，现为 0）：
+    // 单 QP 接收（FPGA 作服务端 write / send）一个 lane 排空约 263 Gb/s、低于线速，staging 周期性过 XOFF。
+    // 每次 XOFF 至少把对端按住 HOLD_US，而排空 staging + frame FIFO 只要 2～3 µs，10 µs 时 lane 每段空等
+    // 约 5 µs：板上 server write / send 1 QP 只有 205 / 204 Gb/s、对端被暂停 45%。≤ 2 µs 时 264.3 / 263.9 Gb/s
+    // （= resp 单 lane 满载 7.75 拍 / 包），无丢包。
+    // XOFF 何时置位、置位后的余量都不受最短保持与 XON_THR 影响（它们只管放开），所以改这两项不影响无损。
+    // 发 802.3x 的行为与 CX7 实测一致（读 CX7 作 802.3x 发送方时的 PBMC 配置、在本端抓它发来的 pause 帧）：
+    //   HOLD_US 0：CX7 没有最短保持，占用回到 xon 以下就发 XON（4 QP 时每段 XOFF→XON 平均 0.79 µs）；
+    //   XON_THR 105：CX7 回差 xoff − xon = 10 cell × 288 B = 2880 B，本端 23 拍 × 128 B = 2944 B 最接近；
+    //   XOFF_THR 128 不变：CX7 的 xoff 点 = 缓冲 − 按线速 / 线长算的 headroom，本端按同一规则（上面的台子）得 128；
+    //   quanta 0xFFFF、放开时发 XON（quanta 0）两边本来一致（F-tile 发帧）；
+    //   续发间隔不一致（CX7 67 µs ≈ 0.8 × quanta，F-tile 83.9 µs = quanta），在 F-tile CSR 里，本模块管不到。
     integer i;
     always @(posedge clk) begin
         if (rst) begin
@@ -156,7 +166,7 @@ module roce_pfc #(
             cfg_rx_honor <= 8'hFF;
             cfg_honor8   <= 1'b1;
             cfg_all_thr  <= 12'd448;
-            cfg_hold_us  <= 16'd10;     // B6432 上板：100 µs 时无损但 client read 77→41 Gb/s；10 µs 无损且 78.75（§56.3）
+            cfg_hold_us  <= 16'd0;      // 与 CX7 一致，无最短保持（B0141 及以前 10）
             cfg_wd_tx_us <= 24'd100_000;
             cfg_wd_rx_us <= 24'd0;
             cfg_wd_warn_us <= 24'd0;    // B6434：默认关（只在显式配置时告警）
@@ -164,7 +174,7 @@ module roce_pfc #(
             cfg_ctrl2    <= CTRL2_RST; // 默认 MODE8（只发 802.3x，同 ConnectX 出厂），见文件头
             for (i = 0; i < 8; i = i + 1) begin
                 cfg_xoff_thr[i] <= 10'd128;
-                cfg_xon_thr[i]  <= 10'd64;
+                cfg_xon_thr[i]  <= 10'd105;  // 回差 23 拍 ≈ CX7 xoff − xon 2880 B（B0141 及以前为 64）
             end
         end else if (reg_write) begin
             case (reg_write_offset)

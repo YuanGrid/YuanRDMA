@@ -3522,6 +3522,17 @@ def build_parser():
   部署在开了 PFC 的网络里，写 --ctrl2 0x0 切到按优先级 PFC（相当于对端 mlnx_qos 开 PFC，这时 802.3x 不再发）。
   CTRL2 是整字写：改其它位时 MODE8 要一起写上（默认方式下开 RX 看门狗写 0x12，不是 0x10）。
 
+发 802.3x 的行为（与 CX7 作 802.3x 发送方时的实测一致）
+  XOFF 帧 quanta 0xFFFF（400G 下约 83.9 µs）；占用一回到 XON_THR 以下就发 XON（quanta 0），没有最短保持
+  （HOLD_US 复位 0）；XOFF / XON 水位 128 / 105 拍，回差 23 拍 ≈ 2.9 KB（CX7 的 xoff − xon 为 2880 B）。
+  B0141 及以前的镜像复位 HOLD_US 10、XON_THR 64，在线设成同样的行为（不用重编；驱动不写这两个寄存器，
+  `register soft_reset` 或 FPGA 重配后回到镜像复位值，要再设一次；主机重启后用 `pfc status` 确认）：
+      yuancli pfc config --hold-us 0 --xon-thr 105,105,105,105,105,105,105,105
+  效果：FPGA 作服务端单 QP write / send 205 / 204 → 264 / 264 Gb/s（单 lane 接收满载），4 / 16 QP、READ、
+  UD、时延不变，不丢包；本端发出的 pause 帧变多（每段 XOFF 平均 10.4 → 1.5 µs，帧数约为原来的 5 倍，
+  单 QP 写入时每秒几十万帧，占本端发方向不到 0.3 Gb/s）。
+  XOFF 一直按着时的续发间隔由 MAC 决定（83.9 µs，等于 quanta；CX7 为 67 µs），yuancli 改不了。
+
 两个方向的掩码（都在 0x800 窗口，本机一侧）
   发方向 --tx-mask（0x808，复位 0xFF）：哪些优先级**有权单独**发 XOFF。掩码里的优先级
     按自己的水位单独暂停对端；掩码外的优先级拥塞时不单独暂停，而是升级为整体暂停——
@@ -3581,9 +3592,11 @@ def build_parser():
       # 只把 prio3 的 XOFF 水位从 128 拍（16 KB）降到 64 拍（8 KB），更早发 XOFF；
       # 逗号分隔必须给满 8 个，顺序就是 prio0..prio7
   yuancli pfc config --xon-thr 64,64,64,32,64,64,64,64
-      # XON 水位跟着降，保持 XOFF/XON 迟滞（复位 128/64）；xon >= xoff 会来回抖
-  yuancli pfc config --hold-us 100
-      # XOFF 最短保持 100 µs（复位 10）。太小对端来不及停，太大吞吐掉
+      # XON 水位跟着降，保持 XOFF/XON 迟滞（复位 128/105；B0141 及以前 128/64）；xon >= xoff 会来回抖
+  yuancli pfc config --hold-us 0 --xon-thr 105,105,105,105,105,105,105,105
+      # 与 CX7 一致：没有最短保持、回差 23 拍（新镜像的复位值；B0141 及以前的镜像用这条在线设）
+  yuancli pfc config --hold-us 10
+      # XOFF 最短保持 10 µs（B0141 及以前的复位值）：对端每次至少停 10 µs，单 QP 接收只有约 205 Gb/s
 
   ── 看门狗 ───────────────────────────────────────────────
   yuancli pfc config --wd-tx-us 100000           # 我方 XOFF 超过 100 ms 强制放开（复位值，0 = 关）
@@ -3658,7 +3671,9 @@ CTRL / CTRL2 是**整字覆盖**，改一位也会把同一寄存器里其它位
   yuancli pfc config --xoff-thr 128,128,128,64,128,128,128,128
   yuancli pfc config --xon-thr  64,64,64,32,64,64,64,64
       # 阈值单位是拍（1 拍 = 128 B），必须按 prio0..prio7 给满 8 个逗号分隔值
-  yuancli pfc config --hold-us 100               # XOFF 最短保持 100 µs（复位 10）
+  yuancli pfc config --hold-us 0 --xon-thr 105,105,105,105,105,105,105,105
+      # 与 CX7 一致（新镜像的复位值）：没有最短保持，XON 水位 105 拍；B0141 及以前的镜像用这条在线设
+  yuancli pfc config --hold-us 100               # XOFF 最短保持 100 µs（复位 0）
   yuancli pfc config --wd-tx-us 100000           # TX 看门狗 100 ms（复位值；0 = 关）
   yuancli pfc config --wd-rx-us 1000 --ctrl2 0x12  # RX 看门狗，必须同时置 RX_WD_EN（默认方式 0x12；PFC 方式 0x10）
   yuancli pfc config --all-thr 448               # 每 lane 总占用升级门限（复位 448 拍）
@@ -3678,13 +3693,13 @@ CTRL / CTRL2 是**整字覆盖**，改一位也会把同一寄存器里其它位
     cfg.add_argument("--tx-mask", type=lambda v: int(v, 0), help="允许单独暂停的优先级掩码（复位 0xFF）")
     cfg.add_argument("--rx-honor", type=lambda v: int(v, 0), help="理会的优先级掩码 + [8] 理会 802.3x（复位 0x1FF）")
     cfg.add_argument("--all-thr", type=lambda v: int(v, 0), help="每 lane 总占用（拍）≥ 此值升级为整体暂停（复位 448）")
-    cfg.add_argument("--hold-us", type=lambda v: int(v, 0), help="XOFF 最短保持 µs（复位 10，B6433 起；之前 100）")
+    cfg.add_argument("--hold-us", type=lambda v: int(v, 0), help="XOFF 最短保持 µs（复位 0 = 没有最短保持，与 CX7 一致；B0141 及以前的镜像为 10，更早 100）")
     cfg.add_argument("--wd-tx-us", type=lambda v: int(v, 0), help="TX 看门狗 µs（复位 100000，0 = 关）")
     cfg.add_argument("--wd-rx-us", type=lambda v: int(v, 0), help="RX 看门狗 µs（复位 0 = 关，需 CTRL2.RX_WD_EN，如 --ctrl2 0x30）")
     cfg.add_argument("--wd-warn-us", type=lambda v: int(v, 0),
                      help="WD_WARN_US µs（B6434，复位 0 = 关）：XOFF 持续超此值只置 STATUS2[23:16] 告警，不放开 XOFF")
     cfg.add_argument("--xoff-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XOFF 阈值（拍，逗号分隔，复位 128）")
-    cfg.add_argument("--xon-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XON 阈值（拍，逗号分隔，复位 64）")
+    cfg.add_argument("--xon-thr", metavar="T0,T1,...,T7", help="8 个优先级的 XON 阈值（拍，逗号分隔，复位 105 = 回差 23 拍，与 CX7 一致；B0141 及以前的镜像为 64）")
     ctr = pfsub.add_parser(
         "counters",
         help="只看引擎 PFC 计数器",

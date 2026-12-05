@@ -790,6 +790,31 @@ done
 但**语义以 `yuancli <命令> -h` 为准**：例如 `dbg` 现在指 BAS 状态（`register bas_status`），
 不是 `dump_debug_registers`。
 
+### 5.1 流控（802.3x PAUSE）参数
+
+网卡接收来不及时（每个 RDMA 接收通道的缓存到 XOFF 水位）向对端发 802.3x PAUSE，默认只发链路级 PAUSE、不发 PFC，
+与 ConnectX 网卡出厂默认（PFC 全关、全局 pause 开）一致。发 PAUSE 的方式也与 ConnectX-7 作发送方时一致：
+
+| 项 | 本卡 | ConnectX-7（实测） |
+|---|---|---|
+| XOFF 帧的 pause quanta | 0xFFFF（400G 下约 83.9 µs） | 0xFFFF |
+| 放开 | 缓存回到 XON 水位以下立刻发 XON（quanta 0） | 同左 |
+| XOFF 最短保持 | 无（`HOLD_US` 0） | 无 |
+| XOFF / XON 回差 | 23 拍 × 128 B ≈ 2.9 KB（XOFF 128 拍、XON 105 拍） | 2880 B |
+
+**B0141 及以前的固件**复位值是最短保持 10 µs、XON 64 拍：每次发 XOFF 至少把对端按住 10 µs，
+本卡作服务端单 QP write / send 只有约 205 / 204 Gb/s。不用换固件，在线设成与 ConnectX-7 一致即可（驱动不改这两项；
+`yuancli register soft_reset` 或 FPGA 重新配置后回到固件默认值，需要再设一次；主机重启后用 `yuancli pfc status` 确认）：
+
+```bash
+sudo ./bin/yuancli pfc config --hold-us 0 --xon-thr 105,105,105,105,105,105,105,105
+sudo ./bin/yuancli pfc status        # 看 HOLD_US 0 µs、阈值 128/105
+```
+
+设置后本卡作服务端单 QP write / send 约 264 / 264 Gb/s（单个接收通道满载），4 / 16 QP、READ、UD 与时延不变，不丢包；
+本卡发出的 PAUSE 帧变多（单 QP 写入时每秒约 40 万帧，占发方向不到 0.3 Gb/s）。
+其它流控参数（PFC 优先级、看门狗）见 `./bin/yuancli pfc config -h`。
+
 ## 6. 固件更新（ynictrl）
 
 `-c` 写板卡型号 `YN400GA7B041C`，`-a` 是网卡序号（`-q` 输出里的 Adapter 编号）。
@@ -908,6 +933,22 @@ ib_send_lat     # 发送延迟
 
 延迟输出是 `size iters t_min t_max t_typical t_avg t_stdev t_99 t_99.9`，看 `t_typ` 或 `t_avg`。
 
+### 3.1 本卡作服务端、单 QP 的带宽与 PAUSE
+
+对端是 ConnectX-7、MTU 1024 时，本卡作服务端单 QP 的数字由流控决定，读数前先看两端的 PAUSE 计数
+（本卡 `yuancli pfc counters`，对端 `ethtool -S <网口> | grep pause`）：
+
+- **write / send**：对端按线速发，本卡单个接收通道排空约 264 Gb/s，低于线速，接收缓存周期性到 XOFF 水位、本卡发 802.3x PAUSE。
+  新固件发 PAUSE 的方式与 ConnectX-7 一致（无最短保持、XON 回差约 2.9 KB），单 QP 约 264 Gb/s；
+  **B0141 及以前的固件**每次 XOFF 至少保持 10 µs，单 QP 约 205 / 204 Gb/s，用下面这条在线设成与 ConnectX-7 一致后约 264：
+  `sudo ./bin/yuancli pfc config --hold-us 0 --xon-thr 105,105,105,105,105,105,105,105`（详见 `user-guide.md` 5.1 节）。
+  多 QP 分到多个接收通道，4 QP 起约 370 Gb/s（端口上限），不受这项影响。
+- **read**（对端发 READ、本卡回读响应）：单 QP 约 90 Gb/s。这是对端 ConnectX-7 作请求方处理读响应的速率，
+  它用 PAUSE 按住本卡（对端 `tx_pause_ctrl_phy` 在涨，本卡 `rx_tick[8]` 占 50%～60% 的时间）；两块 ConnectX-7 互测也是这个数。
+  加 QP 线性增长（4 QP 约 328 Gb/s）。
+
+若带宽偏低而两端 PAUSE 计数都不涨，就不是流控造成的，按下面的常见问题排查。
+
 ## 4. 常见问题
 
 | 现象 | 原因 |
@@ -916,6 +957,7 @@ ib_send_lat     # 发送延迟
 | `Unable to init the socket connection` | 服务端进程被 ssh 断开连带杀掉了 |
 | 打完表头就退出、不报错 | GID 索引错（`-x`） |
 | 带宽远低于线速 | 检查 PCIe 链路速率、MTU、是否单 QP |
+| 本卡作服务端单 QP write / send 只有约 205 Gb/s | B0141 及以前固件的 PAUSE 最短保持 10 µs，按 3.1 节在线设成与 ConnectX-7 一致 |
 
 ## 5. 一键测试脚本（可选）
 

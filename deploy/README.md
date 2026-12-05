@@ -13,6 +13,16 @@
 | `roce_func_test.sh` | 基线里 perftest 单 QP 六项之外的项目一条命令跑完，两端自动：`q4`（4 QP）、`ud`、`cm`（RDMA CM 互通 9 项 × 两个方向）、`loop`（本机环回 CM 10 项 + 本机 rping 连跑）、`nccl`（NCCL 双机六个集合）、`gdr`（GPU 显存 perftest）、`ncclgdr`（NCCL 本端 GPUDirect）。`--only` / `--skip` 选组，`--check` 只做测前检查；每项先打一句测试说明（测什么、怎么测）和两端命令，再给结果与本卡错误计数增量，最后出汇总表（OK / WARN / FAIL / SKIP），结果落 `work/func/`。NCCL 路径用 `NCCL_HOME` / `NCCL_TESTS` 指定；打包时原样放进包内 `tools/` |
 | `show_gids` | 列 RDMA 设备的 GID 表（索引 / GID / IPv4 / RoCE 版本 / 网口），挑 perftest `-x` 与 `NCCL_IB_GID_INDEX` 用；纯 bash、只读 sysfs，输出列与常见的 show_gids 工具一致。打包时放进包内 `bin/` |
 
+## 流控（802.3x PAUSE）参数
+
+- 本卡发 802.3x 的行为与 ConnectX-7 作发送方时的实测一致：XOFF quanta 0xFFFF、缓存回到 XON 水位以下立刻发 XON、
+  无最短保持（`HOLD_US` 复位 0）、XOFF / XON 128 / 105 拍（回差 2944 B，CX7 为 2880 B）。续发间隔由 F-tile 决定（83.9 µs，CX7 67 µs），
+  软件改不了。
+- B0141 及以前的镜像复位是 `HOLD_US` 10、XON 64：FPGA 作服务端单 QP write / send 约 205 / 204 Gb/s。现场绕法（在线、不重编）：
+  `yuancli pfc config --hold-us 0 --xon-thr 105,105,105,105,105,105,105,105` → 264 / 264 Gb/s，其余用例不变、不丢包。
+- 这几处要一起改、口径一致：`yuancli pfc config -h`（`--hold-us` / `--xon-thr` 的复位值与示例）、`yuannic_user_build.sh` 生成的
+  `doc/user-guide.md` 5.1 节与 `doc/perftest-guide.md` 3.1 节、`yuanrdma_hw.h` 的寄存器注释。
+
 ## 约定
 
 - 打包用的固件放在仓库根 `firmware/`（不入库）：用 Quartus 编译后，按使用手册附录二生成 `.jic`，按 `.rpd` / `.sof` / `.jic` 的命名规则放进去。

@@ -416,14 +416,14 @@ struct ynrdma_cqe {
 #define   YNRDMA_PFC_CTRL2_RX_WD_EN    (1u << 4) /* 打开接收侧看门狗（需 WD_RX_US != 0） */
 #define   YNRDMA_PFC_CTRL2_DUAL        (1u << 5) /* MODE8=0 时发 PFC XOFF 同时发 802.3x（复位 0，可选） */
 #define YNRDMA_PFC_ALL_THR           0x0814u  /* RW，复位 448：每 lane 总占用（拍）≥ 此值升级为整体暂停 */
-#define YNRDMA_PFC_HOLD_US           0x0818u  /* RW，复位 10（B6433 起；之前 100）：XOFF 最短保持 µs */
+#define YNRDMA_PFC_HOLD_US           0x0818u  /* RW，复位 0（与 CX7 一致：无最短保持；B6433～B0141 为 10，之前 100）：XOFF 最短保持 µs */
 #define YNRDMA_PFC_WD_TX_US          0x081Cu  /* RW，复位 100000：XOFF 连续保持超此值强制放开（0 = 关） */
 #define YNRDMA_PFC_WD_RX_US          0x0820u  /* RW，复位 0：对端连续暂停超此值不再理会（0 = 关） */
 #define YNRDMA_PFC_WD_WARN_US        0x082Cu  /* RW，复位 0（B6434）：XOFF 持续超此值只置告警位、不放开 XOFF */
 #define YNRDMA_PFC_STATUS            0x0824u  /* RO [8:0]生效 pause [24:16]我方 tx_pfc [25]升级中 [26]出口挡帧中 */
 #define YNRDMA_PFC_STATUS2           0x0828u  /* RO [7:0]RX 看门狗命中 [15:8]TX 看门狗强制放开 */
 #define YNRDMA_PFC_XOFF_THR(p)       (0x0840u + 4u * (p))  /* RW，复位 128 拍（128 B/拍；之前 256） */
-#define YNRDMA_PFC_XON_THR(p)        (0x0860u + 4u * (p))  /* RW，复位 64 拍（之前 128） */
+#define YNRDMA_PFC_XON_THR(p)        (0x0860u + 4u * (p))  /* RW，复位 105 拍（回差 23 拍与 CX7 一致；B0141 及以前 64、更早 128） */
 #define YNRDMA_PFC_OCC(lane, p)      (0x0880u + 4u * ((lane) * 8u + (p)))  /* RO 当前占用（拍） */
 #define YNRDMA_PFC_CNT(k)            (0x0900u + 4u * (k))  /* RO 48 个计数器 */
 enum ynrdma_pfc_cnt {
