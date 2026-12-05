@@ -218,6 +218,7 @@ module roce_rx_parse
         .clk(clk), .rst(rst),
         .meta_valid(align_meta_valid), .meta_ready(align_meta_ready), .meta_skip(align_skip), .meta_length(meta_length),
         .in_valid(align_in_valid), .in_ready(align_in_ready), .in_data(align_in_data), .in_last(align_in_last),
+        .in_valid_dp(align_in_valid), .meta_valid_dp(align_meta_valid),     // DP_VALID = 0，不用
         .out_valid(out_valid), .out_ready(out_ready), .out_data(out_data), .out_keep(out_keep), .out_last(out_last),
         .debug_state()      // RX 侧的 skip_align 不观测
     );

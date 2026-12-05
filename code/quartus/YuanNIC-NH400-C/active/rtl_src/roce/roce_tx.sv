@@ -355,13 +355,23 @@ module roce_tx
     // 操作数从 2048 位降到 1192 位。语义与全窗口逐位等价，见 roce_skip_align.sv 文件头。
     // B6501 core −0.320 ns 那 4 条最差路径的修复之一。
     // DW=2048：窗口 [182, 203)，切片 2216 位，移位量仍 5 位。
+    // 时序：DP_VALID = 1。原来的关键锥是 u_inflight 队头 qp_index（M20K 输出寄存器）→ rtx_epoch_tbl 32 选 1
+    //   → cur_rtx_epoch → build_job_stale → align_in_valid → 长走线 → skip_align 2048 位 out_data 的装载使能
+    //   （扇出两百多）→ out_data。丢弃判断只该管握手与控制状态，不该进数据寄存器的使能。
+    //   in_valid_dp / meta_valid_dp 去掉 !build_job_stale（超集）；二者不同只在 PREP 拍、队头是要丢的旧重传，
+    //   那时 skip_align 必在 meta_slot（上一帧已收完，见下面断言），只会往 previous_beat 装一拍无用的头，
+    //   所有输出端口逐拍不变（roce_skip_align 的参数说明与断言）。
+    wire        align_in_valid_dp = ((build_state == BUILD_PREP) && build_job_valid) ||
+                                    ((build_state == BUILD_PAYLOAD) && dma_read_valid);
+    wire        align_meta_valid_dp = (build_state == BUILD_PREP) && build_job_valid;
     roce_skip_align #(
-        .DW(DW), .SKIP_BASE(54 + SKIP_OFF), .SKIP_RANGE(21), .SKIP_W(SKW)
+        .DW(DW), .SKIP_BASE(54 + SKIP_OFF), .SKIP_RANGE(21), .SKIP_W(SKW), .DP_VALID(1'b1)
     ) u_skip_align (
         .clk(clk), .rst(rst),
         .debug_state(align_debug_state),
         .meta_valid(align_meta_valid), .meta_ready(align_meta_ready), .meta_skip(header_skip), .meta_length(frame_length),
         .in_valid(align_in_valid), .in_ready(align_in_ready), .data_ready(align_data_ready),
+        .in_valid_dp(align_in_valid_dp), .meta_valid_dp(align_meta_valid_dp),
         .in_data(align_in_data), .in_last(align_in_last),
         .out_valid(frame_valid), .out_ready(frame_ready), .out_data(frame_data), .out_keep(frame_keep), .out_last(frame_last)
     );

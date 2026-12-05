@@ -38,7 +38,18 @@ module roce_skip_align #(
     parameter int DW = 512,                 // 数据位宽：512、1024 或 2048
     parameter int SKIP_BASE  = 0,           // skip 的最小值（常数移位量，纯连线）
     parameter int SKIP_RANGE = DW / 8,      // skip 的取值个数；默认 = 一拍字节数（全窗口）
-    parameter int SKIP_W     = (DW >= 2048) ? $clog2(DW / 8) : 7   // meta_skip 位宽
+    parameter int SKIP_W     = (DW >= 2048) ? $clog2(DW / 8) : 7,  // meta_skip 位宽
+    // DP_VALID（时序用，默认 0 = 原结构）：数据寄存器（previous_beat / out_data / out_keep / out_last）的装载条件
+    //   改用 in_valid_dp / meta_valid_dp，控制寄存器与握手输出仍用 in_valid / meta_valid。调用方必须保证：
+    //   (1) in_valid_dp / meta_valid_dp 是 in_valid / meta_valid 的超集；
+    //   (2) 二者不同的拍（只有 valid_dp = 1、valid = 0）本模块不在帧中收数（!(frame_active && !input_done)）。
+    //       于是 consume_beat_dp 与 consume_beat 逐拍相同（out_data / out_keep / out_last 的装载条件因此不变，frame_flush 与 valid 无关）；
+    //       只剩 meta_load_first_dp 可能多出来（那拍若在 meta_slot 里）：previous_beat 被装进无用数据，但它在下一次 meta_load
+    //       重新装好之前不会被读（flush 要 bytes_remaining ≠ 0、收数要 !input_done，meta_slot 那拍之后老帧两者都不再成立）。
+    //   于是所有输出端口逐拍与 DP_VALID = 0 相同（下面有仿真断言核对第 (2) 条）。
+    //   用途：TX 的 in_valid / meta_valid 带着「重传代际丢弃」判断（在途 FIFO 队头 → 32 选 1 查表 → 比较），
+    //   那条锥原来一路走到本模块 2048 位数据寄存器的装载使能（扇出大、走线长）；超集 valid 不含它。
+    parameter bit DP_VALID   = 1'b0
 )(
     input  wire              clk,
     input  wire              rst,
@@ -51,6 +62,8 @@ module roce_skip_align #(
     output wire              data_ready,    // 本拍没有元数据时的 in_ready（见下方 assign）
     input  wire  [DW-1:0]    in_data,
     input  wire              in_last,
+    input  wire              in_valid_dp,   // DP_VALID = 1 时数据寄存器装载用（见参数说明）；= 0 时不用
+    input  wire              meta_valid_dp,
     output reg               out_valid,
     input  wire              out_ready,
     output reg   [DW-1:0]    out_data,
@@ -126,6 +139,21 @@ module roce_skip_align #(
     // （consume_beat 要求 !input_done），拉高会让上游以为首拍已被接受而把它丢掉。
     assign in_ready = meta_slot ? meta_valid : (frame_active && !input_done && can_advance);
     assign meta_ready = meta_slot;
+    // DP_VALID：数据寄存器装载用的两个条件（控制寄存器仍用 consume_beat / meta_load_first）。
+    wire         in_v_dp            = DP_VALID ? in_valid_dp   : in_valid;
+    wire         meta_v_dp          = DP_VALID ? meta_valid_dp : meta_valid;
+    wire         consume_beat_dp    = frame_active && !input_done && can_advance && in_v_dp;
+    wire         meta_load_first_dp = meta_v_dp && meta_slot && in_v_dp;
+    // synthesis translate_off
+    always @(posedge clk) begin
+        if (DP_VALID && !rst) begin
+            if ((in_valid && !in_valid_dp) || (meta_valid && !meta_valid_dp))
+                $fatal(1, "roce_skip_align: DP_VALID 下 in_valid_dp / meta_valid_dp 必须是 in_valid / meta_valid 的超集");
+            if (frame_active && !input_done && (in_valid_dp != in_valid))
+                $fatal(1, "roce_skip_align: DP_VALID 下帧中收数时 in_valid_dp(%0d) 必须等于 in_valid(%0d)", in_valid_dp, in_valid);
+        end
+    end
+    // synthesis translate_on
     // meta_valid = 0 时的 in_ready。上游在只送数据、不可能同时送元数据的阶段（TX 的 payload 拍）
     // 用它代替 in_ready，逐拍取值相同，但组合锥里不再有 meta_valid 及其上游逻辑。
     assign data_ready = !meta_slot && frame_active && !input_done && can_advance;
@@ -171,21 +199,14 @@ module roce_skip_align #(
 
             // ---------------- 老帧：输出最后一拍 / 收尾
             // 这一段的输出内容全部由旧寄存器决定，与下面的新帧装载互不干扰。
+            // 数据寄存器（previous_beat / out_data / out_keep / out_last）在下面单独的 always 里，条件与这里一一对应。
             if (frame_flush) begin
-                out_data  <= shift_window({{DW{1'b0}}, previous_beat}, rel_shift);
-                out_keep  <= low_bits_mask(output_bytes[BYTE_W-1:0]);
-                out_last  <= 1'b1;
                 bytes_remaining     <= 13'd0;
             end else if (consume_beat) begin
                 if (beat_index != 7'h7f) beat_index <= beat_index + 7'd1;
                 if (beat_is_useful) begin
-                    previous_beat      <= in_data;
                     have_previous_beat <= 1'b1;
                     if (have_previous_beat) begin
-                        out_data  <= shift_window({in_data, previous_beat}, rel_shift);
-                        out_keep  <= low_bits_mask(output_bytes[BYTE_W-1:0]);
-                        if (bytes_remaining <= BEAT_BYTES_V) out_last <= 1'b1;
-                        else                                 out_last <= 1'b0;
                         bytes_remaining     <= bytes_remaining - output_bytes;
                     end
                 end
@@ -216,7 +237,6 @@ module roce_skip_align #(
                 if (meta_load_first) begin
                     beat_index <= 7'd1;
                     if (first_is_useful) begin
-                        previous_beat      <= in_data;
                         have_previous_beat <= 1'b1;
                     end
                     if (in_last) input_done <= 1'b1;
@@ -229,6 +249,28 @@ module roce_skip_align #(
             end else if (consume_beat && beat_is_useful && have_previous_beat) begin
                 out_valid <= 1'b1;
             end
+        end
+    end
+    // 数据寄存器：与上面的控制 always 同一组条件（!rst 下：flush / 收数且有用 / 元数据与首拍同拍且首拍有用），
+    // 只是 valid 换成 *_dp。DP_VALID = 0 时与原来同一个 always 里的写法逐位等价（consume_beat_dp = consume_beat，
+    // meta_load_first_dp = meta_load_first；consume 与 meta_load 互斥，原写法里两处 previous_beat 赋值不会同拍）。
+    always @(posedge clk) begin
+        if (!rst) begin
+            if (frame_flush) begin
+                out_data  <= shift_window({{DW{1'b0}}, previous_beat}, rel_shift);
+                out_keep  <= low_bits_mask(output_bytes[BYTE_W-1:0]);
+                out_last  <= 1'b1;
+            end else if (consume_beat_dp && beat_is_useful) begin
+                previous_beat <= in_data;
+                if (have_previous_beat) begin
+                    out_data  <= shift_window({in_data, previous_beat}, rel_shift);
+                    out_keep  <= low_bits_mask(output_bytes[BYTE_W-1:0]);
+                    if (bytes_remaining <= BEAT_BYTES_V) out_last <= 1'b1;
+                    else                                 out_last <= 1'b0;
+                end
+            end
+            if (meta_load_first_dp && first_is_useful)
+                previous_beat <= in_data;
         end
     end
     assign debug_state = {out_valid, input_done, frame_active};
