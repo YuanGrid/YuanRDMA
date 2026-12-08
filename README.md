@@ -1,6 +1,6 @@
-# 垣易科技 YuanGrid / YuanRDMA
+# YuanGrid / YuanRDMA
 
-简体中文 | [English](README.en.md)
+English | [简体中文](README.zh.md)
 
 <p align="center">
   <img src="docs/logo/YuanRDMA.png" alt="YuanRDMA" width="880">
@@ -23,185 +23,194 @@
   <img src="https://img.shields.io/badge/QUARTUS%20PRIME-26.1.1-612B9B?style=flat-square&labelColor=B48B2E" alt="QUARTUS PRIME 26.1.1">
 </p>
 
-YuanRDMA 是[垣易科技](http://www.yuangrid.com)（[YuanGrid](http://www.yuangrid.com)）研发的基于 FPGA 的 400G RoCEv2 RDMA 智能网卡，产品型号为 **YuanNIC**。RDMA 传输引擎在 FPGA 中原生实现，对主机呈现为标准以太网网卡加标准 RDMA 设备：网口侧走标准以太网协议，RDMA 侧经标准 `libibverbs` / `rdma-core` provider 接入，原版 perftest 不改代码即可运行，并与 NVIDIA ConnectX-7 在同一网络内双向互通。
+YuanRDMA is the FPGA-based 400G RoCEv2 RDMA SmartNIC from [YuanGrid](http://www.yuangrid.com), shipped as the **YuanNIC** product line. The RDMA transport engine is native to the FPGA, and the card presents itself to the host as a standard Ethernet NIC plus a standard RDMA device: ordinary Ethernet on the wire, standard `libibverbs` / `rdma-core` provider on the RDMA side, unmodified upstream perftest, and bidirectional interoperability with NVIDIA ConnectX-7 NICs on the same network.
 
-软件栈走标准内核路径：`yuannic.ko` 把网口注册为标准以太网设备，`yuanrdma.ko` 接入 `ib_core`，应用经 rdma-core 直接使用 verbs。以太网收发与 RDMA 共用同一块卡，RoCE 数据面在网卡内完成，不经主机协议栈。
+**In one line:** one QP transmits at 353 Gb/s (88.3% of 400GbE line rate) and RDMA write latency is 2.65–2.72 µs, measured against a ConnectX-7 on a direct 400GbE link. Firmware `R26.12.04-B0145`, upstream perftest, MTU 1024 — the conditions and the full table are in [section 6](#6-performance). Nothing here needs a patch to perftest, rdma-core or NCCL.
 
-在硬件层，YuanNIC 具备面向高速互联的链路时序优化与协议卸载能力：线速报文处理、超低传输时延、400G 高速光口、可编程协议卸载、PFC 无损网络与 DCQCN 拥塞控制。400G 端口可配置为 1x400G / 1x200G / 1x100G / 1x40G，同一块卡既能插入全速骨干，也能降速接入既有网络或测试环境。
+The software stack follows the standard kernel path: `yuannic.ko` registers the ports as Ethernet devices and `yuanrdma.ko` plugs into `ib_core`, so applications reach verbs through rdma-core. Ethernet traffic and RDMA share one card, and the RoCE data plane runs on the card without passing through the host protocol stack.
 
-主机侧同时支持 **X86_64** 与 **ARM_64** 两种架构，从 RTL、固件构建、内核驱动、用户态 provider 到仿真验证与上板测试工具链，构成一套完整的软硬件栈。
+At the hardware level YuanNIC brings link timing optimization and protocol offload to high-speed interconnect: wire-rate packet processing, ultra-low transport latency, 400G optical ports, programmable offload, PFC lossless networking and DCQCN congestion control. The 400G port can be configured as 1x400G / 1x200G / 1x100G / 1x40G, so one card serves both a full-speed spine and an existing slower network or test bench.
 
-> 本仓库是 YuanNIC 的开源工程，以 Apache-2.0 协议开放 RTL、驱动与工具源码。
+On the host side both **X86_64** and **ARM_64** are supported. RTL, firmware build, kernel drivers, the user-space provider and the on-board test tooling form one complete hardware and software stack.
 
-## 目录
+> This is the YuanNIC open-source project, releasing RTL, driver and tool sources under Apache-2.0.
 
-- [1 合作生态](#1-合作生态)
-- [2 应用场景与客户](#2-应用场景与客户)
-- [3 系统架构](#3-系统架构)
-  - [3.1 板内数据通路](#31-板内数据通路)
-  - [3.2 通信控制路径](#32-通信控制路径)
-- [4 主要特性](#4-主要特性)
-  - [4.1 RDMA 线速传输](#41-rdma-线速传输)
-  - [4.2 智能加速](#42-智能加速)
-  - [4.3 网络安全](#43-网络安全)
-  - [4.4 持续迭代](#44-持续迭代)
-  - [4.5 接口软件](#45-接口软件)
-- [5 资源规模](#5-资源规模)
-- [6 性能](#6-性能)
-- [7 支持的硬件](#7-支持的硬件)
-- [8 软件环境](#8-软件环境)
-- [9 快速开始](#9-快速开始)
-- [10 重点功能与路线图](#10-重点功能与路线图)
-- [11 参与开发](#11-参与开发)
-- [12 许可证](#12-许可证)
+## What is open, and what you need
 
-## 1 合作生态
+Being explicit about the boundary saves everyone a round trip. The short version: the RTL is source you can read and change, the host software stack builds from this repository, and you need a card plus a Quartus licence to produce firmware and to get line-rate numbers.
 
-YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所、高等院校、设备厂商、智算中心与测评机构都在我们的合作范围内：需要硬件时我们提供板卡与测试环境，需要真实负载时由参与方带来场景一起调优。协议扩展与新机制验证、拥塞控制与无损以太调优、驱动与用户态软件栈完善、互通性测试与故障复现、文档与教学材料建设，都是可以共同投入的方向——发现的问题、提出的需求、跑出的数据，最终都回到这条开源主线上。
+| What | Status | What you need |
+| --- | --- | --- |
+| RDMA / RoCEv2 transport RTL, MAC glue, register map | Open, in this repository | Nothing — it is source |
+| Kernel drivers (`yuannic.ko`, `yuanrdma.ko`) | Open | Ubuntu 22.04 kernel 5.15 headers matching `uname -r` |
+| rdma-core provider (`libyuanrdma`) and `yuancli` / `ynictrl` | Open | rdma-core v66, built from this tree |
+| Test tooling (`roce_perf_test.sh`, `roce_func_test.sh`, `flash_and_init.sh`) | Open | A card for the on-board parts |
+| Firmware image (`.sof` / `.rpd` / `.jic`) | **Built, not prebuilt** | Quartus Prime Pro 26.1.1 **and** a licence to the Altera IP the build instantiates |
+| Partner-licensed RTL and board reference designs | **Not distributed** | Covered in section 12; licence headers are kept in place |
+| A card to run on | **Hardware required** | YuanNIC-NH400-C. The line-rate numbers need a card |
 
-有意参与的单位或个人，欢迎通过邮件 hfli@yuangrid.com 或电话 / 微信 18362630238 与我们联系。
+If you want a card to evaluate rather than buy, say so — see [section 11](#11-contributing). We loan evaluation cards under a short agreement, and a one-page write-up of the results, good or bad, is part of the deal.
 
-## 2 应用场景与客户
+## Contents
 
-1. **自建智算集群的行业用户 → 训练与推理集群的互联层 → 标准 verbs 接口 + 可编程拥塞控制。** 大模型训练的多机通信（AllReduce / AllGather / ReduceScatter）本质是 GPU 显存之间的大批量数据搬运，也是决定集群有效算力的关键变量。YuanNIC 走标准 verbs，NCCL 自带的 IB verbs 插件零改造即可运行；多 QP 并行下发把发送方向推到线速的 88%，配合 PFC 无损与 DCQCN 拥塞控制，在共享以太交换网上守住 collective 带宽的确定性。集群越过百卡、通信在迭代时间里的占比越来越大之后，拥塞参数与重传策略必须随规模调整——可编程性让网络从"不可控的瓶颈"变成"可规划的算力延伸"。
+- [What is open, and what you need](#what-is-open-and-what-you-need)
+- [1 Ecosystem](#1-ecosystem)
+- [2 Application Scenarios and Customers](#2-application-scenarios-and-customers)
+- [3 Architecture](#3-architecture)
+  - [3.1 On-card data path](#31-on-card-data-path)
+  - [3.2 Communication control path](#32-communication-control-path)
+- [4 Key Features](#4-key-features)
+  - [4.1 RDMA line-rate transport](#41-rdma-line-rate-transport)
+  - [4.2 Intelligent acceleration](#42-intelligent-acceleration)
+  - [4.3 Continuous evolution](#43-continuous-evolution)
+  - [4.4 Interfaces and software](#44-interfaces-and-software)
+- [5 Resource Scale](#5-resource-scale)
+- [6 Performance](#6-performance)
+- [7 Supported Hardware](#7-supported-hardware)
+- [8 Software Environment](#8-software-environment)
+- [9 Quick Start](#9-quick-start)
+- [10 Key Capabilities and Roadmap](#10-key-capabilities-and-roadmap)
+  - [10.1 Key capabilities](#101-key-capabilities)
+  - [10.2 Broader workload coverage](#102-broader-workload-coverage)
+  - [10.3 800G (2027 target)](#103-800g-2027-target)
+  - [10.4 Known issues](#104-known-issues)
+- [11 Contributing](#11-contributing)
+- [12 License](#12-license)
 
-2. **分布式存储与对象存储厂商 → NVMe-oF 前端与 KV / 对象存储数据面 → 低时延 + MR 规格。** RDMA Read / Write 绕过内核协议栈，单次写时延约 2.7 µs；128 个 QP、单 MR 最大 512 MiB，足以承载 NVMe-oF 前端与分布式 KV / 对象存储的数据面。KVCache 卸载、参数服务器这类"一块大 buffer 反复写远端"的负载，正是 Write with Immediate 加完成队列异步流水的最优形态。存储与计算的边界由此重划——远端内存的访问代价被压到接近本地。
+## 1 Ecosystem
 
-3. **推理服务厂商 → P/D 分离架构下的 KV Cache 跨节点搬运 → 显存直连，免中转拷贝。** GPUDirect RDMA（dma-buf MR 注册）让数据不经主机内存直达显存，KV Cache 跨节点搬运省掉两次拷贝；IBGDA 让 GPU 自己写门铃发起请求，把 CPU 从每次通信的提交路径上摘除。GPUDirect RDMA 已上板验证（perftest 与 NCCL 直接收发显存），IBGDA 上板验证进行中——通信从"CPU 代劳"走向"设备自主"，这是万卡级推理集群的前置条件。
+YuanRDMA is developed in the open, and we want it to grow through collaboration. Research institutes, universities, equipment vendors, AI computing centres and test/certification bodies are all in scope: where hardware is needed we provide cards and a test environment, and where realism is needed participants bring their own workloads and tune against them with us. Protocol extensions and validation of new mechanisms, congestion control and lossless-Ethernet tuning, driver and user-space stack improvements, interoperability testing and fault reproduction, documentation and teaching material are all worth investing in together — issues found, requirements raised and data produced all flow back into this open line of development.
 
-4. **网络通信设备厂商与测试仪表厂商 → 400G 对端网卡与互通用例 → 无损以太参数全可配。** 400GbE 单口、PFC 按优先级门控、ECN + DCQCN 全寄存器可配，既能作为交换机在 PFC / ECN 场景下的对端网卡复现真实行为，也能顶上 400G 测试仪表的端口位；端口降速到 200G / 100G / 40G 即可直接对接既有环境。超大规模智算网络的稳定性最终取决于无损以太链路上每一个参数的确定性——参数可读可改，才谈得上验证这份确定性。
+Organisations and individuals interested in taking part are welcome to email [sales@yuangrid.com](mailto:sales@yuangrid.com) — see [section 11](#11-contributing) for who to contact about what, and for the reply time you can expect.
 
-5. **科研院所与高校 → 协议研究与教学平台 → 软硬件栈全开源，改动可先离线验证。** RTL、驱动、provider、仿真台全部在本仓库，改协议字段、改拥塞算法、改重传策略只需重编固件，不必从零搭一套网卡工程；cocotb 仿真台与编译前门禁让改动能先离线验证再上板。硬件不再是一次性固化的黑盒，而是可持续演进的协议载体——RDMA、拥塞控制与 FPGA 网络加速的研究，正需要这样一块随时可改的基座。
+## 2 Application Scenarios and Customers
 
-## 3 系统架构
+1. **Operators building their own AI clusters → the interconnect layer of training and inference clusters → standard verbs plus programmable congestion control.** Multi-node communication in large-model training (AllReduce / AllGather / ReduceScatter) is bulk GPU-memory movement, and the variable that decides a cluster's effective compute. YuanNIC speaks standard verbs, so NCCL's built-in IB verbs plugin runs unmodified; multiple QPs in parallel push the transmit direction to 88% of line rate, while PFC lossless plus DCQCN hold collective bandwidth deterministic across a shared Ethernet fabric. Once a cluster passes a hundred GPUs, congestion parameters and retransmission behaviour have to follow its scale — programmability is what turns the network from an unpredictable bottleneck into a plannable extension of compute.
 
-### 3.1 板内数据通路
+2. **Distributed and object storage vendors → NVMe-oF front ends and the data plane of KV / object stores → low latency plus MR capacity.** RDMA Read / Write bypass the kernel stack, with a single write at roughly 2.7 µs; 128 QPs and up to 512 MiB per MR carry NVMe-oF front ends and the data plane of distributed KV / object stores. Workloads that repeatedly write one large buffer to a remote node — KVCache offload, parameter servers — are exactly the shape Write with Immediate plus asynchronous completion was built for. The boundary between storage and compute is redrawn: remote memory costs almost as little to reach as local memory.
 
-主机侧只有 WQE 提交与 CQE 收取穿过 PCIe；数据面报文从 F-tile MAC 进出，在引擎内完成组包与解析，不经过主机软件栈。
+3. **Inference service providers → KV-cache transfer between nodes under prefill/decode disaggregation → direct GPU-memory access with no staging copies.** GPUDirect RDMA (dma-buf MR registration) carries data straight to GPU memory without staging through host memory, removing two copies when KV cache moves between nodes; IBGDA lets the GPU ring the doorbell itself, lifting the CPU off the submission path. GPUDirect RDMA is validated on board (perftest and NCCL send and receive GPU memory directly), and IBGDA on-board validation is in progress — communication moving from "the CPU does it on our behalf" to "the device does it itself" is the precondition for inference clusters at ten-thousand-GPU scale.
 
-![YuanNIC 板内数据通路](docs/image/on-card-datapath.png)
+4. **Network equipment and test-instrument vendors → a 400G peer NIC and interop test cases → fully configurable lossless-Ethernet parameters.** A single 400GbE port, per-priority PFC gating and register-configurable ECN + DCQCN let the card act as a switch's peer NIC under PFC / ECN and reproduce real behaviour, or stand in a 400G test instrument's port position; dropping to 200G / 100G / 40G plugs it into existing environments directly. In fabrics at hyperscale, stability comes down to the determinism of every parameter on the lossless path — and determinism can only be verified when those parameters can be read and changed.
 
-自下而上：400G QSFP-112 经 F-tile Ethernet Hard IP（MAC + PCS + RS-FEC）进出；流量管理做优先级队列、PFC 门控与 RX 分类（RoCE UDP 4791 走引擎，其余交 netdev）；RoCEv2 传输引擎负责 TX 组包与 RX 解析、PSN 与重传、ICRC 生成校验，以及 DCQCN 的 RP 限速与 CNP 生成；主机接口维护 doorbell、QPC / CQC 表、MR / MTT 翻译缓存与 CQ / EQ；DMA 层用 AXI MCDMA 的 BAM（CSR / doorbell）、BAS（引擎主动取 WQE、写 CQE）与 MCDMA（netdev）把两侧接起来。端口速率只影响 MAC 与链路层配置，引擎与软件栈不随速率变化。
+5. **Research institutes and universities → a platform for protocol research and teaching → a fully open stack, with changes verified on real hardware.** RTL, drivers and provider all live in this repository; changing a protocol field, a congestion algorithm or a retransmission policy means rebuilding firmware, with no NIC project to build from scratch. The card stays programmable instead of fixed at manufacture, so it can carry a new mechanism and be measured at 400G — exactly what RDMA, congestion-control and FPGA networking research needs.
 
-### 3.2 通信控制路径
+## 3 Architecture
 
-一次 RDMA 操作从应用提交到对端可用的完整路径如下。三条控制路径并存，共用同一套 verbs 语义与完成队列，应用侧无需区分：常规 verbs（CPU 构建并提交 WQE）、IBGDA（GPU 自己写门铃发起）、GPUDirect RDMA（GPU 显存与网卡之间直接搬运，不经 CPU 中转）。
+### 3.1 On-card data path
 
-![YuanNIC 控制路径与数据路径](docs/image/control-path.png)
+Only WQE submission and CQE collection cross PCIe — data-plane packets enter and leave through the F-tile MAC and are assembled and parsed inside the engine, never touching the host software stack.
 
-1. 应用调用 `ibv_post_send`，在主机内存构建 WQE，写入 SQ 并敲 doorbell（BAR2 UAR 页，WC 映射）。
-2. 网卡 DMA 取 WQE，按 QPC 校验 `lkey / rkey`，经 MTT 翻译成物理地址。
-3. 引擎组包：BTH / RETH / AETH / DETH + payload + ICRC，按 PFC 门控与 DCQCN 令牌桶放行。
-4. 报文经 400GbE（或 200 / 100 / 40GbE）发往对端；对端按 PSN 排序、落内存，硬件回 ACK / NAK；拥塞时交换机打 ECN，对端回 CNP。
-5. 完成后网卡把 CQE 写回主机内存，应用轮询 CQ 取完成，按 `wr_id` 归还缓冲。
-6. RDMA Write 的对端内存由网卡直接写入，对端 CPU 不参与；Send 由网卡写入 RQ 缓冲后才产生 CQE。
-7. GPU 场景：显存做 `dma-buf` MR 注册后数据直达显存；IBGDA 由 GPU 侧写门铃，把 CPU 从提交路径上摘掉。
+![YuanNIC on-card data path](docs/image/on-card-datapath.png)
 
-## 4 主要特性
+From the wire up: 400G QSFP-112 through the F-tile Ethernet Hard IP (MAC + PCS + RS-FEC); traffic management handles priority queues, the PFC gate and RX classification (RoCE UDP 4791 to the engine, everything else to netdev); the RoCEv2 transport engine does TX assembly and RX parsing, PSN and retransmission, ICRC generation and checking, and DCQCN's RP rate limiting and CNP generation; the host interface maintains the doorbell, QPC / CQC tables, MR / MTT translation cache and CQ / EQ; the DMA layer ties both sides together with AXI MCDMA's BAM (CSR / doorbell), BAS (engine-initiated WQE fetch and CQE write-back) and MCDMA (netdev). Port rate only affects the MAC and link-layer configuration — engine and software stack stay the same.
 
-### 4.1 RDMA 线速传输
+### 3.2 Communication control path
 
-- **协议栈原生**：RoCEv2 RC / UD 在 RTL 中实现，组包与解析在网卡内完成，数据面不过主机软件栈。
-- **RC 语义**：Write / Write with Immediate / Read / Send / Send with Immediate；PSN、ACK / NAK、Go-back-N 重传与超时、ICRC 全部硬件完成。NAK 与重传按 IBTA 规范：每个 PSN 缺口只回一个 NAK-SEQ，NAK-SEQ、隐式 NAK 与超时共用 `retry_count`，与 ConnectX-7 互通验证。
-- **UD 语义**：Send / Send with Immediate（带 DETH），CQE 回报源 QPN。
-- **单 QP 线速**：单 QP 发送达 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶；`QP_NUM` 默认 128，可扩至 4096。
-- **同卡环回**：目的 QP 在同一块卡上时，报文在网卡内环回、不上线路；WRITE / SEND 由本机目的请求准入保证无损，单 QP 264 Gb/s、4 QP 375 Gb/s；READ 在应答方按环回信用逐 chunk 门控，单独运行时无损（单 QP 207 Gb/s、4 QP 378 Gb/s），与线路流量并发时环回 FIFO 仍可能溢出丢帧（见 10.1 与「已知问题」）。
-- **建链两种**：RoCE CM（QP1 / GSI 交换 CM MAD，标准 `rdma_cm` 路径），或 TCP 交互建链信息（NCCL、perftest 经 verbs 自行交换，不依赖 CM）。
-- **QPN 窗口**：QPN 落在基址对齐的连续窗口内，`FORCE_MAX_QP` / `FORCE_QPN_BASE` 的取值在软件与 RTL 中保持一致。
-- **PFC 无损**：IEEE 802.1Qbb 按优先级发送准入，PFC 帧由 F-tile 硬核 MAC 收发。
-- **收包分流**：RoCE 数据帧与 MAC Control（PAUSE / PFC）帧在网卡内挡在 netdev 之外，RoCE 满载时 netdev 收包与中断不受影响。
-- **DCQCN**：RP / NP / CNP 完整实现，覆盖全部 QP，参数全寄存器可配。
-- **在线可调**：PFC 优先级、DSCP、ECN 门限、DCQCN 速率与计时器在线读写，无需重编固件。
-- **多速率端口**：1x400G / 1x200G / 1x100G / 1x40G 由固件配置选定，上层软件栈与 verbs 接口不变。
+The full path of one RDMA operation, from application submission to usable data on the peer. Three control paths coexist and share the same verbs semantics and completion queue, so applications never distinguish them: regular verbs (the CPU builds and submits the WQE), IBGDA (the GPU rings the doorbell itself) and GPUDirect RDMA (data moves directly between GPU memory and the NIC, with no CPU staging).
 
-### 4.2 智能加速
+![YuanNIC control and data paths](docs/image/control-path.png)
 
-- **卸载点**：MAC 分类与时间戳、流量管理整形、RoCE 组包与重传、DMA 搬运与写回，均可下移硬件。
-- **协议卸载**：TCP / UDP / RoCEv2 组包解析、ICRC 校验、checksum 计算由硬件完成。
-- **安全卸载**：加解密在硬件流水线完成，报文不落主机内存，密钥与算法由配置面下发。
-- **策略分流**：按五元组、DSCP、VLAN 或自定义字段分类，送 RDMA 引擎、netdev 或丢弃。
-- **拥塞与可靠性卸载**：PFC 门控、ECN 标记、DCQCN 限速、丢包检测与重传，不依赖内核定时器。
-- **可编程**：协议字段、拥塞算法、重传策略、整形参数在 RTL 与寄存器层开放，改策略只重编固件。
-- **可观测**：`yuancli` 管 PFC / DSCP / ECN / DCQCN 参数、寄存器计数器与卡死快照；`ynictrl` 管网卡管理。
+1. The application calls `ibv_post_send`, builds a WQE in host memory, writes it to the SQ and rings the doorbell (BAR2 UAR page, WC-mapped).
+2. The NIC DMA-fetches the WQE, checks `lkey / rkey` against the QPC and translates through the MTT to a physical address.
+3. The engine assembles the packet — BTH / RETH / AETH / DETH + payload + ICRC — and admits it according to the PFC gate and the DCQCN token bucket.
+4. The packet crosses the 400GbE link (or 200 / 100 / 40GbE); the peer orders it by PSN, writes the payload to memory and returns ACK / NAK in hardware; under congestion the switch marks ECN and the peer returns CNP.
+5. On completion the NIC writes the CQE back to host memory; the application polls the CQ and returns the buffer by `wr_id`.
+6. For RDMA Write the peer's memory is written by the NIC itself, with no peer CPU involvement; for Send the CQE is produced only after the NIC has written the payload into the RQ buffer.
+7. With GPUs: after a `dma-buf` MR registration the data goes straight to device memory, and IBGDA lets the GPU ring the doorbell, taking the CPU off the submission path.
 
-### 4.3 网络安全
+## 4 Key Features
 
-YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件，形成「收发 → 解析 → 检测 → 处置」闭环。
+### 4.1 RDMA line-rate transport
 
-- **线速解析**：多维字段分类、时间戳与流表匹配由硬件完成，覆盖 1 / 10 / 25 / 100 / 400 GE。
-- **快速转发**：多队列、零拷贝与负载分发，检测面与转发面同卡，命中后可丢弃、镜像或改写。
-- **检测与审计**：异常识别、规则过滤与旁路分析，实时拦截并留痕。
-- **密码与协议卸载**：国密、PQC、AES / RSA 与专用协议解析封装在硬件完成，报文不回主机内存。
-- **策略可配**：匹配字段、动作与规则表按业务裁剪，与网络策略同配置面管理。
+- **Native stack**: RoCEv2 RC / UD in RTL; assembly and parsing happen on the card, off the host software stack.
+- **RC semantics**: Write / Write with Immediate / Read / Send / Send with Immediate; PSN, ACK / NAK, Go-back-N retransmission and timeouts, and ICRC all in hardware. NAK and retransmission follow the IBTA specification: one NAK-Sequence per PSN gap, with NAK-Sequence, implied NAK and timeouts sharing `retry_count`; verified against ConnectX-7.
+- **UD semantics**: Send / Send with Immediate (with DETH); the CQE reports the source QPN.
+- **Single-QP line rate**: one QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs — the transmit direction is now capped by port bandwidth. `QP_NUM` defaults to 128, scalable to 4096.
+- **On-card loopback**: when the destination QP is on the same card, packets loop back inside the card without touching the wire; local-destination request admission keeps WRITE / SEND lossless, at 264 Gb/s for one QP and 375 Gb/s for 4 QPs. READ is throttled per chunk by loopback credit at the responder and is lossless on its own (207 Gb/s for one QP, 378 Gb/s for 4 QPs); when it runs concurrently with wire traffic the loopback FIFO can still overflow and drop frames (see [10.4](#104-known-issues)).
+- **Two connection setups**: RoCE CM (CM MADs over QP1 / GSI, the standard `rdma_cm` route), or TCP-based exchange (NCCL and perftest trade QP information over verbs, no CM needed).
+- **QPN window**: QPNs sit in a base-aligned contiguous window; `FORCE_MAX_QP` / `FORCE_QPN_BASE` stay in sync between software and RTL.
+- **PFC lossless**: per-priority transmit admission per IEEE 802.1Qbb, PFC frames handled by the F-tile hard MAC.
+- **Receive steering**: RoCE data frames and MAC Control (PAUSE / PFC) frames are filtered on the card before the netdev path, so a saturated RoCE link leaves netdev receive and its interrupts untouched.
+- **DCQCN**: full RP / NP / CNP across every QP, all parameters register-configurable.
+- **Run-time tuning**: PFC priorities, DSCP, ECN thresholds, DCQCN rates and timers readable and writable online, no firmware rebuild.
+- **Multi-rate port**: 1x400G / 1x200G / 1x100G / 1x40G selected by firmware build; the verbs interface and the software stack above it stay unchanged.
 
-交付形态包括安全网关 / 防火墙、流量审计平台、DDoS 防护清洗与密码加速系统，覆盖政企、工业控制、数据中心与高速通信。
+### 4.2 Intelligent acceleration
 
-### 4.4 持续迭代
+- **Offload points**: MAC classification and timestamping, traffic-management shaping, RoCE assembly and retransmission, DMA movement and write-back all move to hardware as needed.
+- **Protocol offload**: TCP / UDP / RoCEv2 assembly and parsing, ICRC checking and checksum in hardware.
+- **Policy steering**: classify on five-tuple, DSCP, VLAN or custom fields and route to the RDMA engine, netdev or drop.
+- **Congestion and reliability offload**: PFC gating, ECN marking, DCQCN rate limiting, loss detection and retransmission, independent of kernel timers.
+- **Programmability**: protocol fields, congestion algorithms, retransmission policy and shaping parameters open at RTL and register level; a policy change is a firmware rebuild.
+- **Visibility**: `yuancli` for PFC / DSCP / ECN / DCQCN configuration, register and counter diagnostics and hang snapshots; `ynictrl` for NIC management.
 
-- **固件在线升级**：镜像经板载 Active Serial x4 写入配置器件（产物 `.sof` / `.rpd` / `.jic`）；升级后 PCIe 重枚举、驱动重新加载，主机操作系统不重启，一条脚本串起烧写 → 重枚举 → 加载驱动 → 配网 → 自检。
-- **版本可回退**：镜像以版本号标识（网卡型号 `YN400GA7B041C`），多版本并存，回退即烧回旧镜像；升级只动配置器件，不向主机系统安装任何文件。
-- **分层独立升级**：固件、内核驱动（随 `uname -r` 编译）、用户态 provider 各自独立演进，改一层不必动另两层；加上参数在线读写，调参不重编固件、升级不重装系统。
-- **问题可定位**：`yuancli` 与 `ynictrl` 读取寄存器与计数器、导出卡死现场快照，配合 perftest、`roce_perf_test.sh` 回归与硬件侧镜像抓包，故障可从现象追到寄存器状态，不必靠猜。
-- **与上层软件联动**：对内保持 `rdma_cm`、NCCL 与 perftest 的既有路径；对外经 `yuancli` / `ynictrl` 与配置面开放读写与操控，监控与策略可纳入既有运维体系。
-- **改动可验证**：RTL、驱动、provider、仿真台同仓；协议字段、拥塞算法、重传策略与队列整形的改动，从改代码、离线验证（cocotb 仿真台与编译前门禁）、出固件到上板回归是一条完整链路。
+### 4.3 Continuous evolution
 
-### 4.5 接口软件
+- **Online firmware upgrade**: images are written to the configuration device over on-board Active Serial x4 (outputs `.sof` / `.rpd` / `.jic`). After the write the link re-enumerates and the drivers reload while the host OS keeps running — one script chains flash → re-enumerate → load drivers → configure network → self-check.
+- **Version rollback**: images are identified by version (card model `YN400GA7B041C`) and multiple versions coexist, so rolling back is flashing the previous image. Upgrades touch only the configuration device and install nothing into the host system.
+- **Layered upgrades**: firmware, kernel drivers (built against `uname -r`), and the user-space provider evolve separately, so changing one does not disturb the others; with parameters readable and writable at run time, tuning needs no firmware rebuild and upgrading needs no OS reinstall.
+- **Diagnosable**: `yuancli` and `ynictrl` read registers and counters and export hang snapshots; together with perftest, `roce_perf_test.sh` regression runs and hardware-side packet capture, a fault can be traced from symptom to register state instead of guessed at.
+- **Interoperable with upper-layer software**: `rdma_cm`, NCCL and perftest keep their existing paths, while `yuancli` / `ynictrl` and the control plane expose read and drive access upward, so monitoring and policy fit into existing operations tooling.
+- **Verifiable changes**: RTL, drivers and provider share one repository, so a change to protocol fields, a congestion algorithm, retransmission policy or queue shaping is one rebuild away from firmware and an on-board regression run against ConnectX-7.
 
-- **主机接口**：PCIe Gen5 x16（R-tile）+ AXI MCDMA，doorbell、WQE 取指与 CQE 写回全硬件完成。
-- **内核驱动**：`yuannic.ko` 提供 netdev，`yuanrdma.ko` 接入 `ib_core` 提供 RDMA 设备。
-- **provider**：`libyuanrdma` 与 rdma-core v66 同源编译，与系统 DOCA 栈隔离共存。
+### 4.4 Interfaces and software
 
-## 5 资源规模
+- **Host interface**: PCIe Gen5 x16 (R-tile) + AXI MCDMA; doorbell, WQE fetch and CQE write-back are all hardware.
+- **Kernel drivers**: `yuannic.ko` for netdev, `yuanrdma.ko` into `ib_core` for the RDMA device.
+- **Provider**: `libyuanrdma` built from the same rdma-core v66 tree, isolated from the system DOCA stack.
 
-队列、表项与内存翻译合并如下；规格由 `QP_NUM` 等参数化配置决定，可随固件调整。
+## 5 Resource Scale
+
+Queues, tables and memory translation are consolidated below; the figures follow parameterized configuration such as `QP_NUM` and can change with firmware.
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
-<tr><th style="width:48%">项</th><th style="width:52%">规格</th></tr>
-<tr><td style="width:48%">QP 数量</td><td style="width:52%">默认 128，可扩展至 4096（<code>QP_NUM</code> 参数化）</td></tr>
-<tr><td style="width:48%">CQ 数量</td><td style="width:52%">64</td></tr>
-<tr><td style="width:48%">SQ / RQ 深度</td><td style="width:52%">4096</td></tr>
-<tr><td style="width:48%">CQ 深度</td><td style="width:52%">最高 32768</td></tr>
-<tr><td style="width:48%">建链资源</td><td style="width:52%">QP1 / GSI 承载 CM MAD</td></tr>
-<tr><td style="width:48%">MTT 表项</td><td style="width:52%">131072</td></tr>
-<tr><td style="width:48%">单个 MR 上限</td><td style="width:52%">512 MiB</td></tr>
-<tr><td style="width:48%">校验与翻译</td><td style="width:52%"><code>lkey / rkey</code> 校验与地址翻译缓存在硬件完成</td></tr>
-<tr><td style="width:48%">GPU 显存访问</td><td style="width:52%"><code>dma-buf</code> MR 注册（<code>ibv_reg_dmabuf_mr</code>，内核 ≥ 5.12），perftest 与 NCCL 已上板验证</td></tr>
+<tr><th style="width:48%">Item</th><th style="width:52%">Specification</th></tr>
+<tr><td style="width:48%">QPs</td><td style="width:52%">128 by default, scalable to 4096 (<code>QP_NUM</code>)</td></tr>
+<tr><td style="width:48%">CQs</td><td style="width:52%">64</td></tr>
+<tr><td style="width:48%">SQ / RQ depth</td><td style="width:52%">4096</td></tr>
+<tr><td style="width:48%">CQ depth</td><td style="width:52%">up to 32768</td></tr>
+<tr><td style="width:48%">Connection setup</td><td style="width:52%">CM MADs over QP1 / GSI</td></tr>
+<tr><td style="width:48%">MTT entries</td><td style="width:52%">131072</td></tr>
+<tr><td style="width:48%">Max per MR</td><td style="width:52%">512 MiB</td></tr>
+<tr><td style="width:48%">Checking and translation</td><td style="width:52%"><code>lkey / rkey</code> checks and the address-translation cache in hardware</td></tr>
+<tr><td style="width:48%">GPU memory access</td><td style="width:52%"><code>dma-buf</code> MR registration (<code>ibv_reg_dmabuf_mr</code>, kernel ≥ 5.12); validated on board with perftest and NCCL</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-## 6 性能
+## 6 Performance
 
-测试条件：YuanNIC-NH400-C（PCIe Gen5 x16），对端 NVIDIA ConnectX-7（PCIe Gen5 x16），两端主机均为 Intel Xeon 服务器，400GbE 直连，IB MTU 1024，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.04-B0145-20261205-1X400G`。
+Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.04-B0145-20261205-1X400G`.
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
-<tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code>（1 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%">264.3 Gb/s（66.1%）</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">206.7 Gb/s（51.7%）</td><td style="width:37%">85.9 Gb/s（21.5%）</td></tr>
-<tr><td style="width:26%"><code>ib_send_bw</code>（1 QP）</td><td style="width:37%"><strong>353.0 Gb/s（88.3%）</strong></td><td style="width:37%">264.0 Gb/s（66.0%）</td></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code>（4 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（4 QP）</td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td><td style="width:37%"><strong>327.7 Gb/s（81.9%）</strong></td></tr>
+<tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">264.3 Gb/s (66.1%)</td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">206.7 Gb/s (51.7%)</td><td style="width:37%">85.9 Gb/s (21.5%)</td></tr>
+<tr><td style="width:26%"><code>ib_send_bw</code> (1 QP)</td><td style="width:37%"><strong>353.0 Gb/s (88.3%)</strong></td><td style="width:37%">264.0 Gb/s (66.0%)</td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (4 QP)</td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td><td style="width:37%"><strong>327.7 Gb/s (81.9%)</strong></td></tr>
 </table>
 
 </td></tr>
 </table>
 
-括号内为占 400 Gb/s 线速的比例。MTU 1024 下 400GbE 端口的有效载荷理论上限约 370 Gb/s。发送方向单 QP 达 353 Gb/s，与 4 QP 持平，由端口带宽封顶；接收方向 4 QP 并发时，YuanNIC 作服务端的 `ib_write_bw` 达 370 Gb/s、作客户端的 `ib_read_bw` 达 370 Gb/s，同样到达端口上限；单 QP 接收（YuanNIC 作服务端的 write / send）约 264 Gb/s。单 QP 的 RDMA Read 作客户端 207 Gb/s，作服务端约 86 Gb/s，仍是单 QP 场景的短板。
+Percentages are of the 400 Gb/s line rate. With MTU 1024 the payload ceiling of a 400GbE port is about 370 Gb/s. A single QP transmits at 353 Gb/s, on par with 4 QPs, so the transmit direction is capped by port bandwidth. In the receive direction, with 4 QPs `ib_write_bw` with YuanNIC as server reaches 370 Gb/s and `ib_read_bw` with YuanNIC as client reaches 370 Gb/s, also at the port ceiling; a single QP receives (write / send with YuanNIC as server) at about 264 Gb/s. Single-QP RDMA Read reaches 207 Gb/s with YuanNIC as client and about 86 Gb/s as server, and remains the weak spot for single-QP workloads.
 
-时延（2 B 消息，单向，typical / p99）：
+Latency (2 B messages, one-way, typical / p99):
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
-<tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
+<tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
 <tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.79 µs</strong></td><td style="width:37%"><strong>2.65 / 2.78 µs</strong></td></tr>
 <tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.14 µs</td></tr>
 <tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 2.99 µs</td><td style="width:37%">2.86 / 2.95 µs</td></tr>
@@ -210,24 +219,24 @@ YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件
 </td></tr>
 </table>
 
-写时延两端约 2.65–2.72 µs，发送时延约 2.86–2.90 µs；读时延客户端 4.41 µs、服务端 3.01 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
+Write latency is 2.65–2.72 µs on both ends and send latency 2.86–2.90 µs; read latency is 4.41 µs as client and 3.01 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
 
-## 7 支持的硬件
+## 7 Supported Hardware
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr>
 <td width="62%" valign="top" style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
-<tr><th style="width:48%">项</th><th style="width:52%">规格</th></tr>
-<tr><td style="width:48%">型号</td><td style="width:52%">YuanNIC-NH400-C</td></tr>
-<tr><td style="width:48%">FPGA 器件</td><td style="width:52%">Agilex 7 I <code>AGIB041</code></td></tr>
-<tr><td style="width:48%">网口</td><td style="width:52%">1 × 400G QSFP-112（F-tile 4x112）</td></tr>
-<tr><td style="width:48%">端口模式</td><td style="width:52%">1x400G / 1x200G / 1x100G / 1x40G（同一 400G 笼口，按固件配置）</td></tr>
-<tr><td style="width:48%">主机接口</td><td style="width:52%">PCIe Gen5 x16（R-tile）</td></tr>
-<tr><td style="width:48%">核心时钟</td><td style="width:52%">RoCE 引擎 250 MHz</td></tr>
-<tr><td style="width:48%">配置方式</td><td style="width:52%">Active Serial x4</td></tr>
-<tr><td style="width:48%">网卡型号</td><td style="width:52%"><code>YN400GA7B041C</code></td></tr>
+<tr><th style="width:48%">Item</th><th style="width:52%">Specification</th></tr>
+<tr><td style="width:48%">Model</td><td style="width:52%">YuanNIC-NH400-C</td></tr>
+<tr><td style="width:48%">FPGA device</td><td style="width:52%">Agilex 7 I <code>AGIB041</code></td></tr>
+<tr><td style="width:48%">Network port</td><td style="width:52%">1 × 400G QSFP-112 (F-tile 4x112)</td></tr>
+<tr><td style="width:48%">Port modes</td><td style="width:52%">1x400G / 1x200G / 1x100G / 1x40G on the same cage, set by firmware</td></tr>
+<tr><td style="width:48%">Host interface</td><td style="width:52%">PCIe Gen5 x16 (R-tile)</td></tr>
+<tr><td style="width:48%">Core clock</td><td style="width:52%">RoCE engine at 250 MHz</td></tr>
+<tr><td style="width:48%">Configuration</td><td style="width:52%">Active Serial x4</td></tr>
+<tr><td style="width:48%">Card model</td><td style="width:52%"><code>YN400GA7B041C</code></td></tr>
 </table>
 
 </td>
@@ -237,128 +246,150 @@ YuanSec 以 FPGA 并行计算为数据面，把检测与密码运算搬到硬件
 </tr>
 </table>
 
-端口模式随固件编译选定，上板后按链路协商生效；速率切换只改 MAC 与链路层配置，verbs 接口与上层软件栈保持不变。互通性以 NVIDIA ConnectX-7 为对端验证。PCIe Gen5 x16 的主机侧带宽与 400GbE 线速基本对等，避免主机接口先成为瓶颈。
+The port mode is chosen at firmware build time and takes effect after link negotiation; switching rate changes only MAC and link-layer configuration, leaving the verbs interface and the software stack untouched. Interoperability is validated against NVIDIA ConnectX-7. PCIe Gen5 x16 keeps the host-side bandwidth roughly at parity with 400GbE line rate, so the host interface does not become the first bottleneck.
 
-## 8 软件环境
+## 8 Software Environment
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
 
 <table width="100%" style="width:100%">
-<tr><th style="width:22%"><strong>项</strong></th><th style="width:18%"><strong>版本</strong></th><th style="width:60%"><strong>说明</strong></th></tr>
-<tr><td style="width:22%">操作系统</td><td style="width:18%">Ubuntu 22.04，内核 <code>5.15.0-203-generic</code></td><td style="width:60%">X86_64 / ARM_64 双架构；上板验证环境为 X86_64，驱动 vermagic 须与 <code>uname -r</code> 一致</td></tr>
-<tr><td style="width:22%">主机架构</td><td style="width:18%">X86_64、ARM_64</td><td style="width:60%">驱动、provider 与工具链均在两种架构上提供构建路径</td></tr>
-<tr><td style="width:22%">RDMA 用户态</td><td style="width:18%">rdma-core v66（随本仓库编译，PABI 65）</td><td style="width:60%">provider 与 rdma-core 同源编译，无稳定外部 ABI，须随架构重编</td></tr>
-<tr><td style="width:22%">系统 RDMA 栈</td><td style="width:18%">DOCA 3.5.0</td><td style="width:60%">与本栈隔离共存，无需卸载</td></tr>
-<tr><td style="width:22%">CUDA</td><td style="width:18%">12.4</td><td style="width:60%">仅 NCCL / GPUDirect RDMA 场景需要（T4 = sm_75，<code>NVCC_GENCODE=compute_75,sm_75</code>）</td></tr>
-<tr><td style="width:22%">NCCL</td><td style="width:18%">2.22.3</td><td style="width:60%">源码编译，已验证兼容 2.19.3–2.22.3 区间</td></tr>
-<tr><td style="width:22%">nccl-tests</td><td style="width:18%">v2.21.1</td><td style="width:60%">NCCL 2.21 / 2.22 API 对应的测试集，<code>all_reduce_perf</code> 双机</td></tr>
-<tr><td style="width:22%">仿真器</td><td style="width:18%">Verilator 5.032</td><td style="width:60%">需源码编译（apt 的 4.038 不支持 <code>--timing</code>），装到 <code>/opt/verilator</code> 并加入 <code>PATH</code></td></tr>
-<tr><td style="width:22%">仿真框架</td><td style="width:18%">cocotb 1.9.2 · cocotb-bus 0.3.0 · cocotbext-axi 0.1.28</td><td style="width:60%">台子按 cocotb 1.9 API 编写，不可随手升 2.x</td></tr>
-<tr><td style="width:22%">Python</td><td style="width:18%">3.10（Ubuntu 22.04 系统自带）</td><td style="width:60%">仿真台子与报文调试脚本</td></tr>
-<tr><td style="width:22%">编译器</td><td style="width:18%">gcc 11 / g++ 11</td><td style="width:60%">Ubuntu 22.04 默认版本，<code>5.15</code> 内核用它编译，<code>code/kernel</code> 直接 <code>make</code></td></tr>
-<tr><td style="width:22%">构建工具</td><td style="width:18%">cmake、ninja、make、autoconf/flex/bison</td><td style="width:60%">rdma-core 与 provider 用 cmake + ninja，perftest 用 autotools</td></tr>
-<tr><td style="width:22%">FPGA 工具链</td><td style="width:18%">Quartus Prime Pro 26.1.1</td><td style="width:60%">仅出固件时需要</td></tr>
+<tr><th style="width:22%"><strong>Item</strong></th><th style="width:18%"><strong>Version</strong></th><th style="width:60%"><strong>Notes</strong></th></tr>
+<tr><td style="width:22%">OS</td><td style="width:18%">Ubuntu 22.04, kernel <code>5.15.0-203-generic</code></td><td style="width:60%">X86_64 and ARM_64; on-board validation was done on X86_64, and driver vermagic must match <code>uname -r</code></td></tr>
+<tr><td style="width:22%">Host architecture</td><td style="width:18%">X86_64, ARM_64</td><td style="width:60%">Drivers, provider and tooling all have build paths on both</td></tr>
+<tr><td style="width:22%">RDMA user space</td><td style="width:18%">rdma-core v66 (built from this repository, PABI 65)</td><td style="width:60%">Provider is built against the same rdma-core tree; no stable external ABI, so it must be rebuilt per architecture</td></tr>
+<tr><td style="width:22%">System RDMA stack</td><td style="width:18%">DOCA 3.5.0</td><td style="width:60%">Coexists in isolation, no uninstall needed</td></tr>
+<tr><td style="width:22%">CUDA</td><td style="width:18%">12.4</td><td style="width:60%">Only needed for NCCL / GPUDirect RDMA (T4 = sm_75, <code>NVCC_GENCODE=compute_75,sm_75</code>)</td></tr>
+<tr><td style="width:22%">NCCL</td><td style="width:18%">2.22.3</td><td style="width:60%">Built from source; verified compatible with the 2.19.3–2.22.3 range</td></tr>
+<tr><td style="width:22%">nccl-tests</td><td style="width:18%">v2.21.1</td><td style="width:60%">Test suite matching the NCCL 2.21 / 2.22 API; two-node <code>all_reduce_perf</code></td></tr>
+<tr><td style="width:22%">Compilers</td><td style="width:18%">gcc 11 / g++ 11</td><td style="width:60%">Ubuntu 22.04 default; the <code>5.15</code> kernel is built with it, so <code>code/kernel</code> builds with a plain <code>make</code></td></tr>
+<tr><td style="width:22%">Build tools</td><td style="width:18%">cmake, ninja, make, autoconf/flex/bison</td><td style="width:60%">cmake + ninja for rdma-core and the provider, autotools for perftest</td></tr>
+<tr><td style="width:22%">FPGA toolchain</td><td style="width:18%">Quartus Prime Pro 26.1.1</td><td style="width:60%">Used only to produce firmware</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-## 9 快速开始
+## 9 Quick Start
 
-### 9.1 准备环境
+### 9.1 Prepare the environment
 
-- Ubuntu 22.04，X86_64 或 ARM_64 主机；Quartus Prime Pro **26.1.1**（仅编译固件需要）
-- 仿真需 Verilator 5.032（源码编译）与 cocotb 1.9.2
-- 系统依赖可用 `./deploy/yuanrdma_install.sh --check` 体检、`sudo ./deploy/yuanrdma_install.sh` 补齐，详见 [INSTALL.md](INSTALL.md)。
-  用户态软件包 `YuanNIC_User_Package` 也带了安装指南（包根目录 `INSTALL.md`）和这个脚本（`tools/yuanrdma_install.sh`），
-  拿到包后在包目录里执行 `./tools/yuanrdma_install.sh --check` 即可
+- Ubuntu 22.04 on an X86_64 or ARM_64 host; Quartus Prime Pro **26.1.1** (only needed to build firmware)
+- Check system dependencies with `./deploy/yuanrdma_install.sh --check` and install missing ones with `sudo ./deploy/yuanrdma_install.sh`; see [INSTALL.md](INSTALL.md) (Chinese).
+  The user package `YuanNIC_User_Package` also ships the installation guide (`INSTALL.md` at the package root) and this script (`tools/yuanrdma_install.sh`),
+  so after unpacking you can run `./tools/yuanrdma_install.sh --check` inside the package directory
 
-### 9.2 烧写、加载驱动与测试
+### 9.2 Flash, load drivers and test
 
 ```bash
-cd deploy                                  # 在仓库根目录下进入
-./flash_and_init.sh --flash <镜像版本>     # 烧写固件 → PCIe 重枚举 → 加载驱动 → 配网 → 自检
-./flash_and_init.sh                        # 不烧写，只重新拉起驱动与网络
-ibv_devinfo -d yuanrdma0                   # 应看到 PORT_ACTIVE
-./roce_perf_test.sh --label <镜像版本>     # 与 ConnectX-7 双向跑全套 perftest
+cd deploy                                  # from the repository root
+./flash_and_init.sh --flash <image>        # flash → PCIe re-enumerate → load drivers → configure network → self-check
+./flash_and_init.sh                        # no flashing; just bring drivers and network back up
+ibv_devinfo -d yuanrdma0                   # expect PORT_ACTIVE
+./roce_perf_test.sh --label <image>        # full bidirectional perftest suite against ConnectX-7
 ```
 
-JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（测试拓扑、两台服务器的配置、启动方法、结果判读与参考值）的完整步骤见
-[《YuanNIC-NH400-C 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)（另有 [docx 版](docs/manual/YuanNIC-NH400网卡使用手册.docx)）。
-板卡概览、FPGA 资源、全部引脚与 JTAG 接线见 [《YuanNIC-400G-C 板卡资源和引脚手册》](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx)。
+Step-by-step instructions for JTAG flashing, online firmware upgrade, MAC/SN provisioning and the perftest baseline
+(test topology, configuration of both servers, how to run the tests, how to read the results, reference values) are in the
+[YuanNIC-NH400-C user manual](docs/manual/YuanNIC-NH400网卡使用手册.pdf) (Chinese; also available as [docx](docs/manual/YuanNIC-NH400网卡使用手册.docx)).
+Board overview, FPGA resources, the full pinout and JTAG wiring are in the [YuanNIC-400G-C board resource and pinout manual](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx) (Chinese).
 
-## 10 重点功能与路线图
+## 10 Key Capabilities and Roadmap
 
-### 10.1 重点功能
+### 10.1 Key capabilities
 
-`[x]` 为已完成，`[ ]` 为进行中或规划中。
+`[x]` marks what is done; `[ ]` marks work in progress or planned.
 
-- **RDMA 传输（RoCEv2）**
-  - [x] RC：Write / Write with Immediate / Read / Send / Send with Immediate，PSN、ACK / NAK、重传、ICRC 全部硬件完成
-  - [x] UD：Send / Send with Immediate（带 DETH），上板功能验证通过
-  - [x] 重传按 IBTA 规范：每个 PSN 缺口一个 NAK-SEQ，NAK-SEQ / 隐式 NAK / 超时共用 `retry_count`，与 ConnectX-7 互通验证
-  - [x] 同卡环回 WRITE / SEND 无损：单 QP 264 Gb/s、4 QP 375 Gb/s
-  - [x] 资源规格：QP 128（可扩至 4096）/ CQ 64 / MTT 131072 / 单 MR 512 MiB
-  - [x] 同卡环回 RDMA Read 单独运行无损：单 QP 207 Gb/s、4 QP 378 Gb/s（应答方按环回信用逐 chunk 门控）
-  - [ ] 同卡环回 RDMA Read 与线路流量并发时无损：环回 FIFO 仍可能溢出，靠重传恢复，待改进合流与环回信用
-- **性能**
-  - [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶
-  - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 370 Gb/s
-  - [x] 时延（typical）：写 2.65–2.72 µs，发送 2.86–2.90 µs
-  - [x] RoCE 引擎 250 MHz，时序全部收敛
-  - [ ] 单 QP RDMA Read（作客户端约 207 Gb/s、作服务端约 86 Gb/s）与单 QP 接收（约 264 Gb/s）提速
-- **perftest 测试**
-  - [x] 原版 perftest 不改代码运行：`ib_write_bw` / `ib_read_bw` / `ib_send_bw` 及对应时延用例，两个方向
-  - [x] 多 QP（`-q`）、UD（`-c UD`）、rdma_cm 建链（`-R`）、GPU 显存（`--use_cuda_dmabuf`）
-  - [x] 一键测试：`roce_perf_test.sh`（RC 六项 × 两个方向，失败自动诊断）、`roce_func_test.sh`（多 QP、UD、CM 互通、本机环回、NCCL、GPUDirect）
-- **建链与互通**
-  - [x] 标准 rdma-core（v66）provider 与 verbs 接口，应用无需修改
-  - [x] RoCE CM：`rping`、`ucmatose`（含多连接）、`rdma_server` / `rdma_client`、UD 的 `udaddy`、perftest `-R`，两个方向全部通过
-  - [x] 本机环回 CM：客户端与服务端在同一块卡上也能经 `rdma_cm` 建链收发
-  - [x] 与 NVIDIA ConnectX-7 双向互通
-- **NCCL 集合通信**
-  - [x] NCCL 自带的 IB verbs 插件零改造运行（`NCCL_IB_HCA=yuanrdma0`）
-  - [x] 双机六类集合通信（AllReduce / AllGather / ReduceScatter / Broadcast / AllToAll / SendRecv）经 RoCE 传输，数据校验全部正确
-  - [x] 兼容 NCCL 2.19.3–2.22.3
-  - [ ] 面向集合通信的通信库：多 QP 调度、拥塞反馈与重传收敛成可复用原语，上层无需自己管理 QP 并行度
+- **RDMA transport (RoCEv2)**
+  - [x] RC: Write / Write with Immediate / Read / Send / Send with Immediate, with PSN, ACK / NAK, retransmission and ICRC all in hardware
+  - [x] UD: Send / Send with Immediate (with DETH), validated on board
+  - [x] Retransmission per the IBTA specification: one NAK-Sequence per PSN gap; NAK-Sequence, implied NAK and timeouts share `retry_count`; verified against ConnectX-7
+  - [x] Lossless on-card loopback for WRITE / SEND: 264 Gb/s for one QP, 375 Gb/s for 4 QPs
+  - [x] Resources: 128 QPs (scalable to 4096) / 64 CQs / 131072 MTT entries / 512 MiB per MR
+  - [x] Lossless on-card loopback for RDMA Read on its own: 207 Gb/s for one QP, 378 Gb/s for 4 QPs (per-chunk credit at the responder)
+  - [ ] Lossless on-card loopback for RDMA Read under concurrent wire traffic: the loopback FIFO can still overflow and recovery falls back to retransmission
+- **Performance**
+  - [x] One QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the transmit direction is capped by port bandwidth
+  - [x] Receive with 4 QPs reaches the port ceiling: 370 Gb/s `ib_write_bw` with YuanNIC as server, 370 Gb/s `ib_read_bw` with YuanNIC as client
+  - [x] Latency (typical): write 2.65–2.72 µs, send 2.86–2.90 µs
+  - [x] RoCE engine at 250 MHz with timing fully closed
+  - [ ] Faster single-QP RDMA Read (about 207 Gb/s as client, about 86 Gb/s as server) and single-QP receive (about 264 Gb/s)
+- **perftest**
+  - [x] Unmodified upstream perftest: `ib_write_bw` / `ib_read_bw` / `ib_send_bw` and the matching latency tests, in both directions
+  - [x] Multiple QPs (`-q`), UD (`-c UD`), `rdma_cm` connection setup (`-R`), GPU memory (`--use_cuda_dmabuf`)
+  - [x] One-command test scripts: `roce_perf_test.sh` (six RC tests × both directions, with automatic diagnostics on failure) and `roce_func_test.sh` (multi-QP, UD, CM interop, on-card loopback, NCCL, GPUDirect)
+- **Connection setup and interop**
+  - [x] Standard rdma-core (v66) provider and verbs interface; applications need no changes
+  - [x] RoCE CM: `rping`, `ucmatose` (including multiple connections), `rdma_server` / `rdma_client`, UD `udaddy` and perftest `-R` all pass in both directions
+  - [x] On-card loopback CM: client and server on the same card can connect and exchange data through `rdma_cm`
+  - [x] Bidirectional interop with NVIDIA ConnectX-7
+- **NCCL collectives**
+  - [x] NCCL's built-in IB verbs plugin runs unmodified (`NCCL_IB_HCA=yuanrdma0`)
+  - [x] Six collective types across two nodes (AllReduce / AllGather / ReduceScatter / Broadcast / AllToAll / SendRecv) over RoCE, with all data checks passing
+  - [x] Compatible with NCCL 2.19.3–2.22.3
+  - [ ] A collective communication library: multi-QP dispatch, congestion feedback and retransmission consolidated into reusable primitives, so upper layers no longer manage QP parallelism
 - **GPUDirect RDMA**
-  - [x] `dma-buf` MR 注册（`ibv_reg_dmabuf_mr`），内核 5.12 及以上
-  - [x] perftest 直接收发 GPU 显存：write / read / send，两个方向
-  - [x] NCCL 本端 GDRDMA：网卡直接读写显存，六类集合通信数据校验正确
-- **KV-Cache 跨节点搬运**
-  - [x] 所需原语：RDMA Write / Write with Immediate / Read 直达 GPU 显存（`dma-buf`），单 MR 512 MiB，128 QP 并发
-  - [ ] P/D 分离推理中 KV Cache 传输框架的适配与上板验证
-- **无损网络与拥塞控制**
-  - [x] PFC 按优先级门控（IEEE 802.1Qbb）与 802.3x PAUSE
-  - [x] RoCE 数据帧与 PAUSE / PFC 帧在网卡内过滤，不进 netdev
-  - [x] DCQCN（RP / NP / CNP）覆盖 128 QP，参数全寄存器在线可调
-- **端口、平台与运维**
-  - [x] 1x400G / 1x200G / 1x100G / 1x40G 端口模式
-  - [x] PCIe Gen5 x16，X86_64 与 ARM_64 双架构软件栈
-  - [x] `yuancli`（参数配置、计数器、卡死快照）、`ynictrl`（固件在线升级）、`show_gids`、`ibstat`
+  - [x] `dma-buf` MR registration (`ibv_reg_dmabuf_mr`), kernel 5.12 and later
+  - [x] perftest sends and receives GPU memory directly: write / read / send, in both directions
+  - [x] NCCL with local GDRDMA: the NIC reads and writes GPU memory directly, with all six collective types passing data checks
+- **Cross-node KV-Cache transfer**
+  - [x] The required primitives: RDMA Write / Write with Immediate / Read straight into GPU memory (`dma-buf`), 512 MiB per MR, 128 concurrent QPs
+  - [ ] Integration with KV Cache transfer frameworks for prefill/decode disaggregated inference, validated on board
+- **Lossless networking and congestion control**
+  - [x] Per-priority PFC gating (IEEE 802.1Qbb) and 802.3x PAUSE
+  - [x] RoCE data frames and PAUSE / PFC frames filtered on the card, kept off the netdev path
+  - [x] DCQCN (RP / NP / CNP) across all 128 QPs, every parameter register-tunable at run time
+- **Ports, platforms and operations**
+  - [x] 1x400G / 1x200G / 1x100G / 1x40G port modes
+  - [x] PCIe Gen5 x16; software stack on both X86_64 and ARM_64
+  - [x] `yuancli` (configuration, counters, hang snapshots), `ynictrl` (online firmware upgrade), `show_gids`, `ibstat`
 
-### 10.2 扩大适配场景
+### 10.2 Broader workload coverage
 
-以现有能力为基础——标准 verbs 接口、RoCE CM、NCCL 六类集合通信、GPUDirect RDMA（`dma-buf`）、128 QP 与 PFC / DCQCN——把应用从双机验证扩展到真实的 AI 业务负载：
+Building on what works today — the standard verbs interface, RoCE CM, six NCCL collective types, GPUDirect RDMA (`dma-buf`), 128 QPs and PFC / DCQCN — we will take the card from two-node validation to real AI workloads:
 
-- **AI 训练**：NCCL 从双机扩展到多机多卡，覆盖数据 / 张量 / 流水线并行与 MoE 专家并行（AllToAll 密集）的通信模式；在共享以太交换网上完成 PFC 与 DCQCN 的规模化上板验证，守住大规模集群的集合通信带宽。
-- **AI 推理**：面向 P/D 分离部署（如 vLLM、SGLang），把 prefill 节点生成的 KV Cache 经 GPUDirect RDMA 直接写入 decode 节点显存，省掉主机内存中转；适配主流 KV Cache 传输层（如 Mooncake Transfer Engine、NIXL），推理框架无需感知网卡差异。
-- **KV-Cache 池化与分层存储**：长上下文与多轮对话让 KV Cache 远超单卡显存，借助 RDMA Read / Write 与大 MR，把 KV Cache 卸载到远端 CPU 内存池或 NVMe-oF 存储、按需拉回显存，用网络带宽换显存容量。
-- **NCCL 与集合通信**：跟进 NCCL 新版本，支持每连接多 QP 与两端 GPUDirect；结合 10.1 中规划的集合通信库，优化 AllReduce / AllToAll 等热点集合；同时完善多厂商网卡与交换机的互通矩阵。
+- **AI training**: scale NCCL from two nodes to many nodes and GPUs, covering data / tensor / pipeline parallelism and MoE expert parallelism (AllToAll-heavy); validate PFC and DCQCN at scale on shared Ethernet fabrics to hold collective bandwidth in large clusters.
+- **AI inference**: for prefill/decode disaggregated serving (for example vLLM and SGLang), write the KV Cache produced on prefill nodes straight into decode-node GPU memory over GPUDirect RDMA, with no host-memory staging; integrate with mainstream KV Cache transfer layers (for example Mooncake Transfer Engine and NIXL) so inference frameworks need not care which NIC they run on.
+- **KV-Cache pooling and tiered storage**: long contexts and multi-turn conversations push the KV Cache far beyond one GPU's memory; with RDMA Read / Write and large MRs, offload it to remote CPU memory pools or NVMe-oF storage and pull it back into GPU memory on demand, trading network bandwidth for GPU memory capacity.
+- **NCCL and collectives**: keep up with new NCCL releases, add multiple QPs per connection and GPUDirect on both ends; together with the collective library planned in 10.1, optimize hot collectives such as AllReduce and AllToAll; and broaden the interop matrix across NIC and switch vendors.
 
-### 10.3 800G（2027 年目标）
+### 10.3 800G (2027 target)
 
-面向下一代互联的架构预研与实现：链路层带宽翻倍的时序收敛、更大 QP 规模下的缓存与调度开销，以及配套软件栈的适配。
+Architecture research and implementation for the next interconnect generation: timing closure at twice the link bandwidth, cache and scheduling overhead at larger QP scales, and the corresponding software stack.
 
-## 11 参与开发
+### 10.4 Known issues
 
-YuanRDMA 旨在成为可开源、可学习、可扩展的 RDMA 网卡平台：RTL、驱动、provider、仿真台与测试工具全部在仓库内，改动可以离线验证再上板。我们希望降低高性能网络的研究与工程门槛，让协议机制、拥塞控制、传输可靠性这些问题能在真实的 400G 硬件上被验证，而不是停留在仿真或纸面。
+Published rather than buried — these are the things we know are not right yet. If any of them matters to your workload, tell us; the issues with the most outside interest get worked first.
 
-有意参与的单位或个人，欢迎通过邮件 [hfli@yuangrid.com](mailto:hfli@yuangrid.com) 或电话 / 微信 18362630238 与我们联系。
+| Issue | Current behaviour | Where it stands |
+| --- | --- | --- |
+| Single-QP RDMA Read | 206.7 Gb/s as client, 85.9 Gb/s as server (51.7% / 21.5% of line rate). At 4 QPs, read reaches 370.3 (client) / 327.7 (server). | The weakest single-QP path. Read is request-gated at the responder; the batching and pipelining work is on the roadmap. Multi-QP workloads are unaffected. |
+| Single-QP receive | About 264 Gb/s (66% of line rate) with one QP, versus 370.3 Gb/s at 4 QPs. | Receive scaling is per-QP, so it is a batching limit rather than a port limit. |
+| On-card loopback RDMA Read with concurrent wire traffic | Loopback READ on its own is lossless, but when it runs alongside wire traffic the loopback FIFO can overflow and frames are dropped, recovered by retransmission. | Known limit; the credit scheme currently applies per chunk at the responder only. |
+| Multi-node NCCL | Validated on two nodes only. Six collective types pass data checks. | Not yet validated at cluster scale. We are actively looking for multi-node test partners — this is the main reason we loan evaluation cards. |
+| IBGDA | GPU ringing the doorbell itself; on-board validation in progress. | Not claimed as supported yet. Use the CPU doorbell path. |
+| KV Cache transfer frameworks (NIXL, Mooncake) | The primitives are in place — RDMA Write / Write with Immediate / Read into GPU memory via `dma-buf`, 512 MiB per MR, 128 QPs. Framework integration is not. | On the roadmap; see 10.2. |
+| Operating system coverage | On-board validation is on Ubuntu 22.04, kernel 5.15. Other distributions are untested. | Driver builds against `uname -r`; reports from other distributions are welcome and are a good issue to open. |
+| Firmware build | Requires Quartus Prime Pro 26.1.1 and an Altera IP licence. | There is no prebuilt image in this repository; see "What is open, and what you need". |
 
-RTL 修改后至少完成综合与时序分析。不提交 Quartus 生成物（`qdb/`、`dni/`、`output_files/`）。文档以中文为主，技术名词保留英文。
+## 11 Contributing
 
-## 12 许可证
+YuanRDMA aims to be an open, learnable and extensible RDMA NIC platform: RTL, drivers, provider and test tooling live in this repository, and the card is measured on real 400G hardware rather than in a datasheet. We want to lower the bar for high-performance networking research and engineering, so that questions about protocol mechanics, congestion control and transport reliability get answered on hardware you can run.
 
-`code/github/` 下的第三方开源项目遵循各自的许可证。板卡工程中源自合作方的 RTL 与参考设计受授权约束，保留原有 license 头，不对外分发。其余部分版权归垣易科技（YuanGrid）所有。
+Ways in, roughly in order of how much they help:
+
+- **Bug reports and interop reports.** Something did not work against your switch, your NIC, your distribution, your workload. Open an issue with the template that fits — the environment and the exact commands matter more than a tidy write-up.
+- **Reproduction attempts.** Re-run section 6 on your own hardware and tell us what you got. A result that differs is more useful to us than one that matches, as long as the conditions are written down.
+- **Evaluation hardware.** If you are at a university, a national lab or a research group and want to work on congestion control, retransmission or transport architecture, we loan cards. The deal is a short agreement, 30–60 days, and a one-page write-up of what you found — negative results included. Ask us for the terms.
+- **Upstream work.** Our own engineers work in rdma-core, DPDK and the NCCL ecosystem; patches and interop reports go there rather than staying in this repository. If you are doing similar work, we would rather coordinate than duplicate it.
+- **Teaching material.** The RTL is used as course material. If you want to build a lab around it, ask — we will help.
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, and use the issue templates for bugs, interop reports and evaluation requests. After any RTL change, at minimum run synthesis and timing analysis. Do not commit Quartus outputs (`qdb/`, `dni/`, `output_files/`).
+
+**Contact.** [sales@yuangrid.com](mailto:sales@yuangrid.com) for evaluation cards, pricing and commercial enquiries. [hfli@yuangrid.com](mailto:hfli@yuangrid.com) for technical discussion. We are in China (UTC+8) and reply to email within two business days; if a thread goes quiet for longer than that, assume it was missed and send it again. We are happy to move to a call or to Slack Connect once there is something concrete to talk about. GitHub issues and Discussions are read by the engineers who write the RTL.
+
+## 12 License
+
+Third-party open-source projects under `code/github/` follow their own licenses. RTL and reference designs derived from partners in the board projects are subject to their license terms, keep their original license headers, and are not redistributed. Everything else is copyright YuanGrid.
+
+If you use YuanRDMA in academic work, see [CITATION.cff](CITATION.cff) for how to cite it.
