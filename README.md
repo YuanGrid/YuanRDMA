@@ -101,7 +101,7 @@ Organisations and individuals interested in taking part are welcome to email [sa
 
 Only WQE submission and CQE collection cross PCIe — data-plane packets enter and leave through the F-tile MAC and are assembled and parsed inside the engine, never touching the host software stack.
 
-![YuanNIC on-card data path](docs/image/on-card-datapath.png)
+![YuanNIC on-card data path](docs/image/on-card-datapath-en.png)
 
 From the wire up: 400G QSFP-112 through the F-tile Ethernet Hard IP (MAC + PCS + RS-FEC); traffic management handles priority queues, the PFC gate and RX classification (RoCE UDP 4791 to the engine, everything else to netdev); the RoCEv2 transport engine does TX assembly and RX parsing, PSN and retransmission, ICRC generation and checking, and DCQCN's RP rate limiting and CNP generation; the host interface maintains the doorbell, QPC / CQC tables, MR / MTT translation cache and CQ / EQ; the DMA layer ties both sides together with AXI MCDMA's BAM (CSR / doorbell), BAS (engine-initiated WQE fetch and CQE write-back) and MCDMA (netdev). Port rate only affects the MAC and link-layer configuration — engine and software stack stay the same.
 
@@ -109,7 +109,7 @@ From the wire up: 400G QSFP-112 through the F-tile Ethernet Hard IP (MAC + PCS +
 
 The full path of one RDMA operation, from application submission to usable data on the peer. Three control paths coexist and share the same verbs semantics and completion queue, so applications never distinguish them: regular verbs (the CPU builds and submits the WQE), IBGDA (the GPU rings the doorbell itself) and GPUDirect RDMA (data moves directly between GPU memory and the NIC, with no CPU staging).
 
-![YuanNIC control and data paths](docs/image/control-path.png)
+![YuanNIC control and data paths](docs/image/control-path-en.png)
 
 1. The application calls `ibv_post_send`, builds a WQE in host memory, writes it to the SQ and rings the doorbell (BAR2 UAR page, WC-mapped).
 2. The NIC DMA-fetches the WQE, checks `lkey / rkey` against the QPC and translates through the MTT to a physical address.
