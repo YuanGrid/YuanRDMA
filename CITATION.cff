@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: YuanRDMA
+message: >-
+  If you use YuanRDMA in academic work, please cite it using the metadata below.
+  If the specific firmware image matters to your result — and for performance
+  work it usually does — please state it in the text as well, since the numbers
+  in the README move between images.
+type: software
+authors:
+  - name: YuanGrid Technology (Suzhou) Co., Ltd.
+    address: Suzhou, China
+    website: http://www.yuangrid.com
+repository-code: https://github.com/YuanGrid/YuanRDMA
+url: http://www.yuangrid.com
+abstract: >-
+  YuanRDMA is the FPGA-based 400G RoCEv2 RDMA SmartNIC from YuanGrid, shipped as
+  the YuanNIC product line. The RDMA transport engine is native to the FPGA and
+  presents a standard libibverbs / rdma-core provider to the host, so unmodified
+  perftest, rdma_cm and NCCL work against it. RTL, kernel drivers, the user-space
+  provider and the on-board test tooling are released under Apache-2.0.
+keywords:
+  - RDMA
+  - RoCEv2
+  - FPGA
+  - SmartNIC
+  - congestion control
+  - DCQCN
+  - PFC
+  - high-performance networking
+license: Apache-2.0
+version: V26.12.04-B0145
+date-released: 2026-12-05

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Commercial enquiry, pricing or an evaluation card
+    url: mailto:sales@yuangrid.com
+    about: Sales and evaluation hardware. Technical questions are better as an issue, where the engineers see them.
+  - name: Technical discussion
+    url: https://github.com/YuanGrid/YuanRDMA/discussions
+    about: Questions about the architecture, the protocol engine, or how to approach a change.
