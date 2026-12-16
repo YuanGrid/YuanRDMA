@@ -41,10 +41,10 @@
 #   CABLE         JTAG 线，默认取 `jtagconfig` 列出的第一根（USB 口号重启后会变，
 #                 写死 [1-1] 会报 213013 cable not detected）
 #   DEVICE_INDEX  器件索引（只对 --sram 烧 .sof 有意义），默认 1
-#   CFG_DEVICE    配置器件名（只对 --flash 烧 .jic 有意义），默认 MX66U2G，与 JIC 里记录的
-#                 flash 器件一致。**尚未在实卡上核对**，
-#                 如果 quartus_pgm 报器件名不认识，用 `quartus_pgm --list` 或
-#                 Programmer GUI 的 Auto Detect 看实际型号后覆盖本变量
+#   CFG_DEVICE    配置器件名（只对 --flash 烧 .jic 有意义），**仅用于烧写前的提示打印**，
+#                 不再传给 quartus_pgm。26.1 起 quartus_pgm 不接受旧版
+#                 "pvi;<器件名>;<file>" 写法，器件型号已编在 .jic 里（各板
+#                 fpga_gen_jic.pfg 的 flash_device；A 卡 MT25QU02G、C 卡 MX66U2G）。
 #   QUARTUS_BIN   quartus_pgm 所在目录（只有 --flash / --sram 才用）。不设时依次找：PATH 里的
 #                 quartus_pgm、$QUARTUS_ROOTDIR/bin、/opt/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin、
 #                 $HOME/{altera_pro,intelFPGA_pro}/<版本>/quartus/bin（多个版本取版本号最大的）
@@ -395,15 +395,18 @@ if [ "$FLASH_MODE" != 0 ]; then
 
     # 两种烧写的 quartus_pgm 命令不一样，日志格式也不一样：
     #   .sof（F8.7 烧 SRAM）  -o "p;<file>@<device_index>"     日志出 "Configuration succeeded"
-    #   .jic（烧配置 flash）   -o "pvi;<cfg_dev>;<file>"        日志走 erase -> program -> verify，
+    #   .jic（烧配置 flash）   -o "pvbi;<file>"                 日志走 erase -> program -> verify，
     #                                                          成功字样是 "Successfully performed operation(s)"
-    # jic 的配置器件名由 CFG_DEVICE 决定（见文件头环境变量说明）；烧 jic 不需要 device index，
-    # 器件在 JTAG 链上的位置由 SFL/load 决定。
+    # 26.1 起 quartus_pgm 的操作串废掉了旧版 "pvi;<配置器件名>;<file>" 写法：
+    # 现在只认 "<操作>;<输入文件>@<器件索引>"（见 quartus_pgm --help=operation），
+    # 器件名会被当成输入文件，报 "Error (213009): File name \"MT25QU02G\" does not exist"。
+    # 配置器件型号本来就编在 .jic 里（fpga_gen_jic.pfg 的 flash_device / flash_loader），
+    # 命令行不用再给。pvbi = 编程 + 校验 + 空片检查 + initialize bridge，是 26.1 对 .jic 的标准写法。
+    # 烧 jic 不需要 device index，器件在 JTAG 链上的位置由 SFL/load 决定。
     if [ "$FLASH_MODE" = 1 ]; then
-        PGM_OP="pvi;$CFG_DEVICE;$IMG"
+        PGM_OP="pvbi;$IMG"
         PGM_TIMEOUT=$FLASH_TIMEOUT
-        printf '   配置器件: %s（可用 CFG_DEVICE 覆盖）\n' "$CFG_DEVICE"
-        warn "CFG_DEVICE=$CFG_DEVICE 未经实卡核对；若 quartus_pgm 报器件名不认识，用 Programmer GUI 的 Auto Detect 确认后覆盖该变量"
+        printf '   配置器件: %s（编在 %s 里，命令行不再需要）\n' "${CFG_DEVICE:-按 .jic 内的 flash_device}" "$(basename "$IMG")"
     else
         PGM_OP="p;$IMG@$DEVICE_INDEX"
         PGM_TIMEOUT=$SRAM_TIMEOUT
