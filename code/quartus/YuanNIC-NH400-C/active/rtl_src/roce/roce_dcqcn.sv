@@ -332,6 +332,15 @@ module roce_dcqcn #(
         end
     end
     wire ev_cnp_any = |ev_cnp_vec;
+    // one-hot → 索引（event_cnp 每拍至多一位置 1，顶层 gen_cnp_dec 保证）。
+    // 用「位或」折叠而不是优先编码器：LANE_QPS = 32 时 5 位，各级或门，深度浅。
+    reg  [QP_LW-1:0] cnp_hit;
+    integer cb;
+    always @* begin
+        cnp_hit = {QP_LW{1'b0}};
+        for (cb = 0; cb < LANE_QPS; cb = cb + 1)
+            if (ev_cnp_vec[cb]) cnp_hit = QP_LW'(cb);
+    end
 
     // ================================================================ 全局计数
     reg  [31:0] cnt_g [0:CNT_COUNT-1];
@@ -570,6 +579,11 @@ module roce_dcqcn #(
     reg  [31:0] leaked;   // 信用补充中间变量
     reg  [28:0] credit_sum;  // credit + rc<<8 的和（含第 28 位，用于饱和判定）
     reg  [32:0] credit_dif;  // leaked - cost（含借位位）
+    // bc 单份累加（只对事件命中的那一个 QP 算）
+    reg  [QP_LW-1:0] bc_hit;
+    reg  [23:0] bc_cur;
+    reg  [24:0] bc_sum;
+    reg  [23:0] bc_next;
 
     always @(posedge clk) begin
         if (rst || clear_pulse) begin
@@ -622,11 +636,18 @@ module roce_dcqcn #(
 
             // ---- bc：每发包对目标 QP 累加（S2 清零覆盖不到时才加；
             //      与改前同：清零的那拍同 QP 的累加跳过，后写者胜的语义不变）
+            // 改成「按索引单写 + 单份加法器」。改前是 LANE_QPS 份
+            //   (qp_bc[qi] + len > cfg_inc_bytes ? cfg_inc_bytes : qp_bc[qi] + len)
+            //   并行算、由比较器选一路——32 份 24 位加法 + 24 位比较。
+            //   事件本来就只命中一个 QP（ev_tx_qp），所以这里算一份、写对应表项，
+            //   各表项的更新值与改前逐位相同（其余表项保持，语义不变）。
             if (ev_tx_v) begin
-                for (qi = 0; qi < LANE_QPS; qi = qi + 1)
-                    if ((ev_tx_qp == qi[QP_LW-1:0]) && !((do_inc_eff || do_red_hit) && (sq_q == qi[QP_LW-1:0])))
-                        qp_bc[qi] <= ((qp_bc[qi] + {11'd0, ev_tx_len}) > cfg_inc_bytes) ?
-                                     cfg_inc_bytes : (qp_bc[qi] + {11'd0, ev_tx_len});
+                bc_hit  = ev_tx_qp;
+                bc_cur  = qp_bc[ev_tx_qp];
+                bc_sum  = {1'b0, bc_cur} + {11'd0, ev_tx_len};
+                bc_next = (bc_sum > {1'b0, cfg_inc_bytes}) ? cfg_inc_bytes : bc_sum[23:0];
+                if (!((do_inc_eff || do_red_hit) && (sq_q == ev_tx_qp)))
+                    qp_bc[bc_hit] <= bc_next;
             end
 
             // ---- 全局计数
@@ -640,14 +661,14 @@ module roce_dcqcn #(
             if (dcqcn_en && (|(~tx_rate_ready))) cnt_g[CNT_STALL_TICK] <= cnt_g[CNT_STALL_TICK] + 32'd1;
 
             // ---- CNP 事件：置 cnp_seen + 计数（EN=0 只计数并清 seen）
+            // event_cnp 是 one-hot（顶层保证每拍至多一个），改前对 LANE_QPS 个表项
+            //   并行判 ev_cnp_vec[qi]；这里用 one-hot→索引取命中项，计数与 seen 都只写这一个表项。
+            //   EN=0 的清 seen 仍是全表（那是配置态，不在关键路径上）。
             if (!dcqcn_en)
                 for (qi = 0; qi < LANE_QPS; qi = qi + 1) qp_cnp_seen[qi] <= 1'b0;
             if (ev_cnp_any) begin
-                for (qi = 0; qi < LANE_QPS; qi = qi + 1)
-                    if (ev_cnp_vec[qi]) begin
-                        if (dcqcn_en) qp_cnp_seen[qi] <= 1'b1;
-                        qp_cnp_cnt[qi]  <= qp_cnp_cnt[qi] + 32'd1;
-                    end
+                if (dcqcn_en) qp_cnp_seen[cnp_hit] <= 1'b1;
+                qp_cnp_cnt[cnp_hit] <= qp_cnp_cnt[cnp_hit] + 32'd1;
             end
 
             // ---- S2 对寄存器的副作用（RAM 整字写在端口 A 块）
