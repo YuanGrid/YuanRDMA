@@ -310,6 +310,23 @@ module roce_resp
     //   输出侧的 qlo 前移（out_rd_pkt_q 命中同一 QP）和 rst_qa 清零（主状态机自己的写都在 MAIN_CLASSIFY），副本装载时把这两样算进去。
     //   仿真里在 MAIN_CLASSIFY 对数组断言（见 rd_dup_hit 下面）。
     reg  [23:0] qlo_w;
+    // 窗口只能盖住「会发出读响应」的 PSN：qlo 只在发出 PSN == qlo 的读响应时前移，盖住一个永远等不到读响应的 PSN，
+    //   qlo 就停在那里，窗口再也关不上，之后落在窗口里的重复 READ 都被判成「还在排队」，不入队、不回包。
+    //   dup_end 对所有重复请求都前移（记轮要用），下面两种重复请求要把 qlo 跟着挪：
+    //   - 重复的非 READ 请求（WRITE / SEND 的 ACK 丢了、请求方重发）：它的 PSN 没有读响应，qlo = PSN + 1（窗口关在它之后）。
+    //     不挪的后果（roce_sys test_loss 中第 8 个 READ 报 RETRY_EXC_ERR）：重复 WR_L 49 重开轮把 qlo 设成 49、dup_end 设成 50；
+    //     紧接的新 READ 50 起点等于 dup_end，按「连续」延伸成 [49, 60)；50～59 发出时都不等于 qlo，qlo 停在 49；
+    //     末包 59 丢了被续读，59 落在窗口里被判成「还在排队」，请求方重试耗尽。
+    //   - 不重开轮、PSN 晚于 dup_end 的重复 READ（同一轮中间丢了请求）：跳过的那段没有条目，qlo = 这条 READ 的 PSN
+    //     （与新请求不连续时同一做法）。
+    //   窗口之外、还在排队的旧条目照发，只是不再参与复用（最坏多回一份重复响应）。
+    // 时序：MAIN_CLASSIFY 只把（QP、新 qlo）打进这三个寄存器，下一拍在主块开头写数组（32 选 1 译码与写数据选择不跟分类逻辑串在
+    //   一拍里），dup_end / dup_restart 只是被读。晚一拍无妨：这一拍主状态机在 MAIN_ACK / MAIN_DUP_RD，不写 qlo、不装载下一包
+    //   （下一包最早在 MAIN_WRITE_BACK 之后的 MAIN_IDLE 装载）；本 QP 新入队的读响应要到 MAIN_ACK 之后才会发出。
+    //   仿真里 MAIN_CLASSIFY 的 qlo_w 断言同样覆盖它。
+    reg         qlo_fix_v;
+    reg  [QP_LW-1:0] qlo_fix_qp;
+    reg  [23:0] qlo_fix_psn;
     // 输出状态机报给主状态机的「刚刚真正发出去一包读响应」（OUT_EMIT 握手那一拍寄存一拍）。主状态机据此把 qlo 往前推。
     // 寄存一拍是为了单向：qlo 只在主状态机那一块写，输出块只读 entry / out_psn。
     reg              out_rd_pkt_q;
@@ -1347,6 +1364,7 @@ module roce_resp
             qp_pf_hold <= '1;
             // 等待兜底：等待计时只在**本块**驱动（预取器块只读）——多驱动是 Quartus 13264。
             rq_wait_tmr <= 13'd0;
+            qlo_fix_v   <= 1'b0;
         end else begin
             // access error 快照的「已锁存」标志：软件写窗口基址或复位清；与 capture 在同一 always 块里，
             // capture 分支（MAIN_TRANSLATE_WAIT）后写，优先级更高。
@@ -1356,6 +1374,10 @@ module roce_resp
             //   本语句在 case 之前：同拍的重开轮（下面写 qlo）与块尾 rst_qa 都覆盖它。
             if (DUP_RD_REUSE != 0 && out_rd_pkt_q && (out_rd_psn_q == qp_rd_qlo[out_rd_qp_q]))
                 qp_rd_qlo[out_rd_qp_q] <= out_rd_psn_q + 24'd1;
+            // 上一拍 MAIN_CLASSIFY 判出的 qlo 挪动（见 qlo_fix_v 声明处），写在输出侧前移之后、盖过它。
+            if (DUP_RD_REUSE != 0 && qlo_fix_v)
+                qp_rd_qlo[qlo_fix_qp] <= qlo_fix_psn;
+            qlo_fix_v <= 1'b0;
             case (main_state)
             // QPC 读 roce_tbl 的 M20K 寄存读口（地址 = rx_header.qp_index，恒发），装载拆成
             // 「命中就直接装 / 未命中先 MAIN_LOAD 一拍」两条路：
@@ -1437,6 +1459,14 @@ module roce_resp
                             //   在 qlo 之前的条目（起点更早、请求方还在等的）不归这个窗口，由一个更早的 qstart 保护。
                             qp_rd_qlo[qp_index[QP_W-1:LANE_BITS]]   <= header.psn;
                             qp_rd_start[qp_index[QP_W-1:LANE_BITS]] <= header.psn;
+                        end
+                        // 窗口 [qlo, qhi) 只能盖住「会发出读响应」的 PSN（见 qlo_fix_v 声明处）：这两种重复请求要把 qlo 挪开，
+                        //   打一拍后写（下一拍在主块开头落到数组上，盖过上面重开轮写的 qlo；qstart 照上面写）。
+                        //   只读 dup_end / dup_restart，不改它们的输入锥。
+                        if (DUP_RD_REUSE != 0 && (!is_read_request || (!dup_restart && header.psn != dup_end))) begin
+                            qlo_fix_v   <= 1'b1;
+                            qlo_fix_qp  <= dup_rd_qp;
+                            qlo_fix_psn <= is_read_request ? header.psn : header.psn + 24'd1;
                         end
                     end
                     if (is_read_request) begin
