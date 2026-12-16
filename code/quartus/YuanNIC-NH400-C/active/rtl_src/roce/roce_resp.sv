@@ -303,6 +303,13 @@ module roce_resp
     //   请求方重发的响应，它再重发一次、等队列排空就命中不了旧窗口了——自愈，不挂死。
     reg  [23:0] qp_rd_qlo   [LANE_QPS];
     reg  [23:0] qp_rd_start [LANE_QPS];
+    // 本包 QP 的 qlo 工作副本，装载拍（MAIN_IDLE / MAIN_LOAD 受理头部那一拍）按 rx_header 的局部号取好，MAIN_CLASSIFY 只读它。
+    //   原 core_clk 余量很小的一组（qp_index → qp_rd_qlo 32 选 1 → 减法 → 比较 → dup_end / rd_dup_dp 一带）；
+    //   改后 rd_win_len / rd_dup_dp 的两个操作数都是寄存器，32 选 1 挪到装载拍（与 rd_gen <= qp_rd_gen[qpd_idx] 同一做法）。
+    //   MAIN_CLASSIFY 总是紧跟装载拍、只停 1 拍，所以只要「装载那一沿之后的数组值」= 副本即可：那一沿数组上能落的写只有
+    //   输出侧的 qlo 前移（out_rd_pkt_q 命中同一 QP）和 rst_qa 清零（主状态机自己的写都在 MAIN_CLASSIFY），副本装载时把这两样算进去。
+    //   仿真里在 MAIN_CLASSIFY 对数组断言（见 rd_dup_hit 下面）。
+    reg  [23:0] qlo_w;
     // 输出状态机报给主状态机的「刚刚真正发出去一包读响应」（OUT_EMIT 握手那一拍寄存一拍）。主状态机据此把 qlo 往前推。
     // 寄存一拍是为了单向：qlo 只在主状态机那一块写，输出块只读 entry / out_psn。
     reg              out_rd_pkt_q;
@@ -1038,10 +1045,20 @@ module roce_resp
     // qhi 就是工作副本 dup_end（从 CUR 组 RAM 装进来，重开一轮 / 延伸时同拍更新）。差值按 24 位模算：正常窗口（不到
     //   2^23 包）为正；窗口已关（qlo == qhi）为 0；qlo 漂到 qhi 之后为巨值——用最高位挡掉，不会误判成命中。
     wire [QP_LW-1:0] dup_rd_qp  = qp_index[QP_W-1:LANE_BITS];
-    wire [23:0]      rd_win_len = dup_end - qp_rd_qlo[dup_rd_qp];
-    wire [23:0]      rd_dup_dp  = header.psn - qp_rd_qlo[dup_rd_qp];
+    // qlo 用装载拍取好的工作副本 qlo_w（见 qp_rd_qlo 声明处），与 qp_rd_qlo[dup_rd_qp] 在 MAIN_CLASSIFY 逐位相同。
+    wire [23:0]      rd_win_len = dup_end - qlo_w;
+    wire [23:0]      rd_dup_dp  = header.psn - qlo_w;
     wire             rd_dup_hit = (DUP_RD_REUSE != 0) && (DUP_RD_CEASE != 0) && is_read_request &&
                                   !rd_win_len[23] && (rd_dup_dp < rd_win_len);
+    // 装载那一沿数组上会落的 qlo 前移（与主块开头那句同条件，且打到本包 QP 上）
+    wire             qlo_ld_bump = (DUP_RD_REUSE != 0) && out_rd_pkt_q && (out_rd_psn_q == qp_rd_qlo[out_rd_qp_q]) &&
+                                   (out_rd_qp_q == qpd_idx);
+    // synthesis translate_off
+    always @(posedge clk) begin
+        if (!rst && main_state == MAIN_CLASSIFY && qlo_w !== qp_rd_qlo[dup_rd_qp])
+            $fatal(1, "roce_resp: MAIN_CLASSIFY 时 qlo 工作副本 %h 与 qp_rd_qlo[%0d] = %h 不同", qlo_w, dup_rd_qp, qp_rd_qlo[dup_rd_qp]);
+    end
+    // synthesis translate_on
 
     // ------------------------------------------------------------ 包尾的下一值（组合）
     // FINISH / ACK / WRITE_BACK 三态的输入全部来自工作副本和 header，彼此没有先后依赖，
@@ -1374,6 +1391,7 @@ module roce_resp
                         cursor_key <= qpd_load_cur.cursor_key;  cursor_address <= qpd_load_cur.cursor_address;  cursor_remaining <= qpd_load_cur.cursor_remaining;
                         cursor_offset <= qpd_load_cur.cursor_offset;  cursor_wqe_index <= qpd_load_cur.cursor_wqe_index;
                         rd_gen  <= qp_rd_gen[qpd_idx];  dup_act <= qpd_load_ack.dup_act;
+                        qlo_w   <= rst_qa ? 24'd0 : (qlo_ld_bump ? out_rd_psn_q + 24'd1 : qp_rd_qlo[qpd_idx]);
                         dup_end <= qpd_load_cur.dup_end;
                         rdh_wp  <= qpd_load_ack.rdh_wp;  rdh_cnt <= qpd_load_ack.rdh_cnt;
                         // 同拍来同 QP 的 qsc：RAM 这一沿被清 0，而工作副本读到的是清之前的旧值——
@@ -1461,7 +1479,7 @@ module roce_resp
                                 qp_rd_qlo[dup_rd_qp]   <= header.psn;
                                 qp_rd_start[dup_rd_qp] <= header.psn;
                             end
-                        end else if (qp_rd_qlo[dup_rd_qp] != dup_end)
+                        end else if (qlo_w != dup_end)
                             qp_rd_qlo[dup_rd_qp] <= dup_end;
                     end
                     if (!length_ok && !is_read_request) begin
