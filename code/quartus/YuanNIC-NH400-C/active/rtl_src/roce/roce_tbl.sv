@@ -13,6 +13,9 @@
 //   - qp_set_error（原各来源 one-hot 按位或成 QP_NUM 位）→ SE_PORTS 路「有效 + 全局下标」，本模块按下标判属主。
 //   一次表写只改一个 QP、每个置错来源每拍只置一个 QP，所以与 one-hot 逐拍等价。以后把这些每 QP 视图搬进 RAM 时，
 //   三个向量也去掉（8192 QP 时 qp_state_o 若仍是全局位宽就有 24,576 位）。
+// QP state 的主存搬进 M20K（qp_state_ram），qp_state_store 降为它的
+//   寄存器影子；两者由同一组写来源、同一个时钟沿驱动，目前三个向量与 CSR 读回仍取影子，逐拍与改前相同。
+//   结构、写来源/同拍冲突表、影子何时能去掉见下面「QP state 主存与影子」一节。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_tbl
@@ -143,6 +146,10 @@ module roce_tbl
     // 寄存器阵列 qpc_store 与它的 QP_NUM×512 组合读已删除。
     // 以下三个阵列只存本 lane 的 LCL_DEPTH 项，全部用局部索引；对外引出的 qp_state_o /
     // qp_state_o / qp_timeout_o / qp_prio_o 只按本 lane 的 LCL_DEPTH 项展开（见 gen_qpc）。
+    // qp_state_store 不再是主存，只是 qp_state_ram 的寄存器影子（见「QP state 主存与影子」一节）。
+    //   timeout / prio 仍是寄存器阵列，理由见同一节末尾。
+    // 1 项 3 位 × LCL_DEPTH：128 QP 时整表 128 项，lane 模式 32 项；8192 QP 时每 lane 2048 项（2K×10 一块）。
+    (* ramstyle = "no_rw_check,m20k" *) reg [2:0] qp_state_ram [LCL_DEPTH];
     reg  [2:0]   qp_state_store    [LCL_DEPTH];
     reg  [4:0]   qp_timeout_store  [LCL_DEPTH];
     reg  [2:0]   qp_prio_store     [LCL_DEPTH];
@@ -290,6 +297,120 @@ module roce_tbl
         .rd_en(table_request && table_select == TBL_QPC), .rd_addr(16'(command_index)),
         .rd_data(qpc_csr_data), .rd_valid(), .rd_addr_q(), .rd_fresh()
     );
+
+    // ------------------------------------------------------------ QP state 主存与影子
+    // 结构：主存 qp_state_ram（LCL_DEPTH × 3 位，M20K，单写口；目前没有读口）＋影子 qp_state_store
+    //   （寄存器阵列，见「存储」一节）。两者由同一组写来源、同一个时钟沿更新：写口一拍照写一项，
+    //   影子每项各自按相同的条件写，所以积压排空后两者逐项同值。
+    //
+    // 写来源与同拍冲突（优先级从高到低）：
+    //   1 主机 QPC 写（qpc_ram_we）      每 lane 每拍至多一项，写 table_write_data[2:0]。
+    //                                    与置错命中同一项时主机优先——影子里就是 !cmd_match 这道挡法。
+    //   2 置错（se_hit，按路序选一路）    se_hit 同拍可命中 SE_PORTS 个不同项，写口只写一路，其余进 qp_pend。
+    //                                    选中的项若正被主机写（cmd_match）则不写：影子这一拍也不置 ERR。
+    //   3 置错积压（qp_pend 最低位）      空闲拍补写，一项一拍；写落地（qp_wr_oh）或被复位清掉时才作废，
+    //                                    主机命令没落地（非属主 lane）不清，否则影子里的 ERR 会丢。
+    // 注意置错挡法用的是 cmd_match（不带 lane 属主判定），与主 always 块里那道 guard 的表达式逐位相同；
+    //   不能换成 qpc_ram_we——非属主 lane 收到同局部下标的写命令时，影子仍会挡掉置错（改前就是这样），
+    //   而 qpc_ram_we 为 0，两者会分叉。
+    // qp_pend 的排空界：写口每拍一项，置错每拍最多新增 SE_PORTS 个不同项，所以理论上「每拍都有 ≥2 个新项」
+    //   持续时积压会涨。实际不会：置错是错误进入的脉冲（同一 QP 不会每拍都新增），SE_PORTS 也只有 3。
+    //   目前影子才是对外行为，积压涨也只是 RAM 落后；去掉影子时要先给积压严格的「先来先补」优先级
+    //   （或换小 FIFO），别让新置错每拍都插到积压前面。
+    //
+    // 复位：M20K 没有复位端，这里也**不做**「复位后扫描 LCL_DEPTH 拍写满 RESET」。另一种做法是扫描，
+    //   但扫描要正确处理复位窗口内到达的置错 / 主机写与 RESET 的新旧次序（得再加一张 skip 掩码，代价与下面的
+    //   有效位相同），而有效位还顺带给读路径一个复位语义。这里改用 roce_resp 每 QP 状态存储已经验证过的做法：
+    //   每项一个有效位 qp_ram_init，rst 一拍清 0，该项被写过就置 1；以后接读路径时
+    //   「init ? ram : QPS_RESET」就等价于扫描过的 RAM，扫描不需要了。
+    //
+    // 目前外部行为不变：qp_state_o / qp_timeout_o / qp_prio_o 与 CSR 读回仍取影子，下面主 always 块一行未改。
+    //   所以也**不需要** RAM 同沿读写竞争所需的两处读旁路（目前没有 RAM 读路径，谈不上同沿竞争）。去掉影子时要补：
+    //   ① 本拍待写覆盖预读；② 上一拍写覆盖预读；积压项也要能旁路。
+    // 影子什么时候能去掉：把 qp_state_o 从「每项一根线」改成「每 lane 按需寄存读 + 上面两条旁路」。
+    //   timeout / prio 暂不一起搬：它们每拍要按任意 QP 下标组合读（req 的重传定时器、engine 回包取 prio），
+    //   改消费方时序属于「每 QP 视图整体去掉」那一步。8192 QP 时 qp_pend 最低位编码也要换（本实现是
+    //   逐位优先编码，深了是宽组合树）。
+    reg  [LCL_DEPTH-1:0] qp_pend;         // 置错积压：本拍没轮到写口的置错项（一项一位，跨拍自然合并）
+    reg  [LCL_DEPTH-1:0] qp_ram_init;     // 该项在 RAM 里已是复位后写过的有效值（以后读路径的复位语义）
+    reg  [LCL_DEPTH-1:0] qp_wr_oh;        // 本拍写口实际写到哪一项
+
+    // 主机这一拍的写命令指向第 i 项（= 主 always 块里置错 guard 的表达式，逐位相同）
+    wire [LCL_DEPTH-1:0] cmd_match;
+    generate
+        for (qp = 0; qp < LCL_DEPTH; qp = qp + 1) begin : gen_cmd_match
+            assign cmd_match[qp] = table_request && table_write_enable && table_select == TBL_QPC &&
+                                   index_valid_qpc && (command_local == LIDX_W'(qp));
+        end
+    endgenerate
+
+    // 置错：按路序选最低的有效路；选中的一路用它的全局下标换成本 lane 局部下标，再由 se_hit 复核是否真命中本 lane 的项
+    // （非属主 / 越界下标 se_hit 为 0；被 qsc 遮挡的也已经在 se_hit 里为 0）。
+    reg                  qp_se_any;
+    reg  [QP_W-1:0]      qp_se_qp;
+    integer pick_i;
+    always @* begin
+        qp_se_any = 1'b0;
+        qp_se_qp  = '0;
+        for (pick_i = SE_PORTS - 1; pick_i >= 0; pick_i = pick_i - 1)
+            if (qp_set_error_valid[pick_i]) begin
+                qp_se_any = 1'b1;
+                qp_se_qp  = qp_set_error_qp[pick_i*QP_W +: QP_W];
+            end
+    end
+    wire [LIDX_W-1:0] qp_se_local = qp_se_qp[QP_W-1:LIDX_LSB];
+    wire              qp_se_ok    = qp_se_any && se_hit[qp_se_local] && !cmd_match[qp_se_local];
+
+    // 积压的最低项（一项一拍补写）
+    reg  [LIDX_W-1:0] qp_pend_wa;
+    integer pnd_m;
+    always @* begin
+        qp_pend_wa = '0;
+        for (pnd_m = LCL_DEPTH - 1; pnd_m >= 0; pnd_m = pnd_m - 1)
+            if (qp_pend[pnd_m]) qp_pend_wa = LIDX_W'(pnd_m);
+    end
+
+    // 写口仲裁：一拍照写一项；复位期间不写（影子同沿被清回 RESET，init 也清 0，RAM 内容作废）
+    reg                  qp_ram_we;
+    reg  [LIDX_W-1:0]    qp_ram_wa;
+    reg  [2:0]           qp_ram_wd;
+    always @* begin
+        qp_ram_we = 1'b0;
+        qp_ram_wa = '0;
+        qp_ram_wd = 3'd0;
+        if (rst) begin
+        end else if (qpc_ram_we) begin                 // 1 主机写
+            qp_ram_we = 1'b1;
+            qp_ram_wa = command_local;
+            qp_ram_wd = table_write_data[2:0];
+        end else if (qp_se_ok) begin                   // 2 置错
+            qp_ram_we = 1'b1;
+            qp_ram_wa = qp_se_local;
+            qp_ram_wd = QPS_ERR;
+        end else if (|qp_pend) begin                   // 3 积压
+            qp_ram_we = 1'b1;
+            qp_ram_wa = qp_pend_wa;
+            qp_ram_wd = QPS_ERR;
+        end
+        // 本拍写到了哪一项（积压与 init 的清除用）。变量位选，综合成一级译码。
+        qp_wr_oh = '0;
+        if (qp_ram_we) qp_wr_oh[qp_ram_wa] = 1'b1;
+    end
+
+    always @(posedge clk)
+        if (qp_ram_we) qp_state_ram[qp_ram_wa] <= qp_ram_wd;
+
+    integer pnd_e;
+    always @(posedge clk) begin
+        if (rst) begin
+            qp_pend     <= '0;
+            qp_ram_init <= '0;
+        end else begin
+            qp_ram_init <= qp_ram_init | qp_wr_oh;
+            for (pnd_e = 0; pnd_e < LCL_DEPTH; pnd_e = pnd_e + 1)
+                qp_pend[pnd_e] <= (qp_pend[pnd_e] | (se_hit[pnd_e] & ~cmd_match[pnd_e])) & ~qp_wr_oh[pnd_e];
+        end
+    end
 
     integer entry;
     always @(posedge clk) begin

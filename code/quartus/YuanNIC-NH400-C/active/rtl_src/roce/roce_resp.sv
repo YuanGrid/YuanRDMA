@@ -186,16 +186,49 @@ module roce_resp
     // ------------------------------------------------------------ 每 QP 状态
     // QP 128：本 lane 只持有自己的 1/4 项（LANE_BITS=2，故 LANE_QPS = QP_NUM >> 2 = 32）。
     // 索引一律用 lane 局部位 qp[QP_W-1:LANE_BITS]，与 roce_pkg 的 qp_local() 等价。
-    // **不能拿全局 qp_index 直接下标**：数组只有 32 项，全局索引 0..127 越界后回绕到
+    // **不能拿全局 qp_index 直接下标**：数组只有 LANE_QPS 项，全局索引越界后回绕到
     // 别的 QP，是静默数据错（Verilator 只报 SELRANGE，-Wno-fatal 下不拦）。
     // 索引写成裸 part-select 而不是 qp_local(...)：Verilator 对「NBA 写 + 函数调用下标」
     // 偶发 Internal Error（V3Delayed: Multiple Write refs on LHS of NBA），裸位选不会。
-    // 缩容后 MAIN_IDLE 的装载是 263 位 × 32:1，原来是 ×128:1 —— 本文件的主要时序收益。
     // 全局总线（qp_set_error_main/out、qp_state_change）仍是 QP_NUM 位，见下。
-    reg  [23:0] qp_expected_psn  [LANE_QPS];
-    reg  [23:0] qp_msn   [LANE_QPS];
-    reg  [4:0]  qp_ack_counter  [LANE_QPS];
-    reg         qp_nak_sent   [LANE_QPS];
+    //
+    // 每 QP 的 265 位状态从寄存器组搬进 M20K，工作副本做上下文切换——
+    // 每包 MAIN_IDLE 读一次（读口地址 = rx_header.qp_index 的 lane 局部位，与 QPC 预读同拍发出，
+    // 下游仍是**一拍装载**，不额外加拍）、包尾写一次（fin_fast_path / MAIN_WRITE_BACK），
+    // 包中间不碰 RAM。原来 263 位 × LANE_QPS 的寄存器和 MAIN_IDLE 的 32:1 选路都消失。
+    // 两组分开存，按 QP 状态变化（qsc）是否整体重写来分，qsc 因此不需要读回：
+    //   ACK 组  64 位：expected_psn / msn / ack_counter / nak_sent / dup_act / rdh_wp / rdh_cnt
+    //                  （qsc 时整体置成 {新 QPC 的 rq_psn, 其余 0}）
+    //   CUR 组 200 位：cursor_key / cursor_address / cursor_remaining / cursor_offset /
+    //                  cursor_wqe_index / dup_end（qsc 保持旧值）
+    // 留在寄存器里的：rq_producer / rq_consumer（预取器每拍按当前 QP 变址读）、message_active
+    // （qsc 只在状态 ≤ INIT 时清，条件写不适合整字重写）、rd_gen（输出状态机按条目变址读）、
+    // 预取环自己的 idx / gen / hold。合计约 42 位/QP，1024 QP 时约 4.3 万触发器（4 lane）。
+    localparam int RDH_N  = 16;
+    localparam int RDH_AW = 4;                   // $clog2(RDH_N)
+    localparam int RDH_W  = 48;                  // {psn[23:0], npk[23:0]}
+    localparam int RD_GEN_W = 8;
+    typedef struct packed {
+        logic [23:0]      expected_psn;
+        logic [23:0]      msn;
+        logic [4:0]       ack_counter;
+        logic             nak_sent;
+        logic             dup_act;
+        logic [RDH_AW-1:0] rdh_wp;
+        logic [RDH_AW:0]   rdh_cnt;
+    } qpd_ack_t;
+    typedef struct packed {
+        logic [31:0] cursor_key;
+        logic [63:0] cursor_address;
+        logic [31:0] cursor_remaining;
+        logic [31:0] cursor_offset;
+        logic [15:0] cursor_wqe_index;
+        logic [23:0] dup_end;
+    } qpd_cur_t;
+    localparam int QPD_ACK_W = $bits(qpd_ack_t);   // 64
+    localparam int QPD_CUR_W = $bits(qpd_cur_t);   // 200
+    (* ramstyle = "no_rw_check,m20k" *) reg [QPD_ACK_W-1:0] qp_ack_ram [LANE_QPS];
+    (* ramstyle = "no_rw_check,m20k" *) reg [QPD_CUR_W-1:0] qp_cur_ram [LANE_QPS];
     reg  [15:0] qp_rq_producer  [LANE_QPS];
     reg  [15:0] qp_rq_consumer  [LANE_QPS];
     // B0143：逐 QP 数组（下面这一组 32 项 × 约 300 位 ≈ 9.6k 位）的复位用本地寄存副本。
@@ -222,11 +255,6 @@ module roce_resp
     end
     // synthesis translate_on
     reg         qp_message_active  [LANE_QPS];   // 有进行中的 SEND（已取 RQ WQE）或 WRITE 消息
-    reg  [31:0] qp_cursor_key  [LANE_QPS];
-    reg  [63:0] qp_cursor_address   [LANE_QPS];
-    reg  [31:0] qp_cursor_remaining  [LANE_QPS];   // SEND：RQ 缓冲剩余；WRITE：DMA 长度剩余
-    reg  [31:0] qp_cursor_offset  [LANE_QPS];   // SEND：已收字节；WRITE：DMA 总长
-    reg  [15:0] qp_cursor_wqe_index  [LANE_QPS];
     // ---- 读响应代号（IBTA C9-110）
     // 问题：重复 READ 原来排在回包 FIFO 队尾，正在回的旧流与排着的旧 READ 全部回完才轮到它（板上 16 个 1 MiB 约 1.5 ms）；
     //   请求方（CX7）在这期间超时再发一次，旧的那份重复响应流就会在请求方新的期望 PSN 上先出 MIDDLE → Bad response。
@@ -238,21 +266,14 @@ module roce_resp
     // 条目入队时带当时的代号；输出状态机对代号不符的 READ 条目：排队的丢掉、正在回的在包边界中止（见输出状态机）。
     // 位宽 8：同一 QP 的条目只进一条 FIFO（线路 32 / lb 128 深），每次 +1 都伴随一个重复请求条目排在旧条目之后，
     //   旧条目还在时代号最多前进 128 + 1 次（lb FIFO 满 + 主状态机手里一个），256 不会绕回撞上。
-    localparam int RD_GEN_W = 8;
-    reg  [RD_GEN_W-1:0] qp_rd_gen  [LANE_QPS];
-    reg         qp_dup_act [LANE_QPS];           // 最近受理的请求是重复请求（q_end 取 qp_dup_end）
-    reg  [23:0] qp_dup_end [LANE_QPS];           // 最近受理的重复请求之后的 PSN
+    reg  [RD_GEN_W-1:0] qp_rd_gen  [LANE_QPS];   // 留在寄存器：输出状态机按条目变址读（见输出状态机的 out_stale_q）
     // ---- READ 历史（判重复 READ 是不是中途重发）
     // 每 QP 记最近 RDH_N（16）条受理的新 READ：{起始 PSN, 包数}，环形写（qp_rdh_wp），qp_rdh_cnt = 有效条数（饱和 16）。
     // 16 够用：本端 max_dest_rd_atomic ≤ 16（驱动 clamp），请求方在途 READ 不超过它；会被重发的 READ 都还在途，
     //   而在途的就是应答方最近受理的那几条（READ 完成按序）。查不到（历史被冲掉 / 请求不合法）就按起点重发回 FIRST（改前行为）。
     // 存在 M20K（lane 内 32 QP × 16 = 512 项 × 48 位，2 块）：每个新 READ 写一项（MAIN_FINISH），重复 READ 在 MAIN_DUP_RD 里逐项扫。
-    // QP 状态变化与复位清 qp_rdh_cnt / qp_rdh_wp（RAM 内容不清，靠条数判有效）。DUP_RD_MID = 0 时不写不读，综合掉。
-    localparam int RDH_N  = 16;
-    localparam int RDH_AW = 4;                   // $clog2(RDH_N)
-    localparam int RDH_W  = 48;                  // {psn[23:0], npk[23:0]}
-    reg  [RDH_AW-1:0] qp_rdh_wp  [LANE_QPS];
-    reg  [RDH_AW:0]   qp_rdh_cnt [LANE_QPS];
+    // qp_rdh_wp / qp_rdh_cnt 本身在 ACK 组 RAM 里（随包尾整字写回；qsc 时整体清 0，历史作废）。
+    // DUP_RD_MID = 0 时不写不读，综合掉。
     // 置错事件（有效 + 全局下标）。原来是 QP_NUM 位 one-hot，每拍清零、只在一处按 qp_index 置一位，
     //   所以「有效 + 下标」逐拍等价；roce_tbl 按下标判属主（非属主下标不理，与原 one-hot 的非属主位相同）。
     reg               qp_set_error_main_v;
@@ -293,6 +314,115 @@ module roce_resp
     reg  [23:0] dup_end;
     reg  [RDH_AW-1:0] rdh_wp;                     // 工作副本：MAIN_IDLE 装
     reg  [RDH_AW:0]   rdh_cnt;
+
+    // ------------------------------------------------------------ 每 QP 存储器端口
+    // 读口：地址恒 = rx_header.qp_index 的 lane 局部位（与 QPC 预读同源、同拍发出），寄存读一拍出数据。
+    // 写口：包尾整字写（每包一次）。qsc（QP 状态变化）另一路写 ACK 组，经 qsc_pend 让出写口。
+    // 透传：上一拍的包尾写、未落盘的 qsc 态，在 MAIN_IDLE 装载时直接盖在预读数据上——
+    //   同一 QP 的下一包紧接着来时（WRITE 流稳态）不多停一拍，与原来寄存器组的装载时刻逐拍相同。
+    wire [QP_LW-1:0] qpd_idx = rx_header.qp_index[QP_W-1:LANE_BITS];
+    qpd_ack_t            qpd_ack_q;      // 寄存读：拍 T 给地址，T+1 出数据
+    qpd_cur_t            qpd_cur_q;
+    reg  [QP_LW-1:0]     qpd_rd_idx_q;   // 上一拍读的地址
+    reg                  qpd_rd_ok;      // 上一拍那次读没有撞上同址写（no_rw_check 同沿读给旧值）
+    reg                  qpd_we;         // 包尾写（单拍）
+    reg  [QP_LW-1:0]     qpd_wa;
+    qpd_ack_t            qpd_wd_ack;
+    qpd_cur_t            qpd_wd_cur;
+    reg                  qpd_we_d;       // 上一拍的包尾写：同址读的透传
+    reg  [QP_LW-1:0]     qpd_wa_d;
+    qpd_ack_t            qpd_wd_ack_d;
+    qpd_cur_t            qpd_wd_cur_d;
+    reg                  qsc_pend;       // qsc 的 ACK 组重写待落盘（写口空出来那一拍写）
+    reg  [QP_LW-1:0]     qsc_pend_qp;
+    qpd_ack_t            qsc_pend_wd;
+    wire                 qsc_here = qp_state_change_valid &&
+                                    (qp_state_change_qp[LANE_BITS-1:0] == LANE_IDX);
+    wire [QP_LW-1:0]     qsc_qp   = qp_state_change_qp[QP_W-1:LANE_BITS];
+    wire                 qsc_we   = qsc_pend && !qpd_we;
+    // qsc 待写槽与包尾写撞同一 QP：原来两者都是同一沿的非阻塞数组写，包尾写在块里靠后、赢 ePSN/msn/ack_counter/
+    // nak_sent，但 dup_act / rdh_* 只有 qsc 写（包尾写不写这三项），所以最终态 = 包尾字 + 这三项清 0。
+    // 这里把 qsc 合并进包尾字一次写掉（qsc_pend 撤销），与原来那一沿的结果逐位相同。
+    wire                 qsc_pkt_hit = qsc_pend && qpd_we && (qpd_wa == qsc_pend_qp);
+    wire [QPD_ACK_W-1:0] qpd_wd_ack_m = qsc_pkt_hit
+        ? {qpd_wd_ack.expected_psn, qpd_wd_ack.msn, qpd_wd_ack.ack_counter, qpd_wd_ack.nak_sent,
+           1'b0, {RDH_AW{1'b0}}, {(RDH_AW+1){1'b0}}}
+        : qpd_wd_ack;
+    // 复位后没写过的项读出全 0（旧寄存器组复位就是全 0）；RAM 内容不扫，省 LANE_QPS 拍。
+    reg  [LANE_QPS-1:0]  qpd_init_ack, qpd_init_cur;
+
+    always @(posedge clk) begin
+        qpd_ack_q    <= qp_ack_ram[qpd_idx];
+        qpd_cur_q    <= qp_cur_ram[qpd_idx];
+        qpd_rd_idx_q <= qpd_idx;
+        qpd_rd_ok    <= !((qpd_we && (qpd_wa == qpd_idx)) || (qsc_we && (qsc_pend_qp == qpd_idx)));
+        qpd_we_d     <= qpd_we;
+        qpd_wa_d     <= qpd_wa;
+        qpd_wd_ack_d <= qpd_wd_ack_m;
+        qpd_wd_cur_d <= qpd_wd_cur;
+        if (rst) begin
+            qsc_pend <= 1'b0;
+            qpd_init_ack <= '0;
+            qpd_init_cur <= '0;
+        end else begin
+            if (qsc_we || qsc_pkt_hit) qsc_pend <= 1'b0;
+            if (qsc_here) begin
+                qsc_pend             <= 1'b1;
+                qsc_pend_qp          <= qsc_qp;
+                qsc_pend_wd.expected_psn <= qpc_rq_psn(qpc_last_write);   // 与 qsc 同拍的 QPC 写入值
+                qsc_pend_wd.msn          <= 24'd0;
+                qsc_pend_wd.ack_counter  <= 5'd0;
+                qsc_pend_wd.nak_sent     <= 1'b0;
+                qsc_pend_wd.dup_act      <= 1'b0;
+                qsc_pend_wd.rdh_wp       <= '0;
+                qsc_pend_wd.rdh_cnt      <= '0;
+            end
+            if (qpd_we) begin
+                qpd_init_ack[qpd_wa] <= 1'b1;
+                qpd_init_cur[qpd_wa] <= 1'b1;
+            end
+            if (qsc_we) qpd_init_ack[qsc_pend_qp] <= 1'b1;
+        end
+    end
+
+    always @(posedge clk) begin
+        if (qpd_we) qp_ack_ram[qpd_wa] <= qpd_wd_ack_m;
+        if (qsc_we) qp_ack_ram[qsc_pend_qp] <= qsc_pend_wd;
+        if (qpd_we) qp_cur_ram[qpd_wa] <= qpd_wd_cur;
+    end
+
+    // MAIN_IDLE 装载用的值（见上「透传」）
+    // 三段旁路，缺一段就会读到旧值：
+    //   qpd_w0byp —— 包尾写在**本拍**置起（fin_fast_path 那一拍），RAM 要到下一沿才落盘。
+    //     包尾拍下一拍 FSM 已在 MAIN_IDLE，可以立刻受理同 QP 的下一包（WRITE 流稳态），
+    //     装载与落盘落在同一沿，寄存读给的还是旧值、qpd_we_d 也还没跟上，必须直接取待写数据。
+    //     寄存器组时代没有这一段：记进去的值下一沿就能组合读到，装载天然晚一拍。
+    //   qpd_wbyp  —— 上一拍的包尾写：那一沿的读撞了写（no_rw_check 给旧值），这一拍用写值盖掉。
+    //   qpd_qbyp  —— qsc 待写槽（写口让给包尾写、还没落盘的那次 QP 状态重写）。
+    wire                 qpd_w0byp = qpd_we && (qpd_wa == qpd_idx);
+    wire                 qpd_wbyp  = qpd_we_d && (qpd_wa_d == qpd_idx);
+    wire                 qpd_qbyp  = qsc_pend && (qsc_pend_qp == qpd_idx);
+    // 注意：结构体类型的 net 不能用「声明处赋初值」的写法。Verilator 会把
+    // `qpd_ack_t qpd_load_ack = <表达式>;` 当成变量初始化（只在 0 时刻算一次），
+    // 于是 load 恒为 0、而 hit 正常——第一包（0 字节、ePSN 本来就是 0）看不出，
+    // 第二包起 ePSN 装载成 0 → 判成 PSN 落后 → NAK，写全部不发。必须显式 assign。
+    wire qpd_ack_t       qpd_load_ack;
+    wire qpd_cur_t       qpd_load_cur;
+    assign qpd_load_ack = qpd_w0byp ? qpd_wd_ack_m :
+                          qpd_wbyp  ? qpd_wd_ack_d :
+                          qpd_qbyp  ? qsc_pend_wd :
+                          (qpd_init_ack[qpd_idx] ? qpd_ack_q : '0);
+    assign qpd_load_cur = qpd_w0byp ? qpd_wd_cur :
+                          qpd_wbyp  ? qpd_wd_cur_d :
+                          (qpd_init_cur[qpd_idx] ? qpd_cur_q : '0);
+    wire                 qpd_hit      = qpd_w0byp || qpd_wbyp || qpd_qbyp ||
+                                        (qpd_rd_ok && (qpd_rd_idx_q == qpd_idx));
+    // synthesis translate_off
+    // 待写槽只有一个：同一拍又来一个 qsc、而槽里的那个这一拍既没落盘（qsc_we）也没并进包尾写（qsc_pkt_hit），
+    // 槽里的那次状态变化就会被盖掉。主机 CSR 写不会这么密，仿真里真出现就报出来。
+    always @(posedge clk) if (!rst && qsc_here && qsc_pend && !qsc_we && !qsc_pkt_hit)
+        $fatal(1, "roce_resp: QP 状态写撞上未落盘的待写槽（qsc_pend），待写槽要加深");
+    // synthesis translate_on
 
     // ------------------------------------------------------------ 页级翻译缓存
     // 一条 WRITE 消息的连续包地址线性推进，同一个 4 KB 页内的多个包共享同一条 MTT 映射。
@@ -793,6 +923,12 @@ module roce_resp
                      MAIN_CQE = 4'd10, MAIN_ACK = 4'd11, MAIN_DRAIN = 4'd12, MAIN_WRITE_BACK = 4'd13,
                      MAIN_DUP_RD = 4'd14;          // 重复 READ 查 READ 历史（见下）
     reg  [3:0]  main_state;
+    // 包进行中同一 QP 来了 QP 状态写（qsc）——原来 qsc 直接清数组里的 dup_act / rdh_*，
+    // 而包尾写（fin_fast_path / MAIN_WRITE_BACK）不写这几项，所以「qsc 之后包内没再写过」时写回要清 0。
+    // qsc_mid：本包开始后有过同 QP 的 qsc；dup_wr_late / rdh_wr_late：那之后 MAIN_CLASSIFY / MAIN_FINISH
+    // 又写过对应项（同拍时 qsc 循环在前、包里在后，算「写过」）。
+    reg         qsc_mid, dup_wr_late, rdh_wr_late;
+    wire        qsc_cur_qp = qsc_here && (qsc_qp == qp_index[QP_W-1:LANE_BITS]);
     // 槽位命中：地址寄存器对得上 && 有效位 && 16 位 index 标签等于队头 rq_consumer。
     // 三个判据缺一不可——这是本设计「错位只退化为串行、绝不写错主机地址」的唯一保证。
     assign pf_hit = (main_state == MAIN_RQ_WAIT) && (pf_rd_addr_q == pf_slot) &&
@@ -886,16 +1022,23 @@ module roce_resp
     // 同时把 dma_write_ready 组合出来的长路径彻底切断（它直通 FIFO gray 指针比较）。
     reg         done_reg;
     assign      done = done_reg;
-    // 写回 per-QP 数组 + 打 done + 回 ACK。WRITE_DATA 末拍与 MAIN_FINISH 共用同一段逻辑，
-    // 避免两处副本日后各自漂移。全部是寄存器写，不影响同拍的组合判断。
+    // 写回每 QP 状态（ACK 组 / CUR 组整字进 RAM + rq_consumer / message_active）+ 打 done + 回 ACK。
+    // WRITE_DATA 末拍与 MAIN_FINISH 共用同一段逻辑，避免两处副本日后各自漂移。
+    // 全部是寄存器写，不影响同拍的组合判断；RAM 写口在下一拍落盘，透传逻辑保证紧接着的同 QP 装载看到新值。
     task automatic fin_fast_path;
         done_reg <= 1'b1;
-        qp_expected_psn[qp_index[QP_W-1:LANE_BITS]] <= fin_expected_psn; qp_msn[qp_index[QP_W-1:LANE_BITS]]  <= fin_msn;
-        qp_ack_counter[qp_index[QP_W-1:LANE_BITS]] <= fin_ack_counter;   qp_nak_sent[qp_index[QP_W-1:LANE_BITS]]  <= nak_sent;
-        qp_rq_consumer[qp_index[QP_W-1:LANE_BITS]] <= rq_consumer;       qp_message_active[qp_index[QP_W-1:LANE_BITS]] <= fin_message_active;
-        qp_cursor_key[qp_index[QP_W-1:LANE_BITS]] <= fin_cursor_key;     qp_cursor_address[qp_index[QP_W-1:LANE_BITS]]  <= fin_cursor_address;
-        qp_cursor_remaining[qp_index[QP_W-1:LANE_BITS]] <= fin_cursor_remaining; qp_cursor_offset[qp_index[QP_W-1:LANE_BITS]] <= fin_cursor_offset;
-        qp_cursor_wqe_index[qp_index[QP_W-1:LANE_BITS]] <= cursor_wqe_index;
+        qpd_we <= 1'b1;
+        qpd_wa <= qp_index[QP_W-1:LANE_BITS];
+        qpd_wd_ack.expected_psn <= fin_expected_psn;  qpd_wd_ack.msn <= fin_msn;
+        qpd_wd_ack.ack_counter <= fin_ack_counter;    qpd_wd_ack.nak_sent <= nak_sent;
+        qpd_wd_ack.dup_act     <= (qsc_mid && !dup_wr_late) ? 1'b0 : dup_act;
+        qpd_wd_ack.rdh_wp      <= (qsc_mid && !rdh_wr_late) ? '0    : rdh_wp;
+        qpd_wd_ack.rdh_cnt     <= (qsc_mid && !rdh_wr_late) ? '0    : rdh_cnt;
+        qpd_wd_cur.cursor_key  <= fin_cursor_key;     qpd_wd_cur.cursor_address <= fin_cursor_address;
+        qpd_wd_cur.cursor_remaining <= fin_cursor_remaining; qpd_wd_cur.cursor_offset <= fin_cursor_offset;
+        qpd_wd_cur.cursor_wqe_index <= cursor_wqe_index;     qpd_wd_cur.dup_end <= dup_end;
+        qp_rq_consumer[qp_index[QP_W-1:LANE_BITS]] <= rq_consumer;
+        qp_message_active[qp_index[QP_W-1:LANE_BITS]] <= fin_message_active;
         if (fin_send_response) begin
             response_in_valid <= 1'b1;            // 条目字段见下面的 response_in 装载块
             if (syndrome == AETH_ACK) event_tx_ack <= !(is_read_request && !fin_ack);
@@ -1027,6 +1170,7 @@ module roce_resp
         rx_header_ready       <= 1'b0;
         done_reg      <= 1'b0;
         rdh_we_q      <= 1'b0;
+        qpd_we        <= 1'b0;   // 包尾写是单拍脉冲（fin_fast_path / MAIN_WRITE_BACK 那一拍）
         // 回包 FIFO 入口的握手统一在这里清：FINISH 快路径压进条目后立刻回 IDLE，
         // 没有状态能替它撤 valid，所以清除逻辑必须与本状态机无关。
         if (response_in_valid && response_in_ready) begin
@@ -1070,21 +1214,22 @@ module roce_resp
                     // MAIN_IDLE 把新 QPC 装进来再放开（那里清）。这是本寄存器唯一的驱动块。
                     qp_pf_hold[lq] <= 1'b1;
                 end
-                qp_expected_psn[lq] <= qpc_rq_psn(qpc_last_write);   // 同拍的 QPC 写入值
-                qp_dup_act[lq] <= 1'b0;                           // q_end 随 ePSN 重装
-                qp_rdh_wp[lq]  <= '0;                             // READ 历史作废（ePSN 随 QPC 重装）
-                qp_rdh_cnt[lq] <= '0;
-                qp_msn[lq]  <= 24'd0;
-                qp_nak_sent[lq]  <= 1'b0;
-                qp_ack_counter[lq] <= 5'd0;
-                // 页缓存作废：QP 状态变化意味着主机可能已注销/重注册 MR，
-                // 同一个 rkey 可能指向新的物理页，旧映射必须丢弃。
-                // 两个缓存项（第 0 页 / 下一页）共用 key 与 PD，必须一起作废。
+                // ACK 组（expected_psn / msn / ack_counter / nak_sent / dup_act / rdh_wp / rdh_cnt）
+                // 由 qsc_pend 在「每 QP 存储器端口」那里整体重写进 RAM（CUR 组 cursor_* / dup_end 保持）；
+                // 原来这里逐字段写寄存器组，语义相同：ePSN 取同拍的 QPC 写入值，其余清 0。
+                // q_end 随 ePSN 重装；READ 历史作废（ePSN 随 QPC 重装）。
                 page_valid      <= 1'b0;
                 page_next_valid <= 1'b0;
                 spage_valid      <= 1'b0;
                 spage_next_valid <= 1'b0;
             end
+        // 包进行中同 QP 的 qsc：dup_act / rdh_* 的「包内写过没有」从这一拍重新算（本段在 case 之前，
+        // 同拍 CLASSIFY / FINISH 的写在后、会把它盖成「写过」，与原来同沿赋值后写者赢一致）。
+        if ((main_state != MAIN_IDLE) && qsc_cur_qp) begin
+            qsc_mid     <= 1'b1;
+            dup_wr_late <= 1'b0;
+            rdh_wr_late <= 1'b0;
+        end
         if (rst) begin
             main_state        <= MAIN_IDLE;
             payload_forward   <= 1'b0;
@@ -1121,8 +1266,8 @@ module roce_resp
             //   固定开销原先约 1 拍（≈6%），若每包都吃到这一拍会变成 2 拍。本改动实测：
             //   test_resp_profile 串行开销与改动前相同。
             // 原来的注释（保留作历史）：IDLE 与 LOAD 合并，省下的 1 拍在 1024 B 包上约占每包固定开销的 6%。
-            MAIN_IDLE, MAIN_LOAD: if (rx_header_valid && !rx_header_ready && !qpc_hit) begin
-                        main_state   <= MAIN_LOAD;         // 预读未命中：读口下一拍就是这个 QP
+            MAIN_IDLE, MAIN_LOAD: if (rx_header_valid && !rx_header_ready && !(qpc_hit && qpd_hit)) begin
+                        main_state   <= MAIN_LOAD;         // 预读未命中（QPC 或每 QP 状态）：读口下一拍就是这个 QP
                     end else if (rx_header_valid && !rx_header_ready) begin
                         rx_header_ready <= 1'b1;
                         header       <= rx_header;
@@ -1138,15 +1283,19 @@ module roce_resp
                         // 就是这么写错一版，导致所有多包 WRITE 报 REM_ACCESS_ERR（st=9）。
                         pmtu_code_q   <= qpc_pmtu({qpc_rd_data, 3'd0});
                         path_mtu_q    <= pmtu_bytes(qpc_pmtu({qpc_rd_data, 3'd0}));
-                        // 索引取 rx_header.qp_index 的 lane 局部位（qp_index 寄存器这一拍才装载，
-                        // 还不能用）。32:1 选路，不是 128:1——这是缩容的收益所在。
-                        expected_psn <= qp_expected_psn[rx_header.qp_index[QP_W-1:LANE_BITS]];  msn  <= qp_msn[rx_header.qp_index[QP_W-1:LANE_BITS]];  ack_counter <= qp_ack_counter[rx_header.qp_index[QP_W-1:LANE_BITS]];
-                        nak_sent <= qp_nak_sent[rx_header.qp_index[QP_W-1:LANE_BITS]];   rq_consumer <= qp_rq_consumer[rx_header.qp_index[QP_W-1:LANE_BITS]]; message_active <= qp_message_active[rx_header.qp_index[QP_W-1:LANE_BITS]];
-                        cursor_key <= qp_cursor_key[rx_header.qp_index[QP_W-1:LANE_BITS]];  cursor_address  <= qp_cursor_address[rx_header.qp_index[QP_W-1:LANE_BITS]];  cursor_remaining <= qp_cursor_remaining[rx_header.qp_index[QP_W-1:LANE_BITS]];
-                        cursor_offset <= qp_cursor_offset[rx_header.qp_index[QP_W-1:LANE_BITS]];  cursor_wqe_index <= qp_cursor_wqe_index[rx_header.qp_index[QP_W-1:LANE_BITS]];
-                        rd_gen  <= qp_rd_gen[rx_header.qp_index[QP_W-1:LANE_BITS]];  dup_act <= qp_dup_act[rx_header.qp_index[QP_W-1:LANE_BITS]];
-                        dup_end <= qp_dup_end[rx_header.qp_index[QP_W-1:LANE_BITS]];
-                        rdh_wp  <= qp_rdh_wp[rx_header.qp_index[QP_W-1:LANE_BITS]];  rdh_cnt <= qp_rdh_cnt[rx_header.qp_index[QP_W-1:LANE_BITS]];
+                        // 每 QP 状态从 M20K 的工作字装（qpd_load_* 已含包尾写 / qsc 的透传）。
+                        // 索引取 rx_header.qp_index 的 lane 局部位（qp_index 寄存器这一拍才装载，还不能用）。
+                        expected_psn <= qpd_load_ack.expected_psn;  msn <= qpd_load_ack.msn;  ack_counter <= qpd_load_ack.ack_counter;
+                        nak_sent <= qpd_load_ack.nak_sent;   rq_consumer <= qp_rq_consumer[qpd_idx]; message_active <= qp_message_active[qpd_idx];
+                        cursor_key <= qpd_load_cur.cursor_key;  cursor_address <= qpd_load_cur.cursor_address;  cursor_remaining <= qpd_load_cur.cursor_remaining;
+                        cursor_offset <= qpd_load_cur.cursor_offset;  cursor_wqe_index <= qpd_load_cur.cursor_wqe_index;
+                        rd_gen  <= qp_rd_gen[qpd_idx];  dup_act <= qpd_load_ack.dup_act;
+                        dup_end <= qpd_load_cur.dup_end;
+                        rdh_wp  <= qpd_load_ack.rdh_wp;  rdh_cnt <= qpd_load_ack.rdh_cnt;
+                        // 同拍来同 QP 的 qsc：RAM 这一沿被清 0，而工作副本读到的是清之前的旧值——
+                        // 包尾写回时 dup_act / rdh_* 要按 qsc 的结果清掉（见 qsc_mid 声明处）。
+                        qsc_mid     <= qsc_here && (qsc_qp == rx_header.qp_index[QP_W-1:LANE_BITS]);
+                        dup_wr_late <= 1'b0;  rdh_wr_late <= 1'b0;
                         payload_consumed <= (rx_header.payload_length == 13'd0);
                         need_cqe <= 1'b0; need_ack <= 1'b0; need_error <= 1'b0; need_rq_wqe <= 1'b0;
                         send_len_err <= 1'b0;
@@ -1167,8 +1316,9 @@ module roce_resp
                     // 记本轮队尾；早于队尾 = 新一轮重发，读响应代号 +1（数组直接写，输出状态机隔一拍就看得到）。
                     // rd_gen 工作副本同拍 +1，MAIN_ACK 入队的条目带新代号。
                     if (DUP_RD_CEASE != 0) begin
-                        qp_dup_act[qp_index[QP_W-1:LANE_BITS]] <= 1'b1;
-                        qp_dup_end[qp_index[QP_W-1:LANE_BITS]] <= dup_req_end;
+                        dup_act <= 1'b1;        // 工作副本：与原来写数组同时机，包尾随整字写回 RAM
+                        dup_end <= dup_req_end;
+                        dup_wr_late <= 1'b1;    // 本拍写 dup_act：同拍的 qsc 让位（见 qsc_mid 声明处）
                         if (dup_restart) begin
                             qp_rd_gen[qp_index[QP_W-1:LANE_BITS]] <= rd_gen + 1'b1;
                             rd_gen                                <= rd_gen + 1'b1;
@@ -1199,7 +1349,8 @@ module roce_resp
                 end else begin
                     nak_sent <= 1'b0;
                     // 按 ePSN 来的请求（新请求）结束重发轮，q_end 回到 ePSN。只在确有变化时写，UD 的 delta 恒 0 也走这里，无害。
-                    if (DUP_RD_CEASE != 0 && dup_act) qp_dup_act[qp_index[QP_W-1:LANE_BITS]] <= 1'b0;
+                    if (DUP_RD_CEASE != 0 && dup_act) dup_act <= 1'b0;
+                    dup_wr_late <= 1'b1;    // 本拍写 dup_act（无论置 1 还是清 0）：同拍的 qsc 让位
                     if (!length_ok && !is_read_request) begin
                         need_error <= 1'b1; need_ack <= 1'b1; syndrome <= AETH_NAK_INV;
                         main_state <= MAIN_ACK;
@@ -1499,8 +1650,12 @@ module roce_resp
                         rdh_we_q    <= 1'b1;
                         rdh_waddr_q <= {qp_index[QP_W-1:LANE_BITS], rdh_wp};
                         rdh_wdata_q <= {header.psn, read_packet_count};
-                        qp_rdh_wp[qp_index[QP_W-1:LANE_BITS]]  <= rdh_wp + 1'b1;
-                        qp_rdh_cnt[qp_index[QP_W-1:LANE_BITS]] <= rdh_cnt + {{RDH_AW{1'b0}}, !rdh_cnt[RDH_AW]};
+                        rdh_wp  <= rdh_wp + 1'b1;
+                        rdh_cnt <= rdh_cnt + {{RDH_AW{1'b0}}, !rdh_cnt[RDH_AW]};
+                        // 同一拍把包尾写字的这两个字段改成前进后的值（原来直接写数组，RAM 也在这一沿落盘）
+                        qpd_wd_ack.rdh_wp  <= rdh_wp + 1'b1;
+                        qpd_wd_ack.rdh_cnt <= rdh_cnt + {{RDH_AW{1'b0}}, !rdh_cnt[RDH_AW]};
+                        rdh_wr_late <= 1'b1;    // 本拍写 rdh_*：同拍的 qsc 让位（见 qsc_mid 声明处）
                     end
                     main_state <= MAIN_IDLE;
                 end
@@ -1587,10 +1742,19 @@ module roce_resp
                          payload_drain <= 1'b0;
                      end
             MAIN_WRITE_BACK: begin
-                qp_expected_psn[qp_index[QP_W-1:LANE_BITS]] <= expected_psn; qp_msn[qp_index[QP_W-1:LANE_BITS]]  <= msn;  qp_ack_counter[qp_index[QP_W-1:LANE_BITS]] <= ack_counter;
-                qp_nak_sent[qp_index[QP_W-1:LANE_BITS]]  <= nak_sent; qp_rq_consumer[qp_index[QP_W-1:LANE_BITS]] <= rq_consumer; qp_message_active[qp_index[QP_W-1:LANE_BITS]] <= message_active;
-                qp_cursor_key[qp_index[QP_W-1:LANE_BITS]] <= cursor_key; qp_cursor_address[qp_index[QP_W-1:LANE_BITS]]  <= cursor_address;  qp_cursor_remaining[qp_index[QP_W-1:LANE_BITS]] <= cursor_remaining;
-                qp_cursor_offset[qp_index[QP_W-1:LANE_BITS]] <= cursor_offset; qp_cursor_wqe_index[qp_index[QP_W-1:LANE_BITS]] <= cursor_wqe_index;
+                // ACK 组 / CUR 组整字写回 RAM（dup_act / dup_end / rdh_* 在工作副本里已按原时机更新）
+                qpd_we <= 1'b1;
+                qpd_wa <= qp_index[QP_W-1:LANE_BITS];
+                qpd_wd_ack.expected_psn <= expected_psn;  qpd_wd_ack.msn <= msn;
+                qpd_wd_ack.ack_counter  <= ack_counter;   qpd_wd_ack.nak_sent <= nak_sent;
+                qpd_wd_ack.dup_act      <= (qsc_mid && !dup_wr_late) ? 1'b0 : dup_act;
+                qpd_wd_ack.rdh_wp       <= (qsc_mid && !rdh_wr_late) ? '0    : rdh_wp;
+                qpd_wd_ack.rdh_cnt      <= (qsc_mid && !rdh_wr_late) ? '0    : rdh_cnt;
+                qpd_wd_cur.cursor_key   <= cursor_key;    qpd_wd_cur.cursor_address <= cursor_address;
+                qpd_wd_cur.cursor_remaining <= cursor_remaining;  qpd_wd_cur.cursor_offset <= cursor_offset;
+                qpd_wd_cur.cursor_wqe_index <= cursor_wqe_index;  qpd_wd_cur.dup_end <= dup_end;
+                qp_rq_consumer[qp_index[QP_W-1:LANE_BITS]] <= rq_consumer;
+                qp_message_active[qp_index[QP_W-1:LANE_BITS]] <= message_active;
                 done_reg <= 1'b1;
                 main_state   <= MAIN_IDLE;
             end
@@ -1604,25 +1768,14 @@ module roce_resp
         // 只清本 lane 的 32 项：非属主项本 lane 根本没有存储（按 lane 缩容），
         // 它们的状态在属主 lane 的复位里清，roce_top 对 4 个 lane 同时给 rst。
         // B0143：用本地寄存副本 rst_qa（比 rst 晚 1 拍），放在块尾、优先级最高。为什么与改前等价见 rst_qa 声明处。
+        // ACK 组 / CUR 组已在 M20K 里，靠 qpd_init_ack / qpd_init_cur（rst 当拍清）让未写过的项读 0，
+        // 不需要逐项清 RAM——复位后首次装载读到的是 0，与原数组被 rst_qa 清零等价。
         if (rst_qa) begin
             for (int lq = 0; lq < LANE_QPS; lq++) begin
-                qp_expected_psn[lq]      <= 24'd0;
-                qp_msn[lq]               <= 24'd0;
-                qp_ack_counter[lq]       <= 5'd0;
-                qp_nak_sent[lq]          <= 1'b0;
                 qp_rq_producer[lq]       <= 16'd0;
                 qp_rq_consumer[lq]       <= 16'd0;
                 qp_message_active[lq]    <= 1'b0;
-                qp_cursor_key[lq]        <= 32'd0;
-                qp_cursor_address[lq]    <= 64'd0;
-                qp_cursor_remaining[lq]  <= 32'd0;
-                qp_cursor_offset[lq]     <= 32'd0;
-                qp_cursor_wqe_index[lq]  <= 16'd0;
                 qp_rd_gen[lq]            <= '0;
-                qp_dup_act[lq]           <= 1'b0;
-                qp_dup_end[lq]           <= 24'd0;
-                qp_rdh_wp[lq]            <= '0;
-                qp_rdh_cnt[lq]           <= '0;
             end
         end
     end
