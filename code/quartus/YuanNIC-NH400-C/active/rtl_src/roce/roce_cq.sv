@@ -13,11 +13,11 @@ module roce_cq
     input  cqc_t             cqc [CQ_NUM],
     input  wire  [CQ_NUM-1:0] cq_reset,
     input  wire              doorbell_cq_valid,
-    input  wire  [31:0]      doorbell_data,       // [31:16] consumer_index [7:0] cq_idx（8 bit，够 CQ_NUM=64 的 6 位）
+    input  wire  [31:0]      doorbell_data,       // [31:16] consumer_index [9:0] cq_idx（位段 10 bit，当前 CQ_NUM=64）
     // CQE 提交：cqe = {imm, byte_len, dw1, dw0}（dw0[31] owner 由本模块填）
     input  wire  [CLIENTS-1:0]    cqe_valid,
     output wire  [CLIENTS-1:0]    cqe_ready,
-    // 每个客户端的 CQ 编号是 CQ_W 位（16 时 4、64 时 6）。写死 4 会把 CQ40 截成 CQ8。
+    // 每个客户端的 CQ 编号是 CQ_W 位（64 时 6、1024 时 10）。写死 6 会把 CQ64 截成 CQ0。
     input  wire  [CLIENTS*CQ_W-1:0] cqe_cq_index,
     // 每客户端一整条 32 B CQE（dw0..dw7，256 bit）。dw4 = src_qp，dw5..dw7 = UD 接收的 IPv4 信息
     // （2026-11-27 由 160 加宽；发送完成的客户端高位恒 0，综合会把那些寄存器裁掉）。

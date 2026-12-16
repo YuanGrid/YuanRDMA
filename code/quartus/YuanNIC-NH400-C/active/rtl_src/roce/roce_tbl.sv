@@ -1,6 +1,6 @@
 // roce_tbl.sv
-// 资源表：QPC（128，每 lane 32 项：lane 交错持有 qp_index[LANE_BITS-1:0]==LANE_ID 的那些 QP）、
-// MPT（64）、MTT（8192，奇偶两个 bank，一次读出相邻两页）、CQC（16），
+// 资源表：QPC（QP_NUM = 128，每 lane LANE_QPS = 32 项：lane 交错持有 qp_index[LANE_BITS-1:0]==LANE_ID 的那些 QP）、
+// MPT（MR_NUM = 64）、MTT（MTT_NUM = 131072，奇偶两个 bank，一次读出相邻两页）、CQC（CQ_NUM = 64），
 // 由 CSR 表命令写入（格式见 yuanrdma_hw.h）；另提供 lkey/rkey 地址翻译服务（CLIENTS 个客户端，
 // 轮询仲裁，每拍可受理一个，固定 4 拍返回）。
 // QP 状态：主机写 QPC 时若 state 变化，打一拍状态变化事件（有效 + 全局下标）；硬件置错事件把状态置 ERR。

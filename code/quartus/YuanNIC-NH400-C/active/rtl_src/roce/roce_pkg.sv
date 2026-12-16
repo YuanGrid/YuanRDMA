@@ -9,6 +9,8 @@ package roce_pkg;
     // roce_rx_parse 改成 qp_index = dest_qpn − QPN_BASE（减法映射），QPN_BASE 不再要求是 QP_NUM 的整数倍，
     // 扩到 8192 及以上时基址仍是 128，老内核（QPN = 128 + idx）配新镜像照常可用。剩下的前提只有一条：
     // QPN_BASE 是 lane 数的整数倍（roce_rx_demux 在 mac_clk 上直接拿 QPN 低位分 lane，见 qpn_base_ok()）。
+    // 当前镜像取 128（QP_W=7、LANE_QPS=32）。256 拟合实测 98%（ALM）、LAB 需要 91,480 > 91,280，
+    // 放不下；128 拟合实测 70%，留出余量给时序与打包。LANE_QPS=32 仍是 2 的幂，one-hot 位图不留空洞。
     localparam int QP_NUM      = 128;
     // QP 索引位宽（参数化，QP_NUM=16 时 QP_W=4，与原来逐位相同）。扩 QP 时只改 QP_NUM。
     localparam int QP_W        = (QP_NUM > 1) ? $clog2(QP_NUM) : 1;
@@ -36,12 +38,15 @@ package roce_pkg;
     // CQ 16 → 64。CQ_W 随 CQ_NUM 走（16 时 4、64 时 6）。**不要在任何地方再写死 4**：
     // CQ 编号 N 与 N&15 撞号是最可能的事故模式（与 QP 扩到 128 时 QP68/QP4 撞号同型：高位静默截断，
     // 编译与仿真都不报错，只是 CQE 写进了别的 CQ 的环）。定向台子 test/sim/roce_cq64 钉住这一点。
+    // 由 1024 退回 64：CQ 1024 在 A 卡占约 45K ALM，
+    // 与 QP 一起回退给打包和时序留余量。QPC dw0 的 scq/rcq 位段仍固定 10 bit，ABI 不变。
     localparam int CQ_NUM      = 64;
     localparam int CQ_W        = (CQ_NUM > 1) ? $clog2(CQ_NUM) : 1;
-    // QPC dw0 里 scq/rcq 各占 6 bit（见下方 qpc_scq/qpc_rcq）。CQ_NUM 再改（≥128）必须先改位段
-    // 与 yuanrdma_hw.h 的 struct ynrdma_qpc，否则高位被静默截断。
+    // QPC dw0 里 scq/rcq 各占 10 bit（见下方 qpc_scq/qpc_rcq，CQ 扩到 1024 时由 6 bit 加宽）。
+    // CQ_NUM 再往前扩（> CQ_FIELD_W 位能表示的 1024）必须先改位段与 yuanrdma_hw.h 的
+    // struct ynrdma_qpc，否则高位被静默截断。cq_field_fits() 在 roce_tbl 的 initial 里兜住这条。
     // package 里不能写 initial，所以做成函数，由 roce_tbl 在其 initial 里调用。
-    localparam int CQ_FIELD_W  = 6;
+    localparam int CQ_FIELD_W  = 10;
     function automatic bit cq_field_fits();
         return CQ_W <= CQ_FIELD_W;
     endfunction
@@ -52,7 +57,7 @@ package roce_pkg;
     //   8192 → 13 / 12（与扩池前写死的值逐位相同），131072 → 17 / 16。
     // 池必须是 2 的幂，roce_tbl 的 initial 里有 $fatal 兜底。
     localparam int MTT_NUM     = 131072;
-    localparam int QPN_BASE    = 128;   // 减法映射后只要求是 lane 数的整数倍（见 QP_NUM 处与 qpn_base_ok()）
+    localparam int QPN_BASE    = 128;   // 与驱动 YNRDMA_QPN_BASE 一致；减法映射后只要求是 lane 数的整数倍
     // 由 roce_tbl 的 initial 调用（package 里不能写 initial）：QPN 低 PKG_LANE_W 位必须等于 qp_index 的 lane 位，
     // roce_rx_demux 用 QPN 低位分 lane、roce_rx_parse 用减法求 qp_index，两者只有在基址按 lane 数对齐时一致。
     function automatic bit qpn_base_ok();
@@ -366,21 +371,20 @@ package roce_pkg;
 
     // QPC 字段（512 bit，dw i 在 [i*32 +: 32]），布局见 yuanrdma_hw.h struct ynrdma_qpc
     //
-    // CQ 扩到 64 时改了 dw0 的位域布局（CQ 4 bit → 6 bit）。新旧对照（dw0 内）：
-    //     位      旧（CQ 16）            新（CQ 64）
-    //     [2:0]   state                  state               不变
-    //     [5:3]   pmtu                   pmtu                不变（roce_resp 的 {qpc_rd_data, 3'd0} 仍成立）
-    //     [11:8]  send_cq (4 bit)        ——                  旧位段作废
-    //     [11:6]  ——                     send_cq (6 bit)
-    //     [15:12] recv_cq (4 bit)        ——                  旧位段作废
-    //     [17:12] ——                     recv_cq (6 bit)
-    //     [16]    remote_write           ——                  旧位段作废
-    //     [17]    remote_read            ——                  旧位段作废
-    //     [18]    ——                     remote_write
-    //     [19]    ——                     remote_read
-    //     [20]    ——                     remote_atomic（原先无对应位，MPT 权限才是权威）
-    //     [21]    ——                     qp_type（0 = RC，1 = UD；支持 UD 时新增）
-    //     [31:22] 保留                   ——                  保留
+    // 现行布局（CQ 扩到 1024 时 scq/rcq 由 6 bit 扩到 10 bit）：
+    //     位       含义
+    //     [2:0]    state
+    //     [5:3]    pmtu（roce_resp 的 {qpc_rd_data, 3'd0} 仍成立）
+    //     [15:6]   send_cq (10 bit)
+    //     [25:16]  recv_cq (10 bit)
+    //     [26]     remote_write
+    //     [27]     remote_read
+    //     [28]     remote_atomic（权限以 MPT 为准，此位只作记录）
+    //     [29]     qp_type（0 = RC，1 = UD；支持 UD 时新增）
+    //     [31:30]  保留
+    // 历史：CQ 16 时 send_cq=[11:8] / recv_cq=[15:12]（各 4 bit）；
+    //       CQ 64 时 6 bit（[11:6] / [17:12]，rw/rr 挪到 [18]/[19]、atomic [20]、qp_type [21]）；
+    //       CQ 1024 起 10 bit，即上表。改了必须一并改 yuanrdma_hw.h / 内核 / provider / 台子。
     // 跨 RTL / 内核 / provider / 台子的契约。改这里必须同步改：
     //   code/rdmasw/include/yuanrdma_hw.h（struct ynrdma_qpc 的 dw0 注释）
     //   code/kernel/yuanrdma/yuanrdma_verbs.c（create_qp 拼 dw0、modify_qp 掩码）
@@ -395,17 +399,17 @@ package roce_pkg;
     // CQ 位段用**固定**切片，不写成 `[11 -: CQ_W]`：后者会让改 CQ_NUM 静默挪动 QPC 布局，
     // 而 QPC 布局是跨 RTL/内核/provider 的契约，必须只有一处（这里）决定它。
     // 下面的 elaboration 检查把「CQ_NUM 与位段宽度」钉在一起，改一忘一在编译期就报错。
-    function automatic logic [5:0]  qpc_scq    (input logic [511:0] qp_context); return qp_context[11:6];       endfunction
-    function automatic logic [5:0]  qpc_rcq    (input logic [511:0] qp_context); return qp_context[17:12];      endfunction
-    function automatic logic        qpc_rwrite (input logic [511:0] qp_context); return qp_context[18];         endfunction
-    function automatic logic        qpc_rread  (input logic [511:0] qp_context); return qp_context[19];         endfunction
+    function automatic logic [9:0]  qpc_scq    (input logic [511:0] qp_context); return qp_context[15:6];       endfunction
+    function automatic logic [9:0]  qpc_rcq    (input logic [511:0] qp_context); return qp_context[25:16];      endfunction
+    function automatic logic        qpc_rwrite (input logic [511:0] qp_context); return qp_context[26];         endfunction
+    function automatic logic        qpc_rread  (input logic [511:0] qp_context); return qp_context[27];         endfunction
     /* QP 类型：1 = UD、0 = RC。RTL 用它把「WQE opcode 是 UD」与「QP 本身是 UD」
      * 分开校验 —— 只看 WQE opcode 的话，RC QP 里混一条 UD WQE 就直接发出 0x64，而
      * 驱动侧没有 UD/RC 开关，运行期完全靠这一位；反过来 UD QP 发 RC WQE 也一样。
      * 取值只有 1 bit，不枚举 IBV_QPT_*：RTL 只需要区分「这个 QP 能不能发 UD」。
      * 跨层契约：yuanrdma_hw.h 的 ynrdma_qpc.dw0 注释、内核 create_qp 拼 dw0、
      * test/sim/common/roce_hw.py 的 pack_qpc 三处必须同步。 */
-    function automatic logic        qpc_is_ud  (input logic [511:0] qp_context); return qp_context[21];         endfunction
+    function automatic logic        qpc_is_ud  (input logic [511:0] qp_context); return qp_context[29];         endfunction
     function automatic logic [23:0] qpc_dqpn   (input logic [511:0] qp_context); return qp_context[1*32 +: 24]; endfunction
     function automatic logic [31:0] qpc_dip    (input logic [511:0] qp_context); return qp_context[2*32 +: 32]; endfunction
     function automatic logic [47:0] qpc_dmac   (input logic [511:0] qp_context); return {qp_context[4*32 +: 16], qp_context[3*32 +: 32]}; endfunction
