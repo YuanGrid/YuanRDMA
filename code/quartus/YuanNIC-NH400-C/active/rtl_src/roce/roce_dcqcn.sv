@@ -305,10 +305,18 @@ module roce_dcqcn #(
 
     // ================================================================ 保留寄存器（每拍被本 lane 的 QP 并行更新）
     reg  [31:0] qp_credit   [0:LANE_QPS-1];
-    reg  [23:0] qp_bc       [0:LANE_QPS-1];        // 自上次升速以来发出的字节
     reg         qp_cnp_seen [0:LANE_QPS-1];
-    reg  [31:0] qp_cnp_cnt  [0:LANE_QPS-1];
     reg  [19:0] qp_rc_cache [0:LANE_QPS-1];        // rc 镜像：信用补充并行读；S2 写回同拍更新
+    // bc / cnp_cnt 两张慢表进 M20K，见下方「慢表」块；
+    //   credit 与 rc 镜像留在寄存器——前者每拍对全部 QP 并行补充/扣费，后者就在那个
+    //   并行加法的操作数里，搬进 M20K 会把 RAM 输出寄存器插进扣费路径，单周期时序超标。
+    localparam int BC_RD = 2;                      // bc 读者：0 事件累加 / 1 扫描快照
+    localparam int CN_RD = 2;                      // cnp_cnt 读者：0 CNP 自增 / 1 CSR
+    reg  [LANE_QPS-1:0] qp_bc_clr;                 // bc 逻辑值为 0（S2 升/降速后惰性清零；复位全 1）
+    reg  [LANE_QPS-1:0] qp_cnt_v;                  // cnp_cnt 表项已写过（复位全 0 = 计数 0）
+    // 读者读出值（已按位图置 0、已转发上一拍写）
+    wire [23:0] bc_v [0:BC_RD-1];
+    wire [31:0] cn_v [0:CN_RD-1];
 
     // ================================================================ 输入事件打一拍
     reg  [LANE_QPS-1:0] ev_cnp_vec;
@@ -363,13 +371,14 @@ module roce_dcqcn #(
     end
 
     // cycle0 末的快照（对应改前 S0 组合读 + s_* 寄存）
+    // bc 在 M20K 里：cycle0 发地址 sq，cycle1 才拿到数据（见「慢表」块的读者 1），
+    // 所以 bc 的快照在 cycle1 末装进 bc_snap_q，与改前同一拍可用（改前是
+    //   cycle0 末 bc_snap <= qp_bc[sq]，cycle1 末 bc_snap_q <= bc_snap）。
     reg  [QP_LW-1:0] sq_s;
     reg             cnp_snap;               // qp_cnp_seen[scan]（cycle0 值）
-    reg  [23:0]     bc_snap;                // qp_bc[scan]（cycle0 值）
     always @(posedge clk) begin
         sq_s     <= sq;
         cnp_snap <= qp_cnp_seen[sq];
-        bc_snap  <= qp_bc[sq];
     end
 
     // cycle1：解包 ram_out（组合）。
@@ -424,7 +433,7 @@ module roce_dcqcn #(
             r_red_ts_q    <= r_red_ts;
             r_inc_ts_q    <= r_inc_ts;
             cnp_snap_q    <= cnp_snap;
-            bc_snap_q     <= bc_snap;
+            bc_snap_q     <= bc_v[1];
         end
     end
 
@@ -579,25 +588,119 @@ module roce_dcqcn #(
     reg  [31:0] leaked;   // 信用补充中间变量
     reg  [28:0] credit_sum;  // credit + rc<<8 的和（含第 28 位，用于饱和判定）
     reg  [32:0] credit_dif;  // leaked - cost（含借位位）
-    // bc 单份累加（只对事件命中的那一个 QP 算）
-    reg  [QP_LW-1:0] bc_hit;
-    reg  [23:0] bc_cur;
-    reg  [24:0] bc_sum;
-    reg  [23:0] bc_next;
+
+    // ================================================================ 慢表进 M20K
+    // 两张表都只有稀疏事件写，地址与写数据都能在写的那一拍之前算好：
+    //   bc      ：写者 = 发包事件（ev_tx_*，t+1 拍提交），读者 = 事件累加 / 扫描快照 / 无 CSR；
+    //             S2 升/降速的清零改成 qp_bc_clr 位图（复位全 1 = 逻辑值 0），读出侧置 0。
+    //   cnp_cnt ：写者 = CNP 事件自增，读者 = CNP 自增本身（读地址用原始 one-hot 折叠，
+    //             下一拍成为 cnp_hit）/ CSR（qsel_nx）。qp_cnt_v 位图标记「表项已写过」。
+    // 读出值 = 位图置 0 → 转发上一拍写 → RAM 输出。扫描快照因此晚一拍拿到，
+    // 在 cycle1 末直接装进 bc_snap_q（与改前同拍可用，见上）。
+    wire        bc_s2_clr = (do_inc_eff || do_red_hit) && (sq_q == ev_tx_qp);
+    wire        wB_v      = ev_tx_v && !bc_s2_clr;
+    wire [24:0] bc_sum_w  = {1'b0, bc_v[0]} + {12'd0, ev_tx_len};
+    wire [23:0] bc_next   = (bc_sum_w > {1'b0, cfg_inc_bytes}) ? cfg_inc_bytes : bc_sum_w[23:0];
+    wire [QP_LW-1:0] bc_ra [0:BC_RD-1];
+    assign bc_ra[0] = event_tx_qp;             // 下一拍成为 ev_tx_qp
+    assign bc_ra[1] = sq;
+    reg               fB_v;
+    reg  [QP_LW-1:0]  fB_a;
+    reg  [23:0]       fB_d;
+    always @(posedge clk) begin
+        fB_v <= !rst && wB_v;
+        fB_a <= ev_tx_qp;
+        fB_d <= bc_next;
+    end
+    // 读者 1（扫描快照）要的是 cycle0 的表值（改前 cycle0 末 bc_snap <= qp_bc[sq]），
+    // **不含** cycle0 末同拍提交的那笔写；读者 0 是读改写，要含上一拍的写（转发 fB）。
+    // 所以读者 1 不走 fB：cycle0 末若写地址 == sq，no_rw_check 下 RAM 输出不确定，
+    // 改取写之前的逻辑值 —— 正是同拍读者 0 给出的 bc_v[0]（地址 ev_tx_qp）；
+    // 清零位图也取 cycle0 的值（cycle0 末寄存），不取 cycle1 被 S2 / 写口改过的值。
+    reg               s1_hit;                  // cycle0 末：wB_v 且写地址 == sq
+    reg  [23:0]       s1_old;                  // 撞上时的写前逻辑值
+    reg               s1_clr;                  // qp_bc_clr[sq]（cycle0 值）
+    always @(posedge clk) begin
+        s1_hit <= !rst && wB_v && (ev_tx_qp == sq);
+        s1_old <= bc_v[0];
+        s1_clr <= qp_bc_clr[sq];
+    end
+    genvar gb;
+    generate
+        for (gb = 0; gb < BC_RD; gb = gb + 1) begin : g_bc
+            (* ramstyle = "no_rw_check,m20k" *) reg [23:0] m [0:LANE_QPS-1];
+            reg  [23:0]      q;
+            reg  [QP_LW-1:0] a_d;
+            always @(posedge clk) begin
+                if (wB_v) m[ev_tx_qp] <= bc_next;
+                q   <= m[bc_ra[gb]];
+                a_d <= bc_ra[gb];
+            end
+            if (gb == 0) begin : g_rmw
+                assign bc_v[gb] = qp_bc_clr[a_d] ? 24'd0 : ((fB_v && (fB_a == a_d)) ? fB_d : q);
+            end else begin : g_snap
+                assign bc_v[gb] = s1_hit ? s1_old : (s1_clr ? 24'd0 : q);
+            end
+        end
+    endgenerate
+
+    // ---- cnp_cnt 表（1 写 × 2 读者）
+    // 改前：每个 CNP 都自增（不受 EN / init 门控）；只有 CSR 读。
+    wire             wC_v     = ev_cnp_any;
+    wire [31:0]      cnt_next = cn_v[0] + 32'd1;
+    // one-hot → 索引（用原始输入：下一拍成为 cnp_hit，写地址仍是 cnp_hit）
+    reg  [QP_LW-1:0] cnp_hit_raw;
+    integer cr;
+    always @* begin
+        cnp_hit_raw = {QP_LW{1'b0}};
+        for (cr = 0; cr < LANE_QPS; cr = cr + 1)
+            if (event_cnp[cr]) cnp_hit_raw = QP_LW'(cr);
+    end
+    // CSR 读的地址要提前一拍发：用 cfg_qp_sel 的下一拍值（写 A_QP 生效那一拍就对得上）
+    wire [QP_W-1:0] qsel_g_nx = rst ? {QP_W{1'b0}} :
+                                ((wr_v && (wr_off == A_QP)) ?
+                                 ((32'(wr_dat[QP_W-1:0]) < 32'(QP_NUM)) ? wr_dat[QP_W-1:0] : {QP_W{1'b0}})
+                                 : cfg_qp_sel);
+    wire [QP_LW-1:0] qsel_nx = QP_LW'(qsel_g_nx >> LANE_BITS);
+    wire [QP_LW-1:0] cn_ra [0:CN_RD-1];
+    assign cn_ra[0] = cnp_hit_raw;
+    assign cn_ra[1] = qsel_nx;
+    reg               fC_v;
+    reg  [QP_LW-1:0]  fC_a;
+    reg  [31:0]       fC_d;
+    always @(posedge clk) begin
+        fC_v <= !rst && wC_v;
+        fC_a <= cnp_hit;
+        fC_d <= cnt_next;
+    end
+    genvar gc2;
+    generate
+        for (gc2 = 0; gc2 < CN_RD; gc2 = gc2 + 1) begin : g_cn
+            (* ramstyle = "no_rw_check,m20k" *) reg [31:0] m [0:LANE_QPS-1];
+            reg  [31:0]      q;
+            reg  [QP_LW-1:0] a_d;
+            always @(posedge clk) begin
+                if (wC_v) m[cnp_hit] <= cnt_next;
+                q   <= m[cn_ra[gc2]];
+                a_d <= cn_ra[gc2];
+            end
+            assign cn_v[gc2] = !qp_cnt_v[a_d] ? 32'd0 : ((fC_v && (fC_a == a_d)) ? fC_d : q);
+        end
+    endgenerate
 
     always @(posedge clk) begin
         if (rst || clear_pulse) begin
             for (gi = 0; gi < CNT_COUNT; gi = gi + 1) cnt_g[gi] <= 32'd0;
         end
         if (rst) begin
-            // 复位值：credit = CAP，bc = 0，cnp 清，计数清，rc 镜像 = 线速
+            // 复位值：credit = CAP，bc = 0（位图全 1），cnp 清，计数清（位图全 0），rc 镜像 = 线速
             for (qi = 0; qi < LANE_QPS; qi = qi + 1) begin
                 qp_credit[qi]   <= CREDIT_CAP;
-                qp_bc[qi]       <= 24'd0;
                 qp_cnp_seen[qi] <= 1'b0;
-                qp_cnp_cnt[qi]  <= 32'd0;
                 qp_rc_cache[qi] <= 20'd400_000;
             end
+            qp_bc_clr <= '1;
+            qp_cnt_v  <= '0;
             scan     <= {QP_LW{1'b0}};
             init_done <= 1'b0;
             init_idx  <= {QP_LW{1'b0}};
@@ -634,21 +737,11 @@ module roce_dcqcn #(
                 end
             end
 
-            // ---- bc：每发包对目标 QP 累加（S2 清零覆盖不到时才加；
-            //      与改前同：清零的那拍同 QP 的累加跳过，后写者胜的语义不变）
-            // 改成「按索引单写 + 单份加法器」。改前是 LANE_QPS 份
-            //   (qp_bc[qi] + len > cfg_inc_bytes ? cfg_inc_bytes : qp_bc[qi] + len)
-            //   并行算、由比较器选一路——32 份 24 位加法 + 24 位比较。
-            //   事件本来就只命中一个 QP（ev_tx_qp），所以这里算一份、写对应表项，
-            //   各表项的更新值与改前逐位相同（其余表项保持，语义不变）。
-            if (ev_tx_v) begin
-                bc_hit  = ev_tx_qp;
-                bc_cur  = qp_bc[ev_tx_qp];
-                bc_sum  = {1'b0, bc_cur} + {11'd0, ev_tx_len};
-                bc_next = (bc_sum > {1'b0, cfg_inc_bytes}) ? cfg_inc_bytes : bc_sum[23:0];
-                if (!((do_inc_eff || do_red_hit) && (sq_q == ev_tx_qp)))
-                    qp_bc[bc_hit] <= bc_next;
-            end
+            // ---- bc：表体在 M20K（写口在 g_bc 块里，wB_v 命中时提交 wB 那一拍的算好值）
+            //      事件本就只命中一个 QP，累加只算一份。
+            //      位图：提交时清 clr；S2 升/降速置 clr（同 QP 时事件写已被 bc_s2_clr 跳过）。
+            if (wB_v) qp_bc_clr[ev_tx_qp] <= 1'b0;
+            if (do_red_hit || do_inc_eff) qp_bc_clr[sq_q] <= 1'b1;
 
             // ---- 全局计数
             if (ev_cnp_any && dcqcn_en) cnt_g[CNT_RP_CNP] <= cnt_g[CNT_RP_CNP] + 32'd1;
@@ -668,14 +761,12 @@ module roce_dcqcn #(
                 for (qi = 0; qi < LANE_QPS; qi = qi + 1) qp_cnp_seen[qi] <= 1'b0;
             if (ev_cnp_any) begin
                 if (dcqcn_en) qp_cnp_seen[cnp_hit] <= 1'b1;
-                qp_cnp_cnt[cnp_hit] <= qp_cnp_cnt[cnp_hit] + 32'd1;
+                if (wC_v) qp_cnt_v[cnp_hit] <= 1'b1;
             end
 
             // ---- S2 对寄存器的副作用（RAM 整字写在端口 A 块）
             if (p_valid) begin
-                // 降速/升速清 bc
-                if (do_red_hit || do_inc_eff)
-                    qp_bc[sq_q] <= 24'd0;
+                // 降速/升速清 bc 由上面的 qp_bc_clr 位图完成（表体在 M20K，无复位）
                 // 降速后清 cnp_seen（本拍没收到该 QP 的新 CNP 才清）
                 if (do_red_hit) begin
                     if (!ev_cnp_vec[sq_q]) qp_cnp_seen[sq_q] <= 1'b0;
@@ -757,7 +848,7 @@ module roce_dcqcn #(
             A_QP_CRED:  reg_read_data = qp_owned ? qp_credit[qsel] : 32'd0;
             A_QP_STATE: reg_read_data = qp_owned ? {19'd0, qsel_ib, 2'd0, qp_cnp_seen[qsel], qsel_it}
                                                  : 32'd0;
-            A_QP_CNT:   reg_read_data = qp_owned ? qp_cnp_cnt[qsel] : 32'd0;
+            A_QP_CNT:   reg_read_data = qp_owned ? cn_v[1] : 32'd0;
             A_INIT_ALPHA:  reg_read_data = {22'd0, cfg_init_alpha};
             A_G:           reg_read_data = {22'd0, cfg_g};
             A_MAX_HAI_F:   reg_read_data = {24'd0, cfg_max_hai_f};
