@@ -163,12 +163,15 @@ module roce_top
     (* dont_merge *) reg [LANES-1:0] dp_mac_rst_lane;
     (* dont_merge *) reg dp_mac_rst_demux, dp_mac_rst_mux01, dp_mac_rst_mux23, dp_mac_rst_lmux, dp_mac_rst_mux, dp_mac_rst_dbg;
     (* dont_merge *) reg dp_mac_rst_lb; // 本机环回（与 demux / lane mux 同一级、同拍释放）
+    // 本机环回的合流侧（贴 u_rx_demux 入口）单独一份，与 dp_mac_rst_lb 同一级、同拍释放，见 roce_loopback 的 mac_rst_rx。
+    (* dont_merge *) reg dp_mac_rst_lbr;
     (* dont_merge *) reg dp_mac_rst_vtx;    // roce_vlan_tx（同一级、同拍释放）
     // 时序：u_rx_demux 每 lane 写入侧一份（同一级、同拍释放），见 roce_rx_demux 的 mac_rst_lane。
     (* dont_merge *) reg [LANES-1:0] dp_mac_rst_dmx_lane;
     always @(posedge mac_clk) begin
         dp_mac_rst_lane  <= {LANES{dp_mac_rst_s1}};
         dp_mac_rst_lb    <= dp_mac_rst_s1;
+        dp_mac_rst_lbr   <= dp_mac_rst_s1;
         dp_mac_rst_demux <= dp_mac_rst_s1;
         dp_mac_rst_dmx_lane <= {LANES{dp_mac_rst_s1}};
         dp_mac_rst_mux01 <= dp_mac_rst_s1;
@@ -761,7 +764,7 @@ module roce_top
                 .core_clk(core_clk), .dp_rst(dp_rst_lane[lane]), .pcie_clk(pcie_clk), .dp_pcie_rst(dp_pcie_rst),
                 .mac_clk(mac_clk), .dp_mac_rst(dp_mac_rst_lane[lane]),
                 .rx_pfc(pfc_pause_core), .pfc_gate_enable(pfc_gate_enable), .lb_xoff(lb_xoff_core),
-                .resp_gate(pfc_resp_gate), .pause_mac(pfc_pause_mac), .egress_gate(pfc_egress_gate_mac),
+                .resp_gate(pfc_resp_gate), .pause_mac(pfc_pause_mac_lane[lane*9 +: 9]), .egress_gate(pfc_egress_gate_mac),
                 .egress_hold(lane_egress_hold[lane]),
                 .cnp_grant(cnp_grant[lane]), .cnp_en(cnp_en), .cnp_np_en(cnp_np_en), .cnp_tos(cnp_tos),
                 .cnp_pcp(vlan_cnp_pcp),
@@ -913,7 +916,7 @@ module roce_top
     wire [TXU_W-1:0]   wire_tx_last_bytes;
     wire [31:0]        counter_lb_frames, counter_lb_drop, counter_lb_rx;
     roce_loopback #(.DATA_W(DATA_W), .USERF_W(TXU_W)) u_loopback (
-        .mac_clk(mac_clk), .mac_rst(dp_mac_rst_lb), .core_clk(core_clk),
+        .mac_clk(mac_clk), .mac_rst(dp_mac_rst_lb), .mac_rst_rx(dp_mac_rst_lbr), .core_clk(core_clk),
         .config_enable(ctrl_enable), .config_lb_enable(loopback_enable),
         .config_ip(local_ip), .config_mac(local_mac),
         // 本机判据与 roce_vlan_rx 同一张 GID 表、同一个 VID_STRICT（core 域，u_loopback 自己两级同步）
@@ -1190,6 +1193,7 @@ module roce_top
     assign csr_ext_read_value = csr_ext_read_value_q;
 
     wire [8:0]  pfc_pause_mac;
+    wire [LANES*9-1:0] pfc_pause_mac_lane;   // u_pfc 每 lane 一份（晚 1 拍），见 roce_pfc 的 g_pause_lane
     wire        pfc_egress_gate_mac;
     wire        pfc_resp_gate;
     wire [LANES-1:0] lane_egress_hold;
@@ -1233,7 +1237,7 @@ module roce_top
         .mac_clk(mac_clk), .mac_rst(dp_mac_rst_dbg),
         .lane_occupancy(rx_lane_occupancy), .lane_drop(rx_lane_drop),
         .rx_pfc(rx_pfc), .tx_pfc(tx_pfc),
-        .pause_mac(pfc_pause_mac), .egress_gate_mac(pfc_egress_gate_mac),
+        .pause_mac(pfc_pause_mac), .pause_mac_lane(pfc_pause_mac_lane), .egress_gate_mac(pfc_egress_gate_mac),
         .egress_hold(lane_egress_hold)
     );
 

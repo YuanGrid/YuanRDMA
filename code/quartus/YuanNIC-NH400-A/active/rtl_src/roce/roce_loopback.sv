@@ -71,6 +71,11 @@ module roce_loopback import roce_pkg::*; #(
 )(
     input  wire                 mac_clk,
     input  wire                 mac_rst,
+    // 合流侧（u_ska / u_skb2 / sel_q / busy_q）的复位。必须与 mac_rst 同一级、逐拍相同（roce_top 从同一个源各寄存一份，
+    // 见那里的 dp_mac_rst_lbr），下面有仿真断言逐拍核对。单独引一根的原因：合流侧贴着 u_rx_demux 的入口，
+    // 分流侧与环回 FIFO 在另一片，一根复位寄存器要同时够到两边（sel_q 为了驱动宽数据选择又被综合复制成多份），
+    // 被摆在中间，哪边都远；各一份后每份只管本片，源到两份是寄存器到寄存器的一段（可重定时）。
+    input  wire                 mac_rst_rx,
     input  wire                 core_clk,
     // 配置（core 域、准静态，内部两级同步到 mac 域，与 roce_rx_front 的 config_sync 相同做法）
     input  wire                 config_enable,      // REG_CTRL.ENABLE
@@ -360,7 +365,7 @@ module roce_loopback import roce_pkg::*; #(
     // RING 下 a_ready / b_ready 只进读指针与两个占用位；rx_demux 的 in_ready 也改成了寄存器（它的输入缓冲同样是 RING）。
     // 代价：a_beat / b_beat 到 rx_demux 多一级 2 选 1（读指针），与 sel_q 的合流选择相邻，rx_demux 侧只把它们存进缓冲项。
     roce_skid #(.WIDTH(RXW), .RING(1'b1)) u_ska (
-        .clk(mac_clk), .rst(mac_rst),
+        .clk(mac_clk), .rst(mac_rst_rx),
         .s_valid(rx_in_valid), .s_ready(rx_in_ready),
         .s_data({rx_in_last, rx_in_keep, rx_in_data}),
         .m_valid(a_valid), .m_ready(a_ready),
@@ -379,7 +384,7 @@ module roce_loopback import roce_pkg::*; #(
         .m_data(b0_beat)
     );
     roce_skid #(.WIDTH(RXW), .RING(1'b1)) u_skb2 (
-        .clk(mac_clk), .rst(mac_rst),
+        .clk(mac_clk), .rst(mac_rst_rx),
         .s_valid(b0_valid), .s_ready(b0_ready),
         .s_data(b0_beat),
         .m_valid(b_valid), .m_ready(b_ready),
@@ -397,7 +402,7 @@ module roce_loopback import roce_pkg::*; #(
     assign a_ready = !sel_q && rx_out_ready;
     assign b_ready =  sel_q && rx_out_ready;
     always @(posedge mac_clk) begin
-        if (mac_rst) begin
+        if (mac_rst_rx) begin
             sel_q  <= 1'b0;
             busy_q <= 1'b0;
         end else if (out_fire) begin
@@ -418,6 +423,13 @@ module roce_loopback import roce_pkg::*; #(
         busy_d <= busy_q;
         if (!mac_rst && busy_d && busy_q && (sel_d != sel_q))
             $fatal(1, "roce_loopback: 帧中途换路（sel %0d -> %0d）", sel_d, sel_q);
+    end
+    // 合流侧复位必须与 mac_rst 逐拍相同（第一次复位之后开始核对；上电到第一次复位之间两者可能都是 X）
+    reg rst_rx_seen = 1'b0;
+    always @(posedge mac_clk) begin
+        if (mac_rst) rst_rx_seen <= 1'b1;
+        if (rst_rx_seen && (mac_rst_rx !== mac_rst))
+            $fatal(1, "roce_loopback: mac_rst_rx=%b 与 mac_rst=%b 不同拍（合流侧复位必须与 mac_rst 同一级）", mac_rst_rx, mac_rst);
     end
     // synthesis translate_on
 

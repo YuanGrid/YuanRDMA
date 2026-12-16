@@ -90,7 +90,8 @@ module roce_pfc #(
     input  wire  [RX_LANES*8-1:0]     lane_drop,       // 每 lane 每优先级「暂存满整帧丢弃」单拍脉冲
     input  wire  [8:0]                rx_pfc,          // F-tile {o_rx_pause, o_rx_pfc[7:0]}
     output wire  [8:0]                tx_pfc,          // F-tile {i_tx_pause, i_tx_pfc[7:0]}
-    output wire  [8:0]                pause_mac,       // 收方向生效 pause（mac 域，给出口挡帧）
+    output wire  [8:0]                pause_mac,       // 收方向生效 pause（mac 域；调试观测与模块级台子用）
+    output wire  [TX_LANES*9-1:0]     pause_mac_lane,  // 每 lane 一份 pause_mac（晚 1 拍），给各 lane 出口挡帧，见下方说明
     output wire                       egress_gate_mac, // CTRL.EGRESS_GATE（mac 域）
     input  wire  [TX_LANES-1:0]       egress_hold      // 每 lane 出口正在挡帧（mac 域电平）
 );
@@ -301,6 +302,23 @@ module roce_pfc #(
         end
     end
     assign pause_mac = {pause_lvl8, pause_lvl};
+
+    // 每 lane 一份 pause 副本（dont_merge，不复位、不带使能），各自只接一个 lane 的出口门控。
+    // 为什么：pause_lvl 前面是配置同步器（不能重定时）、自身还扇出给 core 域同步器，它直接广播给 4 个 lane 时，
+    //   4 条去 lane 的走线共用一棵布线树，分叉点离各 lane 都远；lane 内的 pause_p 只能在分叉之后那一小段里挪，
+    //   离本模块最远的 lane 那一段（0 级逻辑、纯走线）一拍走不完。
+    // 现在本模块到每个 lane 是一条私有走线，两端是两个可重定时的寄存器（这里的副本与 lane 内的 pause_p），
+    //   副本可以被摆到 / 推到半路，这段距离由两拍分担。
+    // 代价：出口门控看到的 pause 晚 1 个 mac 拍（约 2.4 ns）。802.3bs 要求收到 PAUSE / PFC 后 905 pause_quanta
+    //   （400G 下约 1.16 µs）内停发，出口门控本来就只在帧边界生效，这一拍可以忽略。pause_mac 本身（调试 / core 域准入）不变。
+    genvar pl;
+    generate
+        for (pl = 0; pl < TX_LANES; pl = pl + 1) begin : g_pause_lane
+            (* dont_merge *) reg [8:0] pause_q;
+            always @(posedge mac_clk) pause_q <= {pause_lvl8, pause_lvl};
+            assign pause_mac_lane[pl*9 +: 9] = pause_q;
+        end
+    endgenerate
 
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     reg  [8:0]  pause_core_s1, pause_core_s2;

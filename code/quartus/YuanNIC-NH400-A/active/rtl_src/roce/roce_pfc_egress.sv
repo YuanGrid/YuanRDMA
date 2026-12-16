@@ -58,6 +58,8 @@ module roce_pfc_egress #(
     // 0 级逻辑、纯长线 2.16 ns（u_pfc 在 roce_top 中间、lane 0 在边上），一个寄存器到另一个寄存器之间重定时没有寄存器可挪。
     // 多一级后两段各走一半（pause_p 可被放到中途或推进超级寄存器）。代价：pause 生效晚 1 个 mac_clk 拍（2.4 ns），
     // 802.3bs 要求 905 quanta ≈ 1.16 µs 内停发，可以忽略。端口行为 = 改前模块的 pause 输入延迟 1 拍（test/sim/pfc_egress_delay 逐拍核对）。
+    // 只这一级不够：源端 pause_lvl 同时广播给 4 个 lane，走线是共用的一棵树，pause_p 只能在分叉之后挪。所以 roce_pfc 又给
+    // 每个 lane 单独寄存了一份（pause_mac_lane，roce_pfc 的 g_pause_lane），本模块的 pause 输入接的就是那一份。
     reg  [8:0] pause_p;
     // B0143：原来第二级是 pause_q / gate_q 两组寄存器，blocked = gate_q && !cnp && (pause_q[8] || pause_q[prio])。
     // 现在第二级直接寄存每优先级的「挡不挡」：pv_q[p] <= gate_enable && (pause_p[8] || pause_p[p])。

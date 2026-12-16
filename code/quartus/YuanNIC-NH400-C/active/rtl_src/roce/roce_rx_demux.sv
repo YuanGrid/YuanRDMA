@@ -340,12 +340,21 @@ module roce_rx_demux
             // 修：把「控制路径」（st_valid 次态）与「数据路径」（st_data/keep/last 装载使能）
             // 显式切成两份独立 wire，各自只驱动自己那批端点，Fitter 可以独立复制/摆放。
             // 逻辑等价：两份表达式值恒同，只是被综合成独立网络，不共享同一个 LUT 节点。
-            wire st_ready_ctrl = !st_valid || fifo_ready;   // 控制路径：扇出仅到 st_valid、st_load、h_ready
+            // 控制路径另用一份 st_valid 副本 st_valid_c（与 st_valid 同一组次态式、同一级复位，逐拍相等，下面有断言）：
+            // 两份 wire 的输入若完全相同，综合仍会把 st_ready_ctrl 并进带 keep 的 st_ready_data（扇出数百、摆在数据寄存器
+            // 那一片），控制路径「st_valid → st_ready → h_ready 选择 → 输入缓冲 in_sr / 读指针」就得先绕到那里再回来。
+            // 输入换成不同的寄存器以后两者不能合并，控制 LUT 可以贴着 h_ready 的选择摆。
+            (* dont_merge *) reg st_valid_c;
+            wire st_ready_ctrl = !st_valid_c || fifo_ready;   // 控制路径：扇出仅到 st_valid / st_valid_c、st_load、h_ready
             (* keep *) wire st_ready_data = !st_valid || fifo_ready;   // 数据路径：扇出仅到 st_data/keep/last
             assign st_ready[lane] = st_ready_ctrl;
             always @(posedge mac_clk) begin
                 if (lane_rst)              st_valid <= 1'b0;
                 else if (st_ready_ctrl)    st_valid <= st_load[lane];
+            end
+            always @(posedge mac_clk) begin
+                if (lane_rst)              st_valid_c <= 1'b0;
+                else if (st_ready_ctrl)    st_valid_c <= st_load[lane];
             end
 
             // ---- 本 lane 自己的读指针 / lo_valid 副本与条目选择（见文件头「时序」一节）。
@@ -388,6 +397,8 @@ module roce_rx_demux
                 if (lane_rst_seen && !mac_rst && ((rd_l !== in_rd) || (lov_l !== lo_valid)))
                     $fatal(1, "roce_rx_demux: lane %0d 读指针 / lo_valid 副本与原值不一致 rd_l=%0d in_rd=%0d lov_l=%0d lo_valid=%0d",
                            lane, rd_l, in_rd, lov_l, lo_valid);
+                if (lane_rst_seen && (st_valid_c !== st_valid))
+                    $fatal(1, "roce_rx_demux: lane %0d st_valid_c=%0d 与 st_valid=%0d 不一致", lane, st_valid_c, st_valid);
             end
             // synthesis translate_on
 
