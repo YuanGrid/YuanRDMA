@@ -257,8 +257,11 @@ module roce_req
     // ------------------------------------------------------------ 主状态机拥有的每 QP 状态
     reg  [15:0] qp_tx_index   [LANE_QPS];    // 下一个要发的 WQE（SQ 索引）
     reg  [15:0] qp_unacked_index  [LANE_QPS];    // 最老未退休的 WQE
-    reg  [23:0] qp_next_psn [LANE_QPS];
-    reg  [23:0] qp_unacked_psn [LANE_QPS];
+    // qp_next_psn / qp_unacked_psn 已搬进 qp_rty_ram（写选通与 rty 组逐拍相同）。
+    //   原来每拍被 lane 宽逻辑并行读的三处改成下面这两个寄存影子（更新逻辑在 RAM 段），
+    //   READ 响应快路径那一处改读「当前工作 QP」的读出值。仿真镜像见 RAM 段（translate_off）。
+    reg  [LANE_QPS-1:0] psn_eq_q;      // (unacked_psn == next_psn)：定时器按住 / timer_expired
+    reg  [LANE_QPS-1:0] txwin_ok_q;    // (next_psn − unacked_psn) < 2048：tx_eligible_q 的发送窗口
     // qp_tx_offset / qp_tx_started / qp_retry_left / qp_rnr_retry_left /
     //   qp_ack_counter / qp_recover_psn / qp_rsp_last 这七个「上下文专用」阵列已搬进 M20K，
     //   见下面「每 QP 上下文存储器」。留在这里的都是每拍被 lane 宽并行逻辑读的字段。
@@ -455,7 +458,7 @@ module roce_req
     reg         fetch_fired_d;
     reg  [QP_LW-1:0] fetch_fired_qp_d;
     reg         fetch_fired_dbr_d;
-    reg  [51:0] fetch_fired_page_d;          // 刚握手的那次读的页号（record 读时记进 sqd_page_mem）
+    reg  [51:0] fetch_fired_page_d;          // 刚握手的那次读的页号（record 读时记进 qp_sqdpg_ram）
 
     // record 读的资格（sqd_*）：RUN 且已追上 producer、或 RD2_REQ（收口读），且本 QP 没有 record 读在途。
     // 与 WQE 资格共用同一个 issued/producer 等值比较；sqd_en / sqd_rd_busy / 状态 3 位都是寄存器，
@@ -718,10 +721,18 @@ module roce_req
     // 每 QP 同时至多一个 epoch 写在途（sqd_arm_busy）；写完成按序，在途 QP 号记在 sqd_aw_fifo。
     // 选哪个 QP 只看寄存的 sqd_arm_pend_q；请求握手后的两拍（sqd_go_q / sqd_go_d）不选新的——
     // 那两拍 sqd_arm_pend_q 还是握手前的状态（状态机在 sqd_go_q 那拍才转到 ARM_WAIT）。
-    // record 页号在 record 读握手的下一拍记进 sqd_page_mem（ARM_REQ 一定在本 QP 的一次 record 读之后）。
+    // record 页号在 record 读握手的下一拍记进 qp_sqdpg_ram（ARM_REQ 一定在本 QP 的一次 record 读之后）。
     // epoch 不随 QP 复位清零（只在全局复位清）：QP 号被新 QP 复用时，旧值落地也不会与新值撞上。
-    reg  [51:0]          sqd_page_mem [LANE_QPS];
-    reg  [15:0]          sqd_epoch    [LANE_QPS];
+    // sqd_page_mem / sqd_epoch 已搬进两块 M20K（每项只有「选中时读一次、握手后写一次」，
+    //   不像 rty 组那样每拍被 lane 宽逻辑并行读）。两块分开是因为写口不同：
+    //     page  组 52 位：record 读回那一拍整字写，ARM 请求那一拍读出拼 arm 写地址；原实现不复位，无有效位。
+    //     epoch 组 16 位：全局复位清 0（用有效位 qpr_sqde_init 代替扫内容），握手记账那一拍读—改—写 +1。
+    //   读口在「选中 QP」的前一拍发 sqd_aw_cand（选中拍 sqd_aw_qp 就是它），选中拍直接得到两项，
+    //   请求/数据都在选中拍那一沿装，**不增加拍数**。选中拍把 epoch 锁进 sqd_epoch_pick_q（page 走 sqd_page_q 直用），供握手的下一拍写回。
+    localparam int QPR_SQDPG_W = 52;
+    (* ramstyle = "no_rw_check,m20k" *) reg [QPR_SQDPG_W-1:0] qp_sqdpg_ram [LANE_QPS];
+    (* ramstyle = "no_rw_check,m20k" *) reg [15:0]             qp_sqdep_ram [LANE_QPS];
+    reg  [LANE_QPS-1:0]  qpr_sqde_init;        // epoch 组「写过」有效位（复位值 0）
     reg  [LANE_QPS-1:0]  sqd_arm_busy;
     reg  [LANE_QPS-1:0]  sqd_arm_pend_q;
     reg                  sqd_aw_pick;          // 已选中，下一拍装请求
@@ -741,9 +752,20 @@ module roce_req
     endfunction
     wire [QP_LW:0] sqd_aw_cand = lowest_set(sqd_arm_pend_q);
 
+    // 读口：选中拍 sqd_aw_qp，其余拍预读 sqd_aw_cand（二者在选中拍相等）。epoch 读出时按有效位恢复复位值 0。
+    wire [QP_LW-1:0] sqd_rd_a = sqd_aw_pick ? sqd_aw_qp : sqd_aw_cand[QP_LW-1:0];
+    reg  [51:0]      sqd_page_q;        // 寄存读：上一拍地址的数据（选中拍即为 sqd_aw_qp 的）
+    reg  [15:0]      sqd_epoch_q;
+    reg  [15:0]      sqd_epoch_pick_q;
+    always @(posedge clk) begin
+        sqd_page_q  <= qp_sqdpg_ram[sqd_rd_a];
+        sqd_epoch_q <= qpr_sqde_init[sqd_rd_a] ? qp_sqdep_ram[sqd_rd_a] : 16'd0;
+        if (sqd_aw_pick) sqd_epoch_pick_q <= sqd_epoch_q;   // page 走 sqd_page_q 直用，不锁存
+    end
+
     always @(posedge clk) begin
         if (fetch_fired_d && fetch_fired_dbr_d)
-            sqd_page_mem[fetch_fired_qp_d] <= fetch_fired_page_d;
+            qp_sqdpg_ram[fetch_fired_qp_d] <= fetch_fired_page_d;
         sqd_go_q      <= 1'b0;
         sqd_done_q    <= 1'b0;
         sqd_go_qp_q   <= sqd_aw_qp;
@@ -757,7 +779,7 @@ module roce_req
             sqd_aw_rp               <= '0;
             sqd_arm_busy            <= '0;
             sqd_arm_pend_q          <= '0;
-            for (int lq = 0; lq < LANE_QPS; lq++) sqd_epoch[lq] <= 16'd0;
+            qpr_sqde_init           <= '0;      // epoch 组不扫内容：有效位清 0 后读出即复位值 0
         end else begin
             for (int lq = 0; lq < LANE_QPS; lq++)
                 sqd_arm_pend_q[lq] <= sqd_en[lq] && (sqd_state[lq] == SQD_ARM_REQ) && !sqd_arm_busy[lq];
@@ -769,9 +791,9 @@ module roce_req
             if (sqd_aw_pick) begin
                 sqd_aw_pick               <= 1'b0;
                 arm_write_request_valid   <= 1'b1;
-                arm_write_request_address <= {sqd_page_mem[sqd_aw_qp], 12'h040};
+                arm_write_request_address <= {sqd_page_q, 12'h040};
                 arm_write_valid           <= 1'b1;
-                arm_write_data            <= {1'b1, 15'd0, 16'(sqd_epoch[sqd_aw_qp] + 16'd1)};
+                arm_write_data            <= {1'b1, 15'd0, 16'(sqd_epoch_q + 16'd1)};
             end
             if (arm_write_request_valid && arm_write_request_ready) begin
                 arm_write_request_valid <= 1'b0;
@@ -781,7 +803,8 @@ module roce_req
                 arm_write_valid <= 1'b0;
             // 握手的下一拍记账（组合的 ready 不直接驱动每 QP 的寄存器）
             if (sqd_go_q) begin
-                sqd_epoch[sqd_go_qp_q]            <= sqd_epoch[sqd_go_qp_q] + 16'd1;
+                qp_sqdep_ram[sqd_go_qp_q]         <= sqd_epoch_pick_q + 16'd1;
+                qpr_sqde_init[sqd_go_qp_q]        <= 1'b1;
                 sqd_arm_busy[sqd_go_qp_q]         <= 1'b1;
                 sqd_aw_fifo[sqd_aw_wp[QP_LW-1:0]] <= sqd_go_qp_q;
                 sqd_aw_wp                         <= sqd_aw_wp + 1'b1;
@@ -916,7 +939,7 @@ module roce_req
                 dl_mem[lq]     <= 23'd0;
                 rnr_dl_mem[lq] <= 23'd0;
             end else begin
-                if (rto_hold_q[lq] || qp_unacked_psn[lq] == qp_next_psn[lq])
+                if (rto_hold_q[lq] || psn_eq_q[lq])
                     dl_mem[lq] <= {1'b0, free_counter + (22'd1 << qp_rto_exp[lq])};
                 else if (timer_restart[lq])
                     dl_mem[lq] <= {1'b1, free_counter + (22'd1 << qp_rto_exp[lq])};
@@ -995,7 +1018,7 @@ module roce_req
             // unacked==next / rto_hold_q 时 dl_mem[q][22] 已被循环清零 -> timer_expired = 0（原 qp_timer 按在 0）。
             assign timer_expired[qp_gen] = (timeout_exponent != 5'd0) &&
                               dl_mem[qp_gen][22] &&
-                              (qp_unacked_psn[qp_gen] != qp_next_psn[qp_gen]) &&
+                              !psn_eq_q[qp_gen] &&
                               ($unsigned(free_counter - dl_mem[qp_gen][21:0]) < 22'h200000) &&
                               !qp_rnr_waiting[qp_gen] && !qp_local_error[qp_gen];
             // rnr_expired：armed && now >= deadline，装载拍 rnr_load[qp_gen] 时 armed 在下一拍被设（不会立即过期）。
@@ -1109,7 +1132,7 @@ module roce_req
             for (int lq = 0; lq < LANE_QPS; lq++)
                 tx_eligible_q[lq] <= (qp_fetch_done[lq] != qp_tx_index[lq]) && !qp_local_error[lq] &&
                                      !qp_rnr_waiting[lq] &&
-                                     (24'(qp_next_psn[lq] - qp_unacked_psn[lq]) < 24'd2048) &&
+                                     txwin_ok_q[lq] &&
                                      tx_rate_ready_l[lq] &&
                                      !tx_pfc_blocked_q[lq];
     end
@@ -1326,15 +1349,22 @@ module roce_req
                   !(rx_header_valid && !rx_header_ready && !(tx_any && prefer_tx)) &&
                   !(|timer_expired) && !(|rnr_expired);
     // ------------------------------------------------------------ 每 QP 上下文存储器
-    // QP_NUM 128 → 1024（之后 8192）后每 QP 状态不能再全用寄存器组，这里把七个「只在上下文切换时
-    //   整块进出」的字段搬进 M20K，合计 82 位 × LANE_QPS。按「主机改 QP 状态（qsc）时整字数不同」
+    // QP_NUM 128 → 1024（之后 8192）后每 QP 状态不能再全用寄存器组，这里把「只在上下文切换时
+    //   整块进出」的字段搬进 M20K，合计 130 位 × LANE_QPS。按「主机改 QP 状态（qsc）时整字数不同」
     //   分三组，每组一个写口、一个读口：
     //     ctx 组 63 位 {tx_offset, tx_started, recover_psn, ack_counter}  qsc 且新状态 ≤ INIT 时整字重写
-    //     rty 组  6 位 {retry_left, rnr_retry_left}                      qsc 无条件取 QPC 的两项
+    //     rty 组 54 位 {next_psn, unacked_psn, retry_left, rnr_retry_left}
+    //                                                                    qsc 无条件取 QPC 的 sq_psn / 两项
     //     rsp 组 13 位 {rsp_last}                                        qsc 不碰，只由包尾写回
-    //   留在寄存器里的每 QP 字段（tx_index / unacked_index / next_psn / unacked_psn / local_error /
-    //   rnr_waiting / recovering / reads_outstanding / rto_hold_q / rtx_epoch / adp_lvl）每拍都被
-    //   lane 宽并行逻辑读（取指资格、定时器到期扫描、READ 在途求和），等取指 / 定时器改成事件式再搬。
+    //   把 next_psn / unacked_psn 并进 rty 组：它们的写选通（qsc 无条件 / 包尾写回）与 rty 组
+    //   逐拍相同，所以既不新增写口也不新增 M20K；原来每拍并行读它们的四处改成寄存影子：
+    //     · 定时器按住判定（rto_hold_q || unacked==next）与 timer_expired 的 !(unacked!=next)  → psn_eq_q
+    //     · tx_eligible_q 的窗口 (next − unacked) < 2048                                     → txwin_ok_q
+    //     · READ 响应快路径 rc_coh_q 的 unacked_psn[rc_qp] == rc_psn_next                     → qpr_rty_q.unacked_psn
+    //       （快路径命中本来就要求 rc_qp == qp_lidx，读口处理期间恒指向 qp_lidx）
+    //   留在寄存器里的每 QP 字段（tx_index / unacked_index / local_error / rnr_waiting / recovering /
+    //   reads_outstanding / rto_hold_q / rtx_epoch / adp_lvl / sqd_* / 取指三阵列）每拍都被
+    //   lane 宽并行逻辑读（取指资格、发送资格、READ 在途求和），等取指 / 发送改成事件式再搬。
     //
     // 时序：主状态机是 IDLE → LOAD 两拍，IDLE 拍本来就在算「下一步选哪个 QP」（qp_lidx 的 D 端）。
     //   把同一个值当 RAM 读地址发出，寄存读在 IDLE 末给出数据，LOAD 拍直接装载——**不增加拍数**。
@@ -1359,6 +1389,8 @@ module roce_req
         logic [5:0]  ack_counter;    // ACK 合并计数
     } qpr_ctx_t;
     typedef struct packed {
+        logic [23:0] next_psn;       // 写选通与 rty 组逐拍相同，并进这一组不新增 M20K
+        logic [23:0] unacked_psn;
         logic [2:0]  retry_left;
         logic [2:0]  rnr_retry_left;
     } qpr_rty_t;
@@ -1366,7 +1398,7 @@ module roce_req
         logic [12:0] rsp_last;       // 上一个 READ 响应 PSN 的低 13 位
     } qpr_rsp_t;
     localparam int QPR_CTX_W = $bits(qpr_ctx_t);   // 63
-    localparam int QPR_RTY_W = $bits(qpr_rty_t);   // 6
+    localparam int QPR_RTY_W = $bits(qpr_rty_t);   // 54（并入 next_psn / unacked_psn）
     localparam int QPR_RSP_W = $bits(qpr_rsp_t);   // 13
     (* ramstyle = "no_rw_check,m20k" *) reg [QPR_CTX_W-1:0] qp_ctx_ram [LANE_QPS];
     (* ramstyle = "no_rw_check,m20k" *) reg [QPR_RTY_W-1:0] qp_rty_ram [LANE_QPS];
@@ -1427,7 +1459,11 @@ module roce_req
     wire qpr_rty_t   qsc_wr_rty;
     // 结构体类型的 net 不能在声明处赋初值（Verilator 会当变量初始化、只在 0 时刻算一次），必须显式 assign。
     assign qsc_wr_ctx = pend_wr ? qsc_pend_ctx : {32'd0, 1'b0, qpc_sq_psn(qpc_last_write), 6'd0};
-    assign qsc_wr_rty = pend_wr ? qsc_pend_rty : {qpc_retry(qpc_last_write), qpc_rnr_rty(qpc_last_write)};
+    // qsc 无条件把 next_psn / unacked_psn 都写成 QPC 的 sq_psn（原寄存器组逐拍就是这个语义），
+    //   所以并进 rty 组后写数据不变、写选通不变。
+    assign qsc_wr_rty = pend_wr ? qsc_pend_rty :
+                        {qpc_sq_psn(qpc_last_write), qpc_sq_psn(qpc_last_write),
+                         qpc_retry(qpc_last_write), qpc_rnr_rty(qpc_last_write)};
     wire             ctx_wr = wb_x || (qsc_wr_v && qsc_wr_init);
     wire             rty_wr = wb_x || qsc_wr_v;
     wire             rsp_wr = wb_x;                       // rsp 组只由包尾写回更新（qsc 不碰，与原实现一致）
@@ -1436,7 +1472,7 @@ module roce_req
     wire qpr_rty_t   wr_rty;
     wire qpr_rsp_t   wr_rsp;
     assign wr_ctx = wb_x ? {tx_offset, tx_started, recover_psn, ack_counter} : qsc_wr_ctx;
-    assign wr_rty = wb_x ? {retry_left, rnr_retry_left} : qsc_wr_rty;
+    assign wr_rty = wb_x ? {next_psn, unacked_psn, retry_left, rnr_retry_left} : qsc_wr_rty;
     assign wr_rsp = {rsp_last};
 
     always @(posedge clk) begin
@@ -1468,7 +1504,8 @@ module roce_req
                 qsc_pend_qp   <= qsc_qp;
                 qsc_pend_init <= qsc_init;
                 qsc_pend_ctx  <= {32'd0, 1'b0, qpc_sq_psn(qpc_last_write), 6'd0};
-                qsc_pend_rty  <= {qpc_retry(qpc_last_write), qpc_rnr_rty(qpc_last_write)};
+                qsc_pend_rty  <= {qpc_sq_psn(qpc_last_write), qpc_sq_psn(qpc_last_write),
+                                  qpc_retry(qpc_last_write), qpc_rnr_rty(qpc_last_write)};
             end
             if (ctx_wr) qpr_ctx_init[wr_qp] <= 1'b1;
             if (rty_wr) qpr_rty_init[wr_qp] <= 1'b1;
@@ -1483,9 +1520,33 @@ module roce_req
     wire qpr_rsp_t   qpr_load_rsp;
     assign qpr_load_ctx = (qpr_byp && qsc_wr_d_init) ? qsc_wr_d_ctx :
                           (qpr_ctx_init[qp_lidx] ? qpr_ctx_q : qpr_ctx_t'(0));
+    // 未写过的项：retry 组读 {7,7}（原复位值），PSN 组读 0（原复位值 next_psn = unacked_psn = 0）。
     assign qpr_load_rty = qpr_byp ? qsc_wr_d_rty :
-                          (qpr_rty_init[qp_lidx] ? qpr_rty_q : qpr_rty_t'({3'd7, 3'd7}));
+                          (qpr_rty_init[qp_lidx] ? qpr_rty_q : qpr_rty_t'({24'd0, 24'd0, 3'd7, 3'd7}));
     assign qpr_load_rsp = qpr_rsp_q;
+
+    // ---- next_psn / unacked_psn 的寄存影子（原来四处 lane 宽并行读 RAM 阵列）
+    //   更新点与 RAM 写同一沿（rty_wr / wr_qp / wr_rty），所以与原寄存器组逐拍等价：
+    //   两个 PSN 只在 qsc（无条件）和包尾写回时变，影子跟着同一批事件变，中间一拍都不差。
+    //   qsc 那一路另用 qsc_here 提前一拍更新：写口被包尾写回占用时 qsc 进待写槽、RAM 晚一拍落地，
+    //   而原寄存器组是当拍落地；PSN 两项在 qsc 下恒相等、窗口恒满足，提前一拍正好等于原语义。
+    //   （寄存器声明在「主状态机拥有的每 QP 状态」段，定时器块在上面。）
+    always @(posedge clk) begin
+        if (rst) begin
+            psn_eq_q   <= '1;      // 复位两项都是 0
+            txwin_ok_q <= '1;      // 窗口 0 < 2048
+        end else begin
+            if (rty_wr) begin
+                psn_eq_q[wr_qp]   <= (wr_rty.next_psn == wr_rty.unacked_psn);
+                txwin_ok_q[wr_qp] <= (24'(wr_rty.next_psn - wr_rty.unacked_psn) < 24'd2048);
+            end
+            // qsc 无条件把两项写成同一个值（新状态 ≤ INIT 与否都一样）：相等、窗口满足
+            if (qsc_here) begin
+                psn_eq_q[qsc_qp]   <= 1'b1;
+                txwin_ok_q[qsc_qp] <= 1'b1;
+            end
+        end
+    end
 
     // synthesis translate_off
     always @(posedge clk) begin
@@ -1499,6 +1560,24 @@ module roce_req
     end
     // synthesis translate_on
 
+    // synthesis translate_off
+    // 仿真镜像：PSN 已进 qp_rty_ram，这几个台子（roce_sys / req_ctx_ram / req_ready_queue /
+    //   req_err_flush）直接层次引用 dut.qp_next_psn[…] / dut.qp_unacked_psn[…] 做核对，这里留一份
+    //   只给仿真看的镜像，驱动与 RAM 写口同沿（rst 清 0、其余按 rty_wr）。不参与综合。
+    reg  [23:0] qp_next_psn    [LANE_QPS];
+    reg  [23:0] qp_unacked_psn [LANE_QPS];
+    always @(posedge clk) begin
+        if (rst) begin
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                qp_next_psn[lq]    <= 24'd0;
+                qp_unacked_psn[lq] <= 24'd0;
+            end
+        end else if (rty_wr) begin
+            qp_next_psn[wr_qp]    <= wr_rty.next_psn;
+            qp_unacked_psn[wr_qp] <= wr_rty.unacked_psn;
+        end
+    end
+    // synthesis translate_on
 
     wire [3:0]   wqe_opcode   = wqe_read_data[3:0];
     wire         wqe_signaled  = wqe_read_data[8];
@@ -1798,7 +1877,7 @@ module roce_req
         rc_pg0_q <= (rc_va_next[63:12] == rc_page_va);
         rc_pg1_q <= (rc_va_next[63:12] == rc_page_va_p1) && ({1'b0, rc_va_next[11:0]} + rc_mtu <= 13'd4096);
         rc_nl_q  <= (rc_psn_next + 24'd1 != rc_psn_end);
-        rc_coh_q <= (qp_unacked_index[rc_qp] == rc_index) && (qp_unacked_psn[rc_qp] == rc_psn_next) &&
+        rc_coh_q <= (qp_unacked_index[rc_qp] == rc_index) && (qpr_rty_q.unacked_psn == rc_psn_next) &&
                     !qp_recovering[rc_qp] && !qp_local_error[rc_qp] && (qp_tx_index[rc_qp] != rc_index);
     end
     wire rc_hit_base = RSP_FAST && rc_valid && rc_range_ok && fp_hdr_q && rc_coh_q && rc_nl_q;
@@ -1933,8 +2012,8 @@ module roce_req
             for (int lq = 0; lq < LANE_QPS; lq++) begin     // lane 局部域
                 qp_tx_index[lq]        <= 16'd0;
                 qp_unacked_index[lq]   <= 16'd0;
-                qp_next_psn[lq]        <= 24'd0;
-                qp_unacked_psn[lq]     <= 24'd0;
+                // qp_next_psn / qp_unacked_psn 在 qp_rty_ram 里，这里不扫内容——清有效位
+                //   qpr_rty_init 后未写过的项读 0，与原复位值（两项都是 0）逐位相同。
                 qp_reads_outstanding[lq] <= 5'd0;
                 qp_local_error[lq]     <= 1'b0;
                 qp_rnr_waiting[lq]     <= 1'b0;
@@ -1995,7 +2074,8 @@ module roce_req
             REQ_LOAD: begin
                 qp_context[2:0] <= qp_state_l[qp_lidx*3 +: 3];   // qp_index 恒属本 lane，取本 lane 向量的 qp_lidx 项与原全局切片逐位相同
                 ctx_pending     <= 1'b1;
-                tx_index   <= qp_tx_index[qp_lidx];   unacked_index  <= qp_unacked_index[qp_lidx];  next_psn <= qp_next_psn[qp_lidx]; unacked_psn <= qp_unacked_psn[qp_lidx];
+                tx_index   <= qp_tx_index[qp_lidx];   unacked_index  <= qp_unacked_index[qp_lidx];
+                next_psn   <= qpr_load_rty.next_psn;  unacked_psn    <= qpr_load_rty.unacked_psn;   // PSN 从 rty RAM 装载
                 tx_offset  <= qpr_load_ctx.tx_offset;  tx_started <= qpr_load_ctx.tx_started;
                 retry_left <= qpr_load_rty.retry_left; rnr_retry_left <= qpr_load_rty.rnr_retry_left;
                 reads_outstanding  <= qp_reads_outstanding[qp_lidx]; local_error <= qp_local_error[qp_lidx]; rnr_waiting <= qp_rnr_waiting[qp_lidx];
@@ -2020,8 +2100,8 @@ module roce_req
                 case (dispatch_reason)
                     2'd0: state <= REQ_TX_ADDRESS;
                     2'd1: state <= REQ_RX_CLASSIFY;
-                    2'd2: begin event_kind <= EVENT_TIMEOUT;  retire_psn <= qp_unacked_psn[qp_lidx]; state <= REQ_WALK_START; end
-                    default: begin event_kind <= EVENT_RNR_DONE; retire_psn <= qp_unacked_psn[qp_lidx]; rnr_waiting <= 1'b0; state <= REQ_WALK_START; end
+                    2'd2: begin event_kind <= EVENT_TIMEOUT;  retire_psn <= qpr_load_rty.unacked_psn; state <= REQ_WALK_START; end
+                    default: begin event_kind <= EVENT_RNR_DONE; retire_psn <= qpr_load_rty.unacked_psn; rnr_waiting <= 1'b0; state <= REQ_WALK_START; end
                 endcase
             end
             // ---------------- 发送一个包
@@ -2693,11 +2773,11 @@ module roce_req
                         rto_hold_q[lq] <= 1'b0;
                     end
                     // qp_state_change 只由主机写 QPC 产生、一次一个 QP，与 qpc_last_write 同拍有效
-                    qp_next_psn[lq] <= qpc_sq_psn(qpc_last_write);
-                    qp_unacked_psn[lq] <= qpc_sq_psn(qpc_last_write);
+                    // qp_next_psn / qp_unacked_psn 的无条件 qsc 写已并入 qp_rty_ram 的写数据
+                    //   （qsc_wr_rty，写选通 rty_wr 与原语义逐拍相同）。
                     qp_adp_lvl[lq]     <= adp_init_q;            // 新建 / 改状态从初值起（MIN + 随机 & SPAN）
                 end else if (wb_go && (qp_lidx == QP_LW'(lq))) begin
-                    qp_tx_index[lq]   <= tx_index;   qp_unacked_index[lq]  <= unacked_index;  qp_next_psn[lq] <= next_psn; qp_unacked_psn[lq] <= unacked_psn;
+                    qp_tx_index[lq]   <= tx_index;   qp_unacked_index[lq]  <= unacked_index;  // PSN 同上，随 rty RAM 写回
                     qp_reads_outstanding[lq]  <= reads_outstanding;  qp_local_error[lq] <= local_error; qp_rnr_waiting[lq] <= rnr_waiting;
                     qp_recovering[lq] <= recovering;
                     rto_hold_q[lq] <= rto_hold;
