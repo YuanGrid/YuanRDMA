@@ -33,6 +33,16 @@
 #   ./roce_perf_test.sh --only ud_send_bw --sides client
 #   ./roce_perf_test.sh --ud --ud-size 512    # 指定 UD 报文长度（> active_mtu 会被截断并告警）
 #   ./roce_perf_test.sh --cuda 0 --only write_bw   # 本机 perftest 收发 GPU 0 的显存（GPUDirect RDMA，dma-buf）
+#   ./roce_perf_test.sh --card A                      # 声明被测的是 A 卡（默认 auto，按板上 TYPE 自动认）
+#   ./roce_perf_test.sh --card C                      # 声明被测的是 C 卡
+#
+# 板卡（--card / NIC_CARD）：
+#   A 卡 = YuanNIC-NH400-A，型号 YN400GA7B027A（器件 AGIB027R29A1E2VB）
+#   C 卡 = YuanNIC-NH400-C，型号 YN400GA7B041C（器件 AGIB041R29D1E2VB）
+#   两个板卡在这套用户态栈里的差异只在镜像与 flash 流程，perftest 的命令行完全一样；
+#   保留显式开关 + 与板上实际 TYPE 核对，是为了避免把 A 卡的数字记进 C 卡的历史序列。
+#   auto（默认）用 `ynictrl -a 0 -q` 的 TYPE 判：YN400GA7B027* → A，YN400GA7B041C* → C。
+#   显式给的 --card 与实测不一致只告警、不退出（实测读不到时也只能靠声明）。
 #
 # 改 MTU（--mtu、更大的 UD 报文）：perftest 的 -m 不能超过两端 active_mtu，active_mtu 由网口 MTU 推出
 # （netdev 1500 → IB MTU 1024，4082 → 2048，4200 → 4096）。两端设成同一个值，改的时候不要有 QP 在跑：
@@ -76,6 +86,7 @@
 #   GID_LOCAL   本机 GID 索引，默认现场探测 192.168.50.1 的 v2 那条
 #   GID_REMOTE  对端 GID 索引，默认 3（192.168.50.2 v2）
 #   BDF         卡在 PCIe 上的地址，yuancli 用，默认 0000:6f:00.0
+#   NIC_CARD    被测板卡：auto（默认，按板上 TYPE 认）/ A / C，等价于 --card
 #   DIAG_DIR    诊断输出目录，默认 <脚本目录>/work/diag（在仓库 deploy/ 下或包内 tools/ 下运行都一样）
 #   PIN_CPU     小消息时本机 perftest 绑哪个核：auto（默认，自动避开 ifc_mcdma 收包中断核）/ off（不绑）/ 指定核号或列表
 #   PIN_MAX_BYTES  「小消息」上限，默认 4096：消息 ≤ 它的带宽 / 延迟 / UD 用例才绑核（1 MiB 基线不受影响）
@@ -190,6 +201,7 @@ ONLY=""
 KEEP_GOING=0      # 默认失败即停，见文件头
 NO_DIAG=0
 BDF=${BDF:-0000:6f:00.0}
+NIC_CARD=${NIC_CARD:-auto}    # auto / A / C，见文件头「板卡」
 DIAG_DIR=${DIAG_DIR:-$WORK_BASE/diag}
 # FPGA 当服务端时服务端日志落这里（原来服务端在 CX7，日志在对端 /tmp）。
 SRV_LOG_DIR=${SRV_LOG_DIR:-$WORK_BASE/srv}
@@ -290,6 +302,7 @@ while [ $# -gt 0 ]; do
         --ud-size)    UD_SIZE="$2"; shift ;;
         --ud-iters)   UD_ITERS="$2"; shift ;;
         --cuda)       FPGA_CUDA="$2"; shift ;;
+        --card)       NIC_CARD="$2"; shift ;;
         -h|--help) usage 0 ;;
         *) echo "未知参数: $1"; usage 1 ;;
     esac
@@ -452,7 +465,43 @@ STATE=$(cat /sys/class/infiniband/yuanrdma0/ports/1/state 2>/dev/null || echo un
 NIC_ADDR=$(ip -o -4 addr show | awk -v ip="192.168.50.1" '$4 ~ ip {print $2; exit}')
 [ -n "$NIC_ADDR" ] || warn "本机没找到 192.168.50.1，确认 yuanrdma 网口的 IP 配置"
 
+# 板卡型号：板上实际 TYPE（ynictrl -q）→ A / C，与 --card / NIC_CARD 的声明核对。见文件头「板卡」。
+# 只用于打印和「数字记进哪一版序列」的人为判断，不改变任何 perftest 参数。
+CARD_HW=""      # 实测：A / C / 空（读不到）
+CARD_HW_TYPE=""
+card_detect()
+{
+    local q t
+    [ -x "$NIC/bin/ynictrl" ] || return 1
+    q=$("$NIC/bin/ynictrl" -a 0 -q 2>/dev/null) || return 1
+    t=$(printf '%s\n' "$q" | sed -n 's/^ *TYPE *: *//p' | head -1)
+    CARD_HW_TYPE=$t
+    case "$t" in
+        YN400GA7B027*)  CARD_HW=A ;;
+        YN400GA7B041C*) CARD_HW=C ;;
+        *)              return 1 ;;
+    esac
+    return 0
+}
+card_show()
+{
+    local solid="$NIC_CARD"
+    card_detect
+    [ "$solid" = auto ] && solid=${CARD_HW:-?}
+    printf '  板卡   : %s 卡' "$solid"
+    if [ -n "$CARD_HW_TYPE" ]; then
+        printf '（板上 %s → %s 卡' "$CARD_HW_TYPE" "${CARD_HW:-?}"
+        if [ "$NIC_CARD" != auto ] && [ -n "$CARD_HW" ] && [ "$CARD_HW" != "$NIC_CARD" ]; then
+            printf '；**--card %s 与实测不符**' "$NIC_CARD"
+        fi
+        printf '）\n'
+    else
+        printf '（ynictrl 读不到 TYPE，板卡未核对）\n'
+    fi
+}
+
 say "== 环境 =="
+card_show
 printf '  FPGA   : yuanrdma0  %s  GID %s   port %s\n' "$NIC_IP" "$GID_LOCAL" "$STATE"
 printf '  CX7    : %s  mlx5_0  %s  GID %s\n' "$PEER_HOST" "$PEER_IP" "$GID_REMOTE"
 printf '  方向   : %s  （client = FPGA 客户端，server = FPGA 服务端）\n' "$SIDES"

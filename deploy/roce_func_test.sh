@@ -63,6 +63,9 @@
 #   PEER_DEV    对端 RDMA 设备，默认 mlx5_0             PEER_IF    对端数据面网口，默认 port1
 #   GID_LOCAL   本机 GID 索引，默认现场探测 NIC_IP 的 RoCE v2 那条    GID_REMOTE  对端 GID 索引，默认 3
 #   BDF         卡在 PCIe 上的地址（yuancli 用），默认 0000:6f:00.0
+#   NIC_CARD    被测板卡：auto（默认，按板上 TYPE 认）/ A / C，等价于 --card
+#               A 卡 = YuanNIC-NH400-A（YN400GA7B027A），C 卡 = YuanNIC-NH400-C（YN400GA7B041C）；perftest 命令行两者相同，
+#               开关只用于把结果记进正确的序列，并与板上实际 TYPE 核对（不符只告警）
 #   NCCL_HOME   NCCL 构建目录（含 lib/libnccl.so），默认依次找 <仓库>/code/github/build/nccl/src/build、/opt/nccl/build
 #   NCCL_TESTS  nccl-tests 程序目录（含 all_reduce_perf 等），默认依次找 <仓库>/code/github/build/nccl-tests/bin、/opt/nccl-tests/build
 #   PEER_NCCL_HOME / PEER_NCCL_TESTS  对端的这两个目录，默认与本机相同
@@ -117,6 +120,7 @@ PEER_DEV=${PEER_DEV:-mlx5_0}
 PEER_IF=${PEER_IF:-port1}
 GID_REMOTE=${GID_REMOTE:-3}
 BDF=${BDF:-0000:6f:00.0}
+NIC_CARD=${NIC_CARD:-auto}    # auto / A / C，见文件头「NIC_CARD」
 NCCL_HOME=${NCCL_HOME:-}
 NCCL_TESTS=${NCCL_TESTS:-}
 NCCL_ARGS=${NCCL_ARGS:-"-b 8 -e 256M -f 4 -g 1 -c 1"}
@@ -164,6 +168,7 @@ while [ $# -gt 0 ]; do
         --loop-rping)   LOOP_RPING="$2"; shift ;;
         --ud-pairs)     UD_PAIRS="$2"; shift ;;
         --out)          OUT="$2"; shift ;;
+        --card)         NIC_CARD="$2"; shift ;;
         --check)        CHECK_ONLY=1 ;;
         -h|--help)      usage 0 ;;
         *) echo "未知参数: $1"; usage 1 ;;
@@ -341,6 +346,21 @@ preflight()
         pf_fail "找不到用户态包 $NIC/env.sh（先 yuannic_user_build.sh）"
     fi
     [ -x "$CLI" ] && pf_ok "yuancli：$CLI" || pf_fail "找不到 $CLI"
+    # 板卡：板上实际 TYPE → A / C，与 --card / NIC_CARD 的声明核对（见文件头 NIC_CARD）
+    local hwt cardhw="" cardsolid
+    hwt=$("$NIC/bin/ynictrl" -a 0 -q 2>/dev/null | sed -n 's/^ *TYPE *: *//p' | head -1)
+    case "$hwt" in
+        YN400GA7B027*)  cardhw=A ;;
+        YN400GA7B041C*) cardhw=C ;;
+    esac
+    cardsolid=$NIC_CARD; [ "$cardsolid" = auto ] && cardsolid=${cardhw:-?}
+    if [ -z "$hwt" ]; then
+        pf_warn "板卡：ynictrl 读不到 TYPE，按声明 $cardsolid 卡继续（未核对）"
+    elif [ "$NIC_CARD" != auto ] && [ -n "$cardhw" ] && [ "$cardhw" != "$NIC_CARD" ]; then
+        pf_warn "板卡：--card $NIC_CARD 与板上 $hwt（$cardhw 卡）不符，结果会记到 $NIC_CARD 卡序列"
+    else
+        pf_ok "板卡：$cardsolid 卡（板上 TYPE $hwt）"
+    fi
     mod_loaded yuanrdma && pf_ok "yuanrdma 驱动已加载" || pf_fail "yuanrdma 未加载（先 flash_and_init.sh）"
     local st; st=$(cat /sys/class/infiniband/yuanrdma0/ports/1/state 2>/dev/null)
     [ "${st%%:*}" = 4 ] && pf_ok "yuanrdma0 端口 ACTIVE，本机 GID $GID_LOCAL" || pf_fail "yuanrdma0 端口状态 ${st:-未知}"
