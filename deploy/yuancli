@@ -134,6 +134,9 @@ REG_ADP = 0x0028                 # RW [0] EN [1] LB_NO_ADP [12:8] MIN_EXP [17:16
 REG_ACK_TMO_MIN = 0x002C         # RW [4:0] ack timeout 下限指数（复位 17，0 = 关）
 CAPS2_DBG_RX_DROP = 1 << 5       # REG_DBG_RX_DROP 与计数器 DBG_RX_DROP 存在
 CAPS2_LB_NO_ADP = 1 << 7         # REG_ADP[1] LB_NO_ADP 存在（复位 1 = 本机目的 QP 不走 ADP 短档；0 = 也走）
+CAPS2_QP16 = 1 << 8              # QPN 减法映射、CQE qp_idx 16 位、访问错快照 qp 高位、DCQCN_STATUS_GRP 存在
+CAPS2_MTT40 = 1 << 9             # MTT 只存 PA[51:12]，PA[63:52] ≠ 0 的组整组拒绝
+LEGACY_QP_NUM = 128               # REG_CAPS 读数离谱时的回落值（= 128 QP 镜像）
 REG_DBG_RX_DROP = 0x0034         # RW 调试：[0] 丢 ACK [1] 丢 NAK-SEQ [2] 丢 RNR NAK，[31:16] RATE（概率 RATE/65535），复位 0 = 关
 DBG_DROP_TYPES = {"ack": 1, "nak_seq": 2, "rnr": 4}
 ADP_DEC_NAMES = {0: "降 2 档", 1: "降 1 档", 2: "回 MIN", 3: "不回落"}
@@ -387,8 +390,9 @@ def no_reg(value):
     return value in (0xFFFFFFFF, NO_REG)
 
 TBL_QPC, TBL_MPT, TBL_MTT, TBL_CQC = 1, 2, 3, 4
-QP_NUM = 16
-QPN_BASE = 16
+# QP 数按镜像读（card_qp_num）；QPN = QPN_BASE + qp_idx（yuanrdma_hw.h YNRDMA_QPN_BASE）。
+# 原来这里是 QP_NUM = 16 / QPN_BASE = 16（QP 扩容之前的值），qp_tos_state / qpc_patch_tos 只扫前 16 个 QP。
+QPN_BASE = 128
 
 QPS_RESET, QPS_INIT, QPS_RTR, QPS_RTS, QPS_ERR = 0, 1, 2, 3, 6
 QP_STATE_NAMES = {0: "RESET", 1: "INIT", 2: "RTR", 3: "RTS", 6: "ERR"}
@@ -480,10 +484,12 @@ DCQCN_MIN_RATE, DCQCN_LINE = 0x0B24, 0x0B28
 DCQCN_STATUS, DCQCN_QP = 0x0B2C, 0x0B30
 DCQCN_QP_RC, DCQCN_QP_RT, DCQCN_QP_ALPHA = 0x0B34, 0x0B38, 0x0B3C
 DCQCN_QP_CREDIT, DCQCN_QP_STATE, DCQCN_QP_CNP = 0x0B40, 0x0B44, 0x0B48
-# DCQCN 覆盖全部 QP（roce_top 的 DCQCN_QP_NUM = QP_NUM = 128）。
-# 与 code/rdmasw/include/yuanrdma_hw.h 的 YNRDMA_MAX_QP 同步；A_QP 只取低 QP_W 位，
-# 写 >= 128 会被硬件夹回 0，所以这里直接拒绝而不是让用户读到 QP0 的数据。
-DCQCN_QP_NUM = 128
+# DCQCN 覆盖全部 QP（roce_top 的 DCQCN_QP_NUM = QP_NUM）。QP 数按镜像读（card_qp_num = 1 << REG_CAPS[7:0]）；
+# A_QP 只取低 QP_W 位，越界会被硬件夹回 0，所以这里直接拒绝而不是让用户读到 QP0 的数据。
+# DCQCN_QP_NUM 只是 128 QP 镜像的值，代码里一律用 card_qp_num(card)。
+DCQCN_QP_NUM = LEGACY_QP_NUM
+# RW DCQCN_STATUS 的组号 k（读 QP 32k..32k+31，复位 0，超范围夹回 0；CAPS2[8] 起）
+DCQCN_STATUS_GRP = 0x0B58
 DCQCN_INIT_ALPHA, DCQCN_G, DCQCN_MAX_HAI_F = 0x0B4C, 0x0B50, 0x0B54
 DCQCN_CNT = lambda k: 0x0B80 + 4 * k
 DCQCN_CLEAR = 0x0BFC
@@ -595,7 +601,7 @@ CAPS = {
                            "操作 `yuancli ecn config`，计数 `yuancli ecn counters`。"
                            "注意 CX7 用 `--tclass 3` 发包时 mlx5 会改写 ECN 位，"
                            "NP 侧要由对端注入带 CE 的 RoCEv2 包来验证（做法见 `yuancli ecn -h`）"),
-    "dcqcn": (True, "发送端（RP）完整实现（roce_dcqcn，0xB00 窗口）：16 个 QP 各自的 α 状态机、"
+    "dcqcn": (True, "发送端（RP）完整实现（roce_dcqcn，0xB00 窗口）：每 QP 各自的 α 状态机（QP 数见 REG_CAPS[7:0]）、"
                     "AI/HAI 升速、按 CNP 降速、CRED_CLR 准入；EN 默认 0（不限速）。"
                     "参数 0xB04..0xB54，计数 0xB80+。"
                     "操作 `yuancli dcqcn status/config/qp/counters`"),
@@ -702,7 +708,7 @@ def qpc_read(card, idx):
 def qp_tos_state(card):
     """返回 [(qp_idx, qpn, state, tos)]，只读。"""
     out = []
-    for idx in range(QP_NUM):
+    for idx in range(card_qp_num(card)):
         _, dw = qpc_read(card, idx)
         out.append((idx, dw[1] & 0xFFFFFF, dw[0] & 7, (dw[7] >> 16) & 0xFF))
     return out
@@ -716,7 +722,7 @@ def qpc_patch_tos(card, dscp=None, ecn=None):
     打乱在途 PSN / 序号。
     """
     changed = []
-    for idx in range(QP_NUM):
+    for idx in range(card_qp_num(card)):
         raw, dw = qpc_read(card, idx)
         state = dw[0] & 7
         if state == QPS_RESET:
@@ -1259,7 +1265,7 @@ def h_dcqcn_init_alpha(card, value):
         raise SystemExit(f"--dcqcn_init_alpha 要在 0..1023：{value}")
     card.roce_write(DCQCN_INIT_ALPHA, v)
     print(f"  initial_alpha_value = {card.roce(DCQCN_INIT_ALPHA)}（0 = 不反应，1023 = 1.0）")
-    print("  已重载全部 16 个 QP 的 α；下一轮扫描生效（约 64 ns）。")
+    print(f"  已重载全部 {card_qp_num(card)} 个 QP 的 α；扫描一轮后生效。")
     return 0
 
 
@@ -1290,6 +1296,12 @@ def h_dcqcn_max_hai(card, value):
 def read_caps2(card):
     caps2 = card.roce(REG_CAPS2)
     return 0 if caps2 == CAPS2_ABSENT else caps2
+
+
+def card_qp_num(card):
+    """镜像的 QP 数 = 1 << REG_CAPS[7:0]（所有镜像都有 REG_CAPS）；读数不在 1..16（卡掉线读回全 1 等）时按 LEGACY_QP_NUM。"""
+    log2_qp = card.roce(REG_CAPS) & 0xFF
+    return 1 << log2_qp if 1 <= log2_qp <= 16 else LEGACY_QP_NUM
 
 
 def adp_state(card):
@@ -1917,14 +1929,37 @@ def _dcqcn_counters(card):
     return {name: card.roce(DCQCN_CNT(index)) for name, index, _ in DCQCN_CNT_NAMES}
 
 
+def _dcqcn_throttled(card):
+    """被限速（credit = 0）的 QP 列表与第 0 组原值（QP 0..31 的位图）。
+    CAPS2[8] 起按 DCQCN_STATUS_GRP 逐组读（32 个 QP 一组），读完把组号写回复位值 0；
+    没有组号寄存器的镜像只能读 QP 0..31（工具照样能看老镜像，只是标明不全）。返回 (列表, 第 0 组原值, 是否覆盖了全部 QP)。"""
+    word0 = card.roce(DCQCN_STATUS)
+    if not read_caps2(card) & CAPS2_QP16:
+        return [q for q in range(32) if word0 >> q & 1], word0, LEGACY_QP_NUM <= 32
+    qps = []
+    try:
+        for grp in range((card_qp_num(card) + 31) // 32):
+            card.roce_write(DCQCN_STATUS_GRP, grp)
+            word = card.roce(DCQCN_STATUS)
+            if grp == 0:
+                word0 = word
+            qps += [grp * 32 + q for q in range(32) if word >> q & 1]
+    finally:
+        card.roce_write(DCQCN_STATUS_GRP, 0)
+    return qps, word0, True
+
+
 def cmd_dcqcn_status(card, as_json=False):
     ctrl = card.roce(DCQCN_CTRL)
+    throttled_list, throttled_word0, throttled_all = _dcqcn_throttled(card)
     out = {
         "bdf": card.bdf,
         "id": f"0x{card.roce(DCQCN_ID):08x}",
         "ctrl": ctrl, "ctrl_enabled": _decode_bits(ctrl, DCQCN_CTRL_BITS),
         "config": {name: card.roce(offset) for name, offset in DCQCN_CFG},
-        "throttled_qps": card.roce(DCQCN_STATUS),
+        "throttled_qps": throttled_word0,            # QP 0..31 的位图（字段语义不变）
+        "throttled_qp_list": throttled_list,          # 全部被限速的 QP（老镜像只含 0..31）
+        "throttled_qp_list_complete": throttled_all,
         "counters": _dcqcn_counters(card),
     }
     if as_json:
@@ -1940,11 +1975,11 @@ def cmd_dcqcn_status(card, as_json=False):
             print(f"    {name:<34s} {'n/a':>10s}")
         else:
             print(f"    {name:<34s} {value:>10d}")
-    throttled = card.roce(DCQCN_STATUS)
-    if throttled:
-        print(f"  当前被限速的 QP：0x{throttled:04x}（"
-              f"{', '.join(str(q) for q in range(32) if throttled & (1 << q))}"
-              f"）{'（只列前 32 个 QP：STATUS 是 32 位）' if DCQCN_QP_NUM > 32 else ''}")
+    if throttled_list:
+        shown = throttled_list[:64]
+        more = f" …… 共 {len(throttled_list)} 个" if len(throttled_list) > len(shown) else ""
+        print(f"  当前被限速的 QP：{', '.join(str(q) for q in shown)}{more}"
+              f"{'' if throttled_all else '（老镜像只能读 QP 0..31：STATUS 是 32 位）'}")
     print()
     print("  计数器：")
     for name, index, desc in DCQCN_CNT_NAMES:
@@ -1956,12 +1991,13 @@ def cmd_dcqcn_status(card, as_json=False):
 
 def cmd_dcqcn_qp(card, selection, as_json=False):
     """读一个 QP（或全部）的速率上下文。"""
+    qp_num = card_qp_num(card)
     if selection in ("all", "*"):
-        qps = list(range(DCQCN_QP_NUM))
+        qps = list(range(qp_num))
     else:
         qps = [int(selection, 0)]
-        if not 0 <= qps[0] < DCQCN_QP_NUM:
-            raise SystemExit(f"QP 索引要在 0..{DCQCN_QP_NUM - 1}：{selection}")
+        if not 0 <= qps[0] < qp_num:
+            raise SystemExit(f"QP 索引要在 0..{qp_num - 1}：{selection}")
     rows = []
     for qp in qps:
         card.roce_write(DCQCN_QP, qp)
@@ -2120,7 +2156,7 @@ def do_force_dscp(card, value):
         raise SystemExit(f"DSCP 要在 0..63：{value}")
     changed = qpc_patch_tos(card, dscp=value)
     if not changed:
-        print(f"没有 QP 被改动（16 个 QP 全部处于 RESET，或本来就是 DSCP {value}）。")
+        print(f"没有 QP 被改动（{card_qp_num(card)} 个 QP 全部处于 RESET，或本来就是 DSCP {value}）。")
         print("先跑起 perftest 建好 QP，再执行一次即可在线生效。")
         return 0
     print(f"已把 DSCP {value} 写入 QP {changed} 的 QPC dw7[23:16]。")
@@ -2180,7 +2216,7 @@ def show_qos(card):
     rows = qp_tos_state(card)
     active = [r for r in rows if r[2] != QPS_RESET]
     if not active:
-        print("    16 个 QP 全部 RESET，还没有可用配置。")
+        print(f"    {card_qp_num(card)} 个 QP 全部 RESET，还没有可用配置。")
     else:
         ecn_names = {0: "Not-ECT", 1: "ECT(1)", 2: "ECT(0)", 3: "CE"}
         for idx, qpn, state, tos in active:
@@ -2210,7 +2246,7 @@ def show_flexcc(card):
     active = [r for r in rows if r[2] != QPS_RESET]
     ecn_names = {0: "Not-ECT", 1: "ECT(1)", 2: "ECT(0)", 3: "CE"}
     if not active:
-        print("    16 个 QP 全部 RESET。")
+        print(f"    {card_qp_num(card)} 个 QP 全部 RESET。")
     else:
         for idx, qpn, state, tos in active:
             print(f"    QP{idx:<2d} qpn={qpn:<5d} {QP_STATE_NAMES.get(state, state):<5s}"
