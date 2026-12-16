@@ -1089,9 +1089,9 @@ module roce_req
                            qp_is_rts[qp_lidx] && !rq_in_queue[qp_lidx];
     wire [QP_LW-1:0]  rq_qp_wb = QP_LW'(qp_lidx);
 
-    // 排队写口仲裁（rq_fifo 是一块 MLAB，每拍只有一个写口，三个来源必须互斥——
-    //   同拍都"成立"时只能有一个真正执行，其余推迟到下一拍重新评估，三个条件都是电平式的）。
+    // 排队写口仲裁（三个来源互斥——同拍都"成立"时只能有一个真正执行，其余推迟到下一拍重新评估，三个条件都是电平式的）。
     //   优先级：停放 > 入队 > 并回。停放排第一是因为它让出主队列头，直接决定后面 QP 能不能入队。
+    //   主队列与停放队现在是两块存储（见 rq_mfifo / rq_pfifo 的说明），互斥仲裁原样保留，逐拍行为不变。
     wire        rq_enq_raw    = !rq_full && (rq_db_ok || rq_wb_ok || rq_go_ok);
     wire [QP_LW-1:0]  rq_enq_qp = rq_db_ok ? rq_qp_db : (rq_wb_ok ? rq_qp_wb : rq_qp_go);
     wire        rq_unpark_raw = !pk_empty && qp_is_rts[pk_head_qp] && !tx_pfc_blocked_q[pk_head_qp] && !rq_full;
@@ -1100,11 +1100,21 @@ module roce_req
     //   PSN 窗口 / 速率）必须都满足，否则它和「没资格的队头」一样留在队里等，不能搬进停放队——
     //   否则会把本该等 ACK 的 QP 停起来，它回来时还要等一次 XON。
     //   rq_deq 与 rq_park 天然互斥：rq_deq 走 tx_candidates（已含 !tx_pfc_blocked_q），rq_park 要求被挡。
-    wire        rq_head_sw_ok = !rq_empty &&
-                                (qp_fetch_done[rq_head_qp] != qp_tx_index[rq_head_qp]) &&
-                                !qp_local_error[rq_head_qp] && !qp_rnr_waiting[rq_head_qp] &&
-                                txwin_ok_q[rq_head_qp] && tx_rate_ready_l[rq_head_qp];
-    wire        rq_park = rq_head_sw_ok && tx_pfc_blocked_q[rq_head_qp] && !pk_full &&
+    //
+    //   每 QP 部分先按常量下标算成位向量，队头号只选 1 位（原 core_clk 关键路径：队头号读出 → 32 路选 qp_fetch_done /
+    //   qp_tx_index 各 16 位 → 16 位比较 → 与 → rq_park → 排队存储写使能，8 级）。rq_sw_ok_v 的 16 位比较与
+    //   tx_eligible_q 的 D 端是同一个式子（tx_eligible_q 直接用它），不新增比较器。
+    //   逐拍等价：rq_sw_ok_v[q] 是原「rq_head_sw_ok 以 rq_head_qp 为下标的各项」逐 QP 的展开，同为当拍组合值。
+    wire [LANE_QPS-1:0] rq_sw_ok_v;
+    genvar rq_g;
+    generate
+        for (rq_g = 0; rq_g < LANE_QPS; rq_g = rq_g + 1) begin : gen_rq_sw_ok
+            assign rq_sw_ok_v[rq_g] = (qp_fetch_done[rq_g] != qp_tx_index[rq_g]) && !local_err_v[rq_g] &&
+                                      !rnr_wait_v[rq_g] && txwin_ok_q[rq_g] && tx_rate_ready_l[rq_g];
+        end
+    endgenerate
+    wire [LANE_QPS-1:0] rq_park_ok_v = rq_sw_ok_v & tx_pfc_blocked_q;
+    wire        rq_park = !rq_empty && rq_park_ok_v[rq_head_qp] && !pk_full &&
                           !tx_any &&        // 有别的 QP 可发就让它们先发，不为停放占用 IDLE 拍
                           (state == REQ_IDLE) &&
                           !(ctx_pending && !ctx_ready) &&
@@ -1118,11 +1128,8 @@ module roce_req
     wire        pk_head_rts = qp_is_rts[pk_head_qp];
     wire        rq_drop    = !pk_empty && !pk_head_rts;
 
-    // 写口取值（优先级：停放 > 入队 > 并回）
-    wire        rq_wr_v    = rq_park || rq_enq || rq_unpark;
-    wire [RQ_PTR_W:0] rq_wr_addr = rq_park ? {1'b1, pk_wp} : {1'b0, rq_wp};
-    wire [QP_LW-1:0]  rq_wr_data = rq_park ? QP_LW'(rq_head_qp)
-                           : (rq_enq ? QP_LW'(rq_enq_qp) : rq_fifo[{1'b1, pk_rp}]);
+    // 写口取值：停放写停放队尾（队头号）；入队 / 并回写主队列尾（并回取停放队头）。三者互斥（见上）。
+    wire [QP_LW-1:0]  rq_mwr_data = rq_enq ? QP_LW'(rq_enq_qp) : pk_head_qp;
 
     always @(posedge clk) begin
         if (rst) begin
@@ -1133,8 +1140,10 @@ module roce_req
             rq_in_queue <= '0;
         end else begin
             // 排队内容写口（三个来源互斥，见上）
-            if (rq_wr_v)
-                rq_fifo[rq_wr_addr] <= rq_wr_data;
+            if (rq_park)
+                rq_pfifo[pk_wp] <= QP_LW'(rq_head_qp);
+            if (rq_enq || rq_unpark)
+                rq_mfifo[rq_wp] <= rq_mwr_data;
             // 主队列尾指针：入队 / 并回各推进一拍
             if (rq_enq || rq_unpark)
                 rq_wp <= rq_wp + 1'b1;
@@ -1283,11 +1292,8 @@ module roce_req
         if (rst) tx_eligible_q <= '0;
         else
             for (int lq = 0; lq < LANE_QPS; lq++)
-                tx_eligible_q[lq] <= (qp_fetch_done[lq] != qp_tx_index[lq]) && !qp_local_error[lq] &&
-                                     !qp_rnr_waiting[lq] &&
-                                     txwin_ok_q[lq] &&
-                                     tx_rate_ready_l[lq] &&
-                                     !tx_pfc_blocked_q[lq];
+                // rq_sw_ok_v[lq] = (qp_fetch_done != qp_tx_index) && !local_error && !rnr_waiting && txwin_ok_q && tx_rate_ready_l（rq 停放判据共用）
+                tx_eligible_q[lq] <= rq_sw_ok_v[lq] && !tx_pfc_blocked_q[lq];
     end
 
     reg  [QP_LW-1:0] tx_round_robin;       // lane 局部轮转
@@ -1302,8 +1308,8 @@ module roce_req
     // 若队头 QP 还没资格（fetch_done==tx_index / QP 不在 RTS / PFC 挡住），
     //   清出队位、fallback 用 rr_pick（该 QP 资格恢复后会重新入队）。
     //
-    // PFC / 环回准入停放：rq_fifo 的低 32 项是主就绪队列，高 32 项是停放 FIFO（同一块 MLAB）。
-    //   指针 rq_wp / rq_rp / pk_wp / pk_rp 都是 5 位（0..31，2 的幂取模）；高区地址 = {1'b1, ptr}。
+    // PFC / 环回准入停放：rq_mfifo 是主就绪队列，rq_pfifo 是停放 FIFO。
+    //   指针 rq_wp / rq_rp / pk_wp / pk_rp 都是 RQ_PTR_W 位（2 的幂取模）。
     //   出队：队头只差 PFC / 环回这一道闸（其余资格都够）→ 移进停放 FIFO，主队列放它走但不派发，
     //   rq_in_queue 保持 1（不会被重复入队，也算"还有活"）。
     //   XON（tx_pfc_blocked_q 该 QP 位由 1 变 0）→ 停放 FIFO 整批并回主队列尾，逐拍一项。
@@ -1317,16 +1323,21 @@ module roce_req
     //   现在指针 6 位、每半区 64 项，与 QP_NUM 无关；条目只存 lane 局部 QP 号（QP_LW 位）。
     //   当前 128 QP（LANE_QPS=32）：每半区 64 项 = 活跃数 32 的 2 倍余量（改前每半区 32 项）；
     //   QP_NUM=256 时与按 LANE_QPS 定深的老形状逐项相同。
-    (* ramstyle = "mlab" *) reg [QP_LW-1:0] rq_fifo [RQ_DEPTH*2];
+    // 主队列与停放队分成两块存储（core_clk 时序）：原来是一个 RQ_DEPTH×2 项的数组、两个读口（{0,rq_rp} 与 {1,pk_rp}），
+    //   Quartus 只把一个读口做成 MLAB，另一个读口把整个数组复制成寄存器（每 lane 2×RQ_DEPTH×QP_LW 个 FF，
+    //   每项一个写使能译码），关键路径的终点就是这份寄存器副本的写使能。两半区本来就各有自己的读写指针、
+    //   互不访问，拆开后每块一读一写，各成一块 MLAB；写入条件与原写口逐拍相同（停放写高区 = 写 rq_pfifo，入队 / 并回写低区 = 写 rq_mfifo）。
+    (* ramstyle = "mlab" *) reg [QP_LW-1:0] rq_mfifo [RQ_DEPTH];
+    (* ramstyle = "mlab" *) reg [QP_LW-1:0] rq_pfifo [RQ_DEPTH];
     reg [RQ_PTR_W-1:0]  rq_wp, rq_rp;
     reg [RQ_PTR_W-1:0]  pk_wp, pk_rp;
     reg [LANE_QPS-1:0] rq_in_queue;
     wire        rq_empty = (rq_wp == rq_rp);
     wire        rq_full  = ((rq_wp - rq_rp) == RQ_PTR_W'(RQ_DEPTH-1));
-    wire [QP_LW-1:0]  rq_head_qp = rq_fifo[{1'b0, rq_rp}];
+    wire [QP_LW-1:0]  rq_head_qp = rq_mfifo[rq_rp];
     wire        pk_empty = (pk_wp == pk_rp);
     wire        pk_full  = ((pk_wp - pk_rp) == RQ_PTR_W'(RQ_DEPTH-1));
-    wire [QP_LW-1:0]  pk_head_qp = rq_fifo[{1'b1, pk_rp}];
+    wire [QP_LW-1:0]  pk_head_qp = rq_pfifo[pk_rp];
     // synthesis translate_off
     // 峰值占用：深度按活跃 QP 契约定成 RQ_DEPTH=64，台子按 dut.sim_rq_max_occ /
     //   dut.sim_pk_max_occ 取数——活跃 QP ≤ ACTIVE_QPS_LANE（32）时峰值必须 ≤ 32，即留 2 倍余量。
