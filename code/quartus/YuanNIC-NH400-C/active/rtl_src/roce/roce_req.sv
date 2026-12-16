@@ -969,6 +969,11 @@ module roce_req
                     end
                 end
             end
+            // 出队：由 rq_deq（主状态机 REQ_IDLE 拉起）驱动，统一在此块处理。
+            if (rq_deq) begin
+                rq_rp                   <= rq_rp + 6'd1;
+                rq_in_queue[rq_head_qp] <= 1'b0;
+            end
         end
     end
 
@@ -1312,6 +1317,14 @@ module roce_req
     assign {tx_any, tx_pick} = rr_pick(tx_candidates, tx_round_robin);
     // 队头 QP 是否已满足 tx_candidates（资格检查，出队条件）
     wire rq_head_eligible = !rq_empty && tx_candidates[rq_head_qp];
+    // 出队条件（主状态机 REQ_IDLE 中 rq_head_eligible 路径成立时拉起，入队 always 块消费）——
+    // 避免 rq_rp / rq_in_queue 跨 always 块双驱动（Quartus Error 13264）。
+    // 条件镜像 REQ_IDLE 分支中进 rq_head_eligible 路径的精确保护条件。
+    wire rq_deq = rq_head_eligible &&
+                  (state == REQ_IDLE) &&
+                  !(ctx_pending && !ctx_ready) &&
+                  !(rx_header_valid && !rx_header_ready && !(tx_any && prefer_tx)) &&
+                  !(|timer_expired) && !(|rnr_expired);
     // ------------------------------------------------------------ 每 QP 上下文存储器
     // QP_NUM 128 → 1024（之后 8192）后每 QP 状态不能再全用寄存器组，这里把七个「只在上下文切换时
     //   整块进出」的字段搬进 M20K，合计 82 位 × LANE_QPS。按「主机改 QP 状态（qsc）时整字数不同」
@@ -1969,8 +1982,7 @@ module roce_req
                     //   rr_pick 路径（行为等价）。出队只在真从队头派发的那拍推进。
                     if (rq_head_eligible) begin
                         qp_lidx                 <= rq_head_qp;
-                        rq_rp                   <= rq_rp + 6'd1;
-                        rq_in_queue[rq_head_qp] <= 1'b0;
+                        // rq_rp / rq_in_queue 由入队 always 块统一驱动（rq_deq wire），见下。
                     end else begin
                         qp_lidx        <= tx_pick;
                         tx_round_robin <= tx_pick + QP_LW'(1);
