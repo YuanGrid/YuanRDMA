@@ -325,7 +325,7 @@ YuanNIC_User_Package/
 ```
 
 `firmware/` 取自仓库根 `firmware/`（可用 `YUANNIC_FW_DIR` 指定），按「日期，再按 Build 号」选最新一版。
-包内 `tools/flash_and_init.sh --flash <镜像名>` 直接在包内 `firmware/` 里找镜像，配置 flash 器件为 MX66U2G。
+包内 `tools/flash_and_init.sh --flash <镜像名>` 直接在包内 `firmware/` 里找镜像；配置 flash 器件 NH400-A 为 MT25QU02G、NH400-C 为 MX66U2G。
 
 每次使用前：
 
@@ -335,20 +335,20 @@ source deploy/YuanNIC_User_Package/env.sh
 
 ### 8.2 FPGA 固件
 
-**需要第 5 节的 Quartus。** 用 Quartus Prime Pro 26.1.1 的图形界面编译：
+**需要第 5 节的 Quartus。** 用 Quartus Prime Pro 26.1.1 的图形界面编译。两张卡各有一套工程，下文 `<板卡>` 按实际板卡取 `YuanNIC-NH400-A`（YN400GA7B027A）或 `YuanNIC-NH400-C`（YN400GA7B041C）：
 
-1. **File → Open Project**，打开 `code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf`。
+1. **File → Open Project**，打开 `code/quartus/<板卡>/active/project/YuanRDMA.qpf`。
 2. **Processing → Start Compilation**。全量编译需要数小时。
-3. 产物是 `code/quartus/YuanNIC-NH400-C/active/output/YuanRDMA.sof`。
-4. boot（Factory 镜像）工程同理：`code/quartus/YuanNIC-NH400-C/boot/project/YuanRDMA.qpf`，产物在 `boot/output/YuanRDMA.sof`。
+3. 产物是 `code/quartus/<板卡>/active/output/YuanRDMA.sof`。
+4. boot（Factory 镜像）工程同理：`code/quartus/<板卡>/boot/project/YuanRDMA.qpf`，产物在 `boot/output/YuanRDMA.sof`。
 
 编译完先看时序：**Compilation Report → Timing Analyzer**，Setup / Hold / Recovery / Removal 四类的最差余量都应 ≥ 0。
 
 编译开始前，工程会把编译时间写进 `rtl_src/sys_cfg/compile_time.v`（固件里可读回的编译日期就来自这里），所以编译后 `git status` 里会看到这个文件被修改，属正常现象；
 `output/` 等编译输出目录已在 `.gitignore` 里。
 
-整片烧写用的 `.jic` 由 boot 与 active 两个 `.sof` 合成，配置文件是 `code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg`，
-在 Quartus 的 Programming File Generator 中的操作步骤见 [《YuanNIC-NH400-C 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)附录二。
+整片烧写用的 `.jic` 由 boot 与 active 两个 `.sof` 合成，配置文件是 `code/quartus/<板卡>/jic_cfg/fpga_gen_jic.pfg`，
+在 Quartus 的 Programming File Generator 中的操作步骤见 [《YuanNIC-NH400 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)附录二。
 
 ---
 
@@ -374,7 +374,7 @@ cd deploy
 ```bash
 lspci -s 6f:00.0 -vv | grep -E 'LnkSta:|Region 2:'   # 链路 x16，BAR2 已分配 64M 窗口（BDF 按实际改）
 yuancli register read_address 0x01700000             # RoCE 引擎 ID，应读到 0x524f4345（"ROCE"）
-ynictrl -c YN400GA7B041C -a 0 -q                     # 只读查询 VERSION / SN
+ynictrl -a 0 -q                                      # 只读查询 TYPE（YN400GA7B027A / YN400GA7B041C）/ VERSION / SN
 ```
 
 ### 验证链路

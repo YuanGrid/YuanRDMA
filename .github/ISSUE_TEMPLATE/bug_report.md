@@ -30,7 +30,7 @@ same amount of work for us.
 
 | | |
 | --- | --- |
-| Card | <!-- YuanNIC-NH400-C / other --> |
+| Card | <!-- YuanNIC-NH400-A / YuanNIC-NH400-C / other --> |
 | Firmware image | <!-- in ibv_devinfo, e.g. R26.12.04-B0145; please include this, numbers move between images --> |
 | OS and kernel | <!-- output of `uname -a` --> |
 | rdma-core / provider | <!-- v66 from this tree, or your own build --> |

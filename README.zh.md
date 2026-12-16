@@ -47,7 +47,7 @@ YuanRDMA 是[垣易科技](http://www.yuangrid.com)（[YuanGrid](http://www.yuan
 | 测试工具（`roce_perf_test.sh`、`roce_func_test.sh`、`flash_and_init.sh`） | 开源 | 上板部分需要一块卡 |
 | 固件镜像（`.sof` / `.rpd` / `.jic`） | **构建产物，仓库不提供预编译镜像** | Quartus Prime Pro 26.1.1，**以及**镜像内实例化 Altera IP 的授权 |
 | 合作方授权的 RTL 与板卡参考设计 | **不对外分发** | 见第 12 节，原有 license 头保留 |
-| 实际运行的卡 | **必须有硬件** | YuanNIC-NH400-C。线速数字需要有卡 |
+| 实际运行的卡 | **必须有硬件** | YuanNIC-NH400-A 或 YuanNIC-NH400-C。线速数字需要有卡 |
 
 如果希望先借卡评估而不是直接采购，请直接说明，见[第 11 节](#11-参与开发)。我们按一份简短的协议出借评估卡，对方交付一页测试结论（结果是正是负都接受）是协议的一部分。
 
@@ -148,7 +148,7 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 ### 4.3 持续迭代
 
 - **固件在线升级**：镜像经板载 Active Serial x4 写入配置器件（产物 `.sof` / `.rpd` / `.jic`）；升级后 PCIe 重枚举、驱动重新加载，主机操作系统不重启，一条脚本串起烧写 → 重枚举 → 加载驱动 → 配网 → 自检。
-- **版本可回退**：镜像以版本号标识（网卡型号 `YN400GA7B041C`），多版本并存，回退即烧回旧镜像；升级只动配置器件，不向主机系统安装任何文件。
+- **版本可回退**：镜像以版本号和网卡型号标识（NH400-A 为 `YN400GA7B027A`，NH400-C 为 `YN400GA7B041C`），多版本并存，回退即烧回旧镜像；升级只动配置器件，不向主机系统安装任何文件。
 - **分层独立升级**：固件、内核驱动（随 `uname -r` 编译）、用户态 provider 各自独立演进，改一层不必动另两层；加上参数在线读写，调参不重编固件、升级不重装系统。
 - **问题可定位**：`yuancli` 与 `ynictrl` 读取寄存器与计数器、导出卡死现场快照，配合 perftest、`roce_perf_test.sh` 回归与硬件侧镜像抓包，故障可从现象追到寄存器状态，不必靠猜。
 - **与上层软件联动**：对内保持 `rdma_cm`、NCCL 与 perftest 的既有路径；对外经 `yuancli` / `ynictrl` 与配置面开放读写与操控，监控与策略可纳入既有运维体系。
@@ -229,14 +229,14 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 
 <table width="100%" style="width:100%">
 <tr><th style="width:48%">项</th><th style="width:52%">规格</th></tr>
-<tr><td style="width:48%">型号</td><td style="width:52%">YuanNIC-NH400-C</td></tr>
-<tr><td style="width:48%">FPGA 器件</td><td style="width:52%">Agilex 7 I <code>AGIB041</code></td></tr>
+<tr><td style="width:48%">型号</td><td style="width:52%">YuanNIC-NH400-A / YuanNIC-NH400-C</td></tr>
+<tr><td style="width:48%">FPGA 器件</td><td style="width:52%">Agilex 7 I <code>AGIB027</code>（NH400-A）/ <code>AGIB041</code>（NH400-C）</td></tr>
 <tr><td style="width:48%">网口</td><td style="width:52%">1 × 400G QSFP-112（F-tile 4x112）</td></tr>
 <tr><td style="width:48%">端口模式</td><td style="width:52%">1x400G / 1x200G / 1x100G / 1x40G（同一 400G 笼口，按固件配置）</td></tr>
 <tr><td style="width:48%">主机接口</td><td style="width:52%">PCIe Gen5 x16（R-tile）</td></tr>
 <tr><td style="width:48%">核心时钟</td><td style="width:52%">RoCE 引擎 250 MHz</td></tr>
 <tr><td style="width:48%">配置方式</td><td style="width:52%">Active Serial x4</td></tr>
-<tr><td style="width:48%">网卡型号</td><td style="width:52%"><code>YN400GA7B041C</code></td></tr>
+<tr><td style="width:48%">网卡型号</td><td style="width:52%"><code>YN400GA7B027A</code>（NH400-A）/ <code>YN400GA7B041C</code>（NH400-C）</td></tr>
 </table>
 
 </td>
@@ -290,7 +290,7 @@ ibv_devinfo -d yuanrdma0                   # 应看到 PORT_ACTIVE
 ```
 
 JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（测试拓扑、两台服务器的配置、启动方法、结果判读与参考值）的完整步骤见
-[《YuanNIC-NH400-C 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)（另有 [docx 版](docs/manual/YuanNIC-NH400网卡使用手册.docx)）。
+[《YuanNIC-NH400 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)（另有 [docx 版](docs/manual/YuanNIC-NH400网卡使用手册.docx)）。
 板卡概览、FPGA 资源、全部引脚与 JTAG 接线见 [《YuanNIC-400G-C 板卡资源和引脚手册》](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx)。
 
 ## 10 重点功能与路线图

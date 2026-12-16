@@ -47,7 +47,7 @@ Being explicit about the boundary saves everyone a round trip. The short version
 | Test tooling (`roce_perf_test.sh`, `roce_func_test.sh`, `flash_and_init.sh`) | Open | A card for the on-board parts |
 | Firmware image (`.sof` / `.rpd` / `.jic`) | **Built, not prebuilt** | Quartus Prime Pro 26.1.1 **and** a licence to the Altera IP the build instantiates |
 | Partner-licensed RTL and board reference designs | **Not distributed** | Covered in section 12; licence headers are kept in place |
-| A card to run on | **Hardware required** | YuanNIC-NH400-C. The line-rate numbers need a card |
+| A card to run on | **Hardware required** | YuanNIC-NH400-A or YuanNIC-NH400-C. The line-rate numbers need a card |
 
 If you want a card to evaluate rather than buy, say so — see [section 11](#11-contributing). We loan evaluation cards under a short agreement, and a one-page write-up of the results, good or bad, is part of the deal.
 
@@ -148,7 +148,7 @@ The full path of one RDMA operation, from application submission to usable data 
 ### 4.3 Continuous evolution
 
 - **Online firmware upgrade**: images are written to the configuration device over on-board Active Serial x4 (outputs `.sof` / `.rpd` / `.jic`). After the write the link re-enumerates and the drivers reload while the host OS keeps running — one script chains flash → re-enumerate → load drivers → configure network → self-check.
-- **Version rollback**: images are identified by version (card model `YN400GA7B041C`) and multiple versions coexist, so rolling back is flashing the previous image. Upgrades touch only the configuration device and install nothing into the host system.
+- **Version rollback**: images are identified by version and card model (`YN400GA7B027A` for NH400-A, `YN400GA7B041C` for NH400-C) and multiple versions coexist, so rolling back is flashing the previous image. Upgrades touch only the configuration device and install nothing into the host system.
 - **Layered upgrades**: firmware, kernel drivers (built against `uname -r`), and the user-space provider evolve separately, so changing one does not disturb the others; with parameters readable and writable at run time, tuning needs no firmware rebuild and upgrading needs no OS reinstall.
 - **Diagnosable**: `yuancli` and `ynictrl` read registers and counters and export hang snapshots; together with perftest, `roce_perf_test.sh` regression runs and hardware-side packet capture, a fault can be traced from symptom to register state instead of guessed at.
 - **Interoperable with upper-layer software**: `rdma_cm`, NCCL and perftest keep their existing paths, while `yuancli` / `ynictrl` and the control plane expose read and drive access upward, so monitoring and policy fit into existing operations tooling.
@@ -229,14 +229,14 @@ Write latency is 2.65–2.72 µs on both ends and send latency 2.86–2.90 µs; 
 
 <table width="100%" style="width:100%">
 <tr><th style="width:48%">Item</th><th style="width:52%">Specification</th></tr>
-<tr><td style="width:48%">Model</td><td style="width:52%">YuanNIC-NH400-C</td></tr>
-<tr><td style="width:48%">FPGA device</td><td style="width:52%">Agilex 7 I <code>AGIB041</code></td></tr>
+<tr><td style="width:48%">Model</td><td style="width:52%">YuanNIC-NH400-A / YuanNIC-NH400-C</td></tr>
+<tr><td style="width:48%">FPGA device</td><td style="width:52%">Agilex 7 I <code>AGIB027</code> (NH400-A) / <code>AGIB041</code> (NH400-C)</td></tr>
 <tr><td style="width:48%">Network port</td><td style="width:52%">1 × 400G QSFP-112 (F-tile 4x112)</td></tr>
 <tr><td style="width:48%">Port modes</td><td style="width:52%">1x400G / 1x200G / 1x100G / 1x40G on the same cage, set by firmware</td></tr>
 <tr><td style="width:48%">Host interface</td><td style="width:52%">PCIe Gen5 x16 (R-tile)</td></tr>
 <tr><td style="width:48%">Core clock</td><td style="width:52%">RoCE engine at 250 MHz</td></tr>
 <tr><td style="width:48%">Configuration</td><td style="width:52%">Active Serial x4</td></tr>
-<tr><td style="width:48%">Card model</td><td style="width:52%"><code>YN400GA7B041C</code></td></tr>
+<tr><td style="width:48%">Card model</td><td style="width:52%"><code>YN400GA7B027A</code> (NH400-A) / <code>YN400GA7B041C</code> (NH400-C)</td></tr>
 </table>
 
 </td>
@@ -291,7 +291,7 @@ ibv_devinfo -d yuanrdma0                   # expect PORT_ACTIVE
 
 Step-by-step instructions for JTAG flashing, online firmware upgrade, MAC/SN provisioning and the perftest baseline
 (test topology, configuration of both servers, how to run the tests, how to read the results, reference values) are in the
-[YuanNIC-NH400-C user manual](docs/manual/YuanNIC-NH400网卡使用手册.pdf) (Chinese; also available as [docx](docs/manual/YuanNIC-NH400网卡使用手册.docx)).
+[YuanNIC-NH400 user manual](docs/manual/YuanNIC-NH400网卡使用手册.pdf) (Chinese; also available as [docx](docs/manual/YuanNIC-NH400网卡使用手册.docx)).
 Board overview, FPGA resources, the full pinout and JTAG wiring are in the [YuanNIC-400G-C board resource and pinout manual](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx) (Chinese).
 
 ## 10 Key Capabilities and Roadmap
