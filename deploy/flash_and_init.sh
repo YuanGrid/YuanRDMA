@@ -553,16 +553,37 @@ bdf = sys.argv[1]
 try:
     f = open(f"/sys/bus/pci/devices/{bdf}/resource2", "rb", 0)
     m = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
-    out = [struct.unpack("<I", m[o:o+4])[0] for o in (0x0, 0x8, 0x2E00000, 0x2600000)]
+    # 老镜像 BAR2 只有 32 MB，0x2E00000 / 0x2600000 在窗口外，按 BAR 大小只读窗口内的偏移
+    out = [struct.unpack("<I", m[o:o+4])[0] if o + 4 <= len(m) else None
+           for o in (0x0, 0x8, 0x2E00000, 0x2600000)]
     m.close()
 except Exception as e:
     print("ERR", e); sys.exit(1)
-print(" ".join(f"0x{v:08x}" for v in out))
+print(" ".join("na" if v is None else f"0x{v:08x}" for v in out))
 EOF
 )
 case "$probe" in
     *ERR*) die "BAR2 打不开：$probe" ;;
 esac
+
+# BAR2 小于 64 MB：卡上跑的不是 YuanRDMA 镜像（典型是 flash 里出厂的老镜像，
+# BAR2 32 MB prefetchable），yuanrdma 映射不了 RoCE 窗口。只装 yuanmcdma + yuannic，
+# 让 ynictrl 可用（-c 查版本、-p 烧 active .rpd），然后退出，不往下配网和自检。
+bar2_len=$(stat -c %s "/sys/bus/pci/devices/$BDF/resource2" 2>/dev/null || echo 0)
+if [ "$bar2_len" -lt $(( 0x4000000 )) ]; then
+    warn "BAR2 只有 $(( bar2_len >> 20 )) MB（YuanRDMA 镜像是 64 MB）：当前跑的不是 YuanRDMA 镜像（多半是 flash 里出厂的老镜像）"
+    warn "BAR2: $probe   (csr00 / 版本日期 / RoCE ID / slot2 桩，na = 超出 BAR)"
+    if [ "$DO_RELOAD" = 1 ]; then
+        say "5/7 救援模式：只装 yuanmcdma + yuannic（供 ynictrl 烧写）"
+        insmod "$NIC/ko/yuanmcdma.ko" || die "insmod yuanmcdma.ko 失败"
+        sleep 2
+        insmod "$NIC/ko/yuannic.ko"   || die "insmod yuannic.ko 失败（老镜像下 ynictrl 也不可用，只能走 JTAG：$0 --flash <镜像>）"
+        sleep 1
+        [ -e /dev/ynic_netdev ] && ok "/dev/ynic_netdev 已出现，ynictrl 可用" \
+            || die "yuannic 已加载但没有 /dev/ynic_netdev（看 dmesg | grep -i ynic）"
+    fi
+    die "需要先换成 YuanRDMA 镜像：ynictrl -p <active .rpd>（完成后必须重启），或 $0 --flash <镜像>（JTAG）"
+fi
 echo "$probe" | grep -q "0xffffffff.*0xffffffff.*0xffffffff" \
     && die "BAR2 全 0xffffffff：设备无应答，需冷断电（重启不能复位 FPGA 的 PCIe Hard IP）"
 ok "BAR2: $probe   (csr00 / 版本日期 / RoCE ID / slot2 桩)"
