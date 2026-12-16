@@ -10,7 +10,7 @@
 //   BUILD_PREP          1 拍：取任务 + 组头 + 算 IP 校验和 + 右对齐到 128 B + 给
 //                            skip_align 元数据，并把头部（恒单拍）同拍送出
 //   BUILD_PAYLOAD       8 拍：每拍 128 B payload
-// 组包所需的全部组合逻辑只吃 build_job_head（在途 FIFO 的输出，PREP 拍有效），
+// 组包所需的全部组合逻辑只吃 build_job_head（在途 FIFO 出口后的队头寄存器，PREP 拍有效），
 // 所以 PREP 一拍就能出完整头部。
 //
 // 1024 bit（B6386）：引擎内部由 512 位加宽到 1024 位，与 roce_top/MAC 侧同宽，
@@ -32,6 +32,9 @@ module roce_tx
 )(
     input  wire                    clk,
     input  wire                    rst,
+    // 在途任务 FIFO（u_inflight）专用的复位副本：与 rst 同拍断言 / 释放（roce_engine 里同一个 dp_rst 的另一份同拍寄存，dont_merge），
+    //   单独一根是为了扇出小、能放在 u_inflight 旁边（core_clk 时序，见 u_inflight 处）。单元台子直接接 rst。
+    input  wire                    rst_inflight,
     input  wire  [47:0]            local_mac,
     input  wire  [31:0]            local_ip,
     // 任务
@@ -147,14 +150,20 @@ module roce_tx
     wire      build_job_valid;
     wire      build_job_ready;
     tx_job_t  build_job_head;
+    // FIFO 出口后接一级队头寄存器（hd_*，见下面「队头级」），build_job_* 都来自它
+    wire      fifo_job_valid;
+    wire      fifo_job_ready;
+    tx_job_t  fifo_job;
     axis_async_fifo #(
         .DEPTH(INFLIGHT_DEPTH), .DATA_WIDTH($bits(tx_job_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
     ) u_inflight (
-        .s_clk(clk), .s_rst(rst),
+        // 复位用 rst_inflight（= rst 的同拍副本）：rst_tx → u_inflight rd_ptr_gray_sync2（同步复位）余量很小，
+        //   且随布局波动。rst_tx 扇出整个 roce_tx，寄存器离 u_inflight 远；副本只扇出到本 FIFO。两侧时钟相同，复位也同一根。
+        .s_clk(clk), .s_rst(rst_inflight),
         .s_axis_tdata(issue_job), .s_axis_tkeep('0), .s_axis_tvalid(issue_take), .s_axis_tready(inflight_ready),
         .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0), .s_axis_tuser(1'b0),
-        .m_clk(clk), .m_rst(rst),
-        .m_axis_tdata(build_job_head), .m_axis_tkeep(), .m_axis_tvalid(build_job_valid), .m_axis_tready(build_job_ready),
+        .m_clk(clk), .m_rst(rst_inflight),
+        .m_axis_tdata(fifo_job), .m_axis_tkeep(), .m_axis_tvalid(fifo_job_valid), .m_axis_tready(fifo_job_ready),
         .m_axis_tlast(), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(),
         .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
         .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
@@ -177,7 +186,7 @@ module roce_tx
     function automatic [63:0] swap64(input [63:0] value); swap64 = {swap32(value[31:0]), swap32(value[63:32])}; endfunction
 
     // 组包输入：在途 FIFO 的输出（PREP 拍有效）。组头字段都在任务里，没有任何按 QP 的选路。
-    tx_job_t      build_job;             // 别名，强调下面这一整段读的是 FIFO 输出
+    tx_job_t      build_job;             // 别名，强调下面这一整段读的是队头（即 FIFO 出口后的队头寄存器 hd_job）
     assign build_job = build_job_head;
 
     // ------------------------------------------------------------ 重传代际表（B6461）
@@ -196,14 +205,58 @@ module roce_tx
     end
     // 本任务的 QP 的当前代际。qp_local() 把全局 qp_index 换成 lane 局部索引（与表的写法一致；
     // **不能拿全局索引直接下标**——LANE_QPS=32 的阵列被 0..127 的索引回绕到别的 QP 上，是静默错丢）。
-    wire [QP_LW-1:0] build_job_qp_l = qp_local(build_job.qp_index);
-    // 同拍旁路：通知与出队恰好同一拍、且是同一个 QP 时按新值判。
+    // 同拍旁路：通知与判定恰好同一拍、且是同一个 QP 时按新值判。
     // 少了它，每次 restart 都可能有一个旧任务在那一拍「逃过」丢弃（多上线一个重复包，不是致命错，但没必要留口子）。
+    // 丢弃判据：**只对重传任务生效**。首次发送（rtx=0）不论代际是什么都必须上线。
+    //
+    // ------------------------------------------------------------ 队头级
+    // core_clk 余量很小的一组：u_inflight 队头（M20K 出口寄存器）→ rtx_epoch_tbl 32 选 1 →
+    // cur_rtx_epoch 比较 → build_job_stale → 长走线 → align_meta_valid / info_push → u_skip_align bytes_remaining 装载。
+    // 丢弃判断从 RAM 出口一路组合到 skip_align 的控制，FIFO 摆在哪里都要跨一段长线。
+    // 改法：FIFO 出口接一级队头寄存器（hd_valid / hd_job，FIFO 每拍最多弹 1 项，队头被取走的同一拍可以补进下一项，吞吐不变），
+    // 丢弃判断在**装进队头的那一拍**就算好存进 hd_stale（FIFO 出口 → 查表 → 比较 → 本地寄存器）；在队头等待期间
+    // 来了本 QP 的代际通知就按新值重算。判定那一拍：本 QP 有通知 → 用通知值和队头寄存器直接比（同拍旁路，口径同改前），
+    // 否则用 hd_stale。于是 build_job_stale 只吃寄存器（hd_stale、hd_job 的 rtx / rtx_epoch、hd_qp_l 与通知三根线），
+    // 与改前的组合式在**同一拍、同一个队头**上逐位相同（仿真断言见下）。
+    // 代价：任务从 FIFO 到组包多 1 拍；在途容量多 1 项（队头寄存器，上限仍由 DMA 侧 read_credit 给出，见 INFLIGHT_DEPTH 说明）；
+    // 0x056C 的在途数把队头那 1 项也算上（inflight_used + hd_valid），口径不变。
+    reg              hd_valid;
+    tx_job_t         hd_job;
+    reg  [QP_LW-1:0] hd_qp_l;
+    reg              hd_stale;
+    wire [QP_LW-1:0] fifo_job_qp_l = qp_local(fifo_job.qp_index);
+    wire [RTX_EPOCH_W-1:0] fifo_cur_epoch =
+        (rtx_epoch_valid && (rtx_epoch_qp == fifo_job_qp_l)) ? rtx_epoch_value : rtx_epoch_tbl[fifo_job_qp_l];
+    wire             hd_notify = rtx_epoch_valid && (rtx_epoch_qp == hd_qp_l);
+    wire             hd_notify_stale = hd_job.rtx && (hd_job.rtx_epoch != rtx_epoch_value);
+    assign fifo_job_ready = !hd_valid || build_job_ready;
+    always @(posedge clk) begin
+        if (rst) hd_valid <= 1'b0;
+        else if (fifo_job_ready) hd_valid <= fifo_job_valid;
+        // 数据与判定位不复位：只在 hd_valid 时有读者
+        if (fifo_job_ready) begin
+            hd_job   <= fifo_job;
+            hd_qp_l  <= fifo_job_qp_l;
+            hd_stale <= fifo_job.rtx && (fifo_job.rtx_epoch != fifo_cur_epoch);
+        end else if (hd_notify) begin
+            hd_stale <= hd_notify_stale;
+        end
+    end
+    assign build_job_valid = hd_valid;
+    assign build_job_head  = hd_job;
+    wire        build_job_stale = hd_notify ? hd_notify_stale : hd_stale;
+    // synthesis translate_off
+    // 与改前的组合式逐拍核对：队头有效时，按本拍代际表 + 同拍旁路现算的结果必须等于 build_job_stale
+    wire [QP_LW-1:0] build_job_qp_l = qp_local(build_job.qp_index);
     wire [RTX_EPOCH_W-1:0] cur_rtx_epoch =
         (rtx_epoch_valid && (rtx_epoch_qp == build_job_qp_l)) ? rtx_epoch_value
                                                               : rtx_epoch_tbl[build_job_qp_l];
-    // 丢弃判据：**只对重传任务生效**。首次发送（rtx=0）不论代际是什么都必须上线。
-    wire        build_job_stale = build_job.rtx && (build_job.rtx_epoch != cur_rtx_epoch);
+    always @(posedge clk) begin
+        if (!rst && hd_valid && (hd_qp_l !== build_job_qp_l ||
+                                 build_job_stale !== (build_job.rtx && (build_job.rtx_epoch != cur_rtx_epoch))))
+            $fatal(1, "roce_tx：队头丢弃判定与组合式不一致（qp_l %0d/%0d stale %0d）", hd_qp_l, build_job_qp_l, build_job_stale);
+    end
+    // synthesis translate_on
 
     wire       header_has_reth = op_has_reth(build_job.opcode);
     wire       header_has_aeth = op_has_aeth(build_job.opcode);
@@ -446,7 +499,8 @@ module roce_tx
     // 深度 64 时 0x056C 的 31 只表示「≥31」；看实际在途数用 0x0578[15:8]（未完成 AR，8 位）。
     // B6461 起 build_state 多了编码 2 = BUILD_DROP（在丢一个带 payload 的旧重传），
     // deploy/yuancli 的译码表还没加这一项（2 会显示成原来的占位名），不影响其余读数。
-    wire [4:0] inflight_used_sat = (|inflight_used[INFLIGHT_UW-1:5]) ? 5'h1F : inflight_used[4:0];
+    wire [INFLIGHT_UW-1:0] inflight_used_all = inflight_used + INFLIGHT_UW'(hd_valid);   // 队头寄存器里那项也算在途
+    wire [4:0] inflight_used_sat = (|inflight_used_all[INFLIGHT_UW-1:5]) ? 5'h1F : inflight_used_all[4:0];
     assign debug_state = {inflight_used_sat, align_debug_state, build_state};
 endmodule
 `default_nettype wire

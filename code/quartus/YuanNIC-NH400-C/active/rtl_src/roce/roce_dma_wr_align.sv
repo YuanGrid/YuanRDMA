@@ -75,12 +75,24 @@ module roce_dma_wr_align #(
     wire          can_advance = !write_valid || write_ready;
     wire [13:0]   beat_byte_offset     = 14'(beat_index) << LB;
     wire          beat_is_useful = (beat_byte_offset + 14'(BB) > start_offset) && (beat_byte_offset < end_offset);
-    wire          wants_input   = beat_is_useful && (beats_needed != 7'd0);
+    // wants_input = beat_is_useful && (beats_needed != 0)，现改成寄存器（wi_q / wi_rep，见下面「wants_input 寄存」）。
+    //   原 core_clk 关键路径：beats_needed → 比较 + beat_is_useful → wants_input（扇出 2046）→ current_beat 二选一
+    //   → 桶形移位。寄存后 current_beat 的选择端直接来自寄存器，另复制 WI_REP 份、每份只管 DW/WI_REP 位。
+    localparam int WI_REP = 8;
+    reg           wi_q;                          // 控制用：input_stall / take_input
+    (* dont_merge *) reg [WI_REP-1:0] wi_rep;    // current_beat 二选一用（与 wi_q 逐拍相同）
+    wire          wants_input   = wi_q;
     wire          input_stall   = wants_input && !write_data_in_valid;
     wire          produce_beat  = request_active && can_advance && (beat_index < beat_count) && !input_stall;
     wire          take_input    = produce_beat && wants_input;
 
-    wire [DW-1:0] current_beat = wants_input ? write_data_in : {DW{1'b0}};
+    reg  [DW-1:0] current_beat;
+    integer       wr_k;
+    always @* begin
+        for (wr_k = 0; wr_k < WI_REP; wr_k = wr_k + 1)
+            current_beat[wr_k*(DW/WI_REP) +: DW/WI_REP] = wi_rep[wr_k] ? write_data_in[wr_k*(DW/WI_REP) +: DW/WI_REP]
+                                                                       : {(DW/WI_REP){1'b0}};
+    end
     // s==0 时右移 128 字节不合法（右移量低 7 位为 0），而 {当前拍, 上一拍高 128 B} 右移 1024 位的结果正好
     // 就是 current_beat，直接旁路掉，避免综合出一个 2^8 项的桶形移位器。
     wire [DW-1:0] shifted_beat = (right_shift_bytes == RSHIFT_W'(128))
@@ -187,6 +199,31 @@ module roce_dma_wr_align #(
                 start_offset <= end_offset;
                 end_offset   <= {6'd0, dw_end};
             end
+        end
+    end
+
+    // wants_input 寄存：与上面请求字段 / 推进同一个时机更新，值 = 下一拍的 beat_is_useful && (beats_needed != 0)。
+    //   空闲：下一拍 beat_index = 0、start = s < 128 ≤ BB，beat_is_useful = (end != 0)；beats_needed = ceil(L / BB)。
+    //   出拍：B2 前半段出完 beat_index 不动、区间换成 [end, dw_end)；否则 beat_index + 1、区间不变；
+    //         取了输入 beats_needed 减 1（减完非 0 ⇔ 原来 != 1）。
+    //   不出拍：状态都不变，保持。复位不碰它（同上面的请求字段）：复位后 request_active = 0，下一拍按空闲重装。
+    //   只在 request_active = 1 时被读（produce_beat / take_input 要求 request_active，current_beat 只进 write_data 的装载）。
+    //   test/sim/wr_align_equiv 逐拍比全部输出，WI_CHK 另查 request_active 时 wi_q / wi_rep 等于原组合式。
+    wire [13:0] wi_end_ld   = request_dw_split ? 14'({request_address_low[6:2] + 6'd1, 2'b00}) : request_end_offset;
+    wire        wi_ld       = (wi_end_ld != 14'd0) && (7'((request_length + 13'(BB - 1)) >> LB) != 7'd0);
+    wire [6:0]  wi_bi_nx    = dw_first ? beat_index : beat_index + 7'd1;
+    wire [13:0] wi_so_nx    = dw_first ? end_offset : start_offset;
+    wire [13:0] wi_eo_nx    = dw_first ? {6'd0, dw_end} : end_offset;
+    wire [13:0] wi_bbo_nx   = 14'(wi_bi_nx) << LB;
+    wire        wi_adv      = (wi_bbo_nx + 14'(BB) > wi_so_nx) && (wi_bbo_nx < wi_eo_nx) &&
+                              (take_input ? (beats_needed != 7'd1) : (beats_needed != 7'd0));
+    always @(posedge clk) begin
+        if (!request_active) begin
+            wi_q   <= wi_ld;
+            wi_rep <= {WI_REP{wi_ld}};
+        end else if (produce_beat) begin
+            wi_q   <= wi_adv;
+            wi_rep <= {WI_REP{wi_adv}};
         end
     end
 

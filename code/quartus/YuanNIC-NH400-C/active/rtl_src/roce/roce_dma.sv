@@ -323,19 +323,26 @@ module roce_dma #(
     // ------------------------------------------------------------ 写
     wire [13:0] write_end_in_page     = {2'd0, dma_write_request_address[11:0]} + {1'b0, dma_write_request_length};
     wire        write_crosses_page     = write_end_in_page > 14'd4096;
-    // B6393：零长度时 write_end_in_page == address[11:0]，非跨页分支计算结果为 0 → aw_fifo
-    // 里 AWLEN = beats-1 = 6'h3f（63 拍），BAS 等 64 拍 W 数据但 W 一拍不发 → 死锁。
-    // 钳到 1：退化成一拍全 0 wstrb 的合法 AXI 写，对长度 ≥1 是等价变换。
-    wire [5:0]  write_first_burst_beats    = write_crosses_page ? 6'(32 - dma_write_request_address[11:7]) :
-                                             (6'(((write_end_in_page + 14'd127) >> 7) - dma_write_request_address[11:7]) == 6'd0) ? 6'd1
-                                           : 6'(((write_end_in_page + 14'd127) >> 7) - dma_write_request_address[11:7]);
+    // 跨页时首页的拍数（u_wr_req_skid 的 first_burst_beats 字段只在跨页时取它，不跨页时送 0）。
+    // core_clk 时序：原来这里是「跨页 ? 32 − addr[11:7] : max(1, ((end_in_page + 127) >> 7) − addr[11:7])」，
+    //   不跨页那支只给下面的头拍拆分判「> 1」用（零长度钳 1 也只影响它；各 burst 的 AWLEN 早已改由 write_len0..2 按拍数恒等式算）。
+    //   原关键路径 u_arb write_pick → u_write_request_skid（被重定时）→ u_dma add_13 / add_15 / add_16 → LessThan_3 → write_head_split
+    //   （7 级，三段进位链串着）。头拍拆分改成直接看 end_offset（见下），这里只剩跨页一支。
+    wire [5:0]  write_cross_first_beats = 6'(32 - dma_write_request_address[11:7]);
+    wire [13:0] write_end_offset   = {7'd0, dma_write_request_address[6:0]} + {1'b0, dma_write_request_length};
     // 头拍拆分（2026-11-24）：起始地址不按 128 B 对齐、且首页不止一拍时，首拍单独发一个 1 拍 burst，
     // 首页余下的拍再发一个对齐 burst（跨页时第二页照旧再一个）。一个请求因此最多 3 个 AW / 3 个 B（再加 B1 / B2 的末拍单拍，最多 4 个）。
     // 原因（上板实测，B0116）：PCIe BAS 对「多拍 burst 的首拍 wstrb 低位为 0」不按 wstrb 屏蔽，
     // 把首拍里地址之前的 addr[6:0] 个字节用它内部缓冲的旧数据一并写出——接收缓冲之前的主机内存被改写
     // （malloc 的块头被冲掉，ucmatose 在 free 时崩）。单拍 burst 的部分 wstrb、多拍 burst 末拍的部分
     // wstrb 上板都正确，所以只把首拍拆出去。地址对齐的写（perftest/NCCL 缓冲、CQE）完全不受影响。
-    wire        write_head_split = (dma_write_request_address[6:0] != 7'd0) && (write_first_burst_beats > 6'd1);
+    // 判据改写成只用一段加法（end_offset = addr[6:0] + L），与原「首页拍数 > 1」逐位等价：
+    //   end_in_page = addr[11:7]·128 + end_offset，所以不跨页时首页拍数 = ceil(end_offset / 128)，> 1 ⇔ end_offset > 128；
+    //   跨页时首页拍数 = 32 − addr[11:7]，> 1 ⇔ addr[11:7] != 31，而跨页且 addr[11:7] ≤ 30 时 end_offset > 4096 − 30·128 = 256 > 128 自动成立；
+    //   不跨页且 addr[11:7] == 31 时 end_offset ≤ 128，第三项不影响结果。L = 0 时 end_offset < 128，照旧不拆。
+    //   test/sim/dma_wsplit_equiv 对 addr[11:0] × L 全部 2^25 组穷举核对。
+    wire        write_head_split = (dma_write_request_address[6:0] != 7'd0) && (write_end_offset > 14'd128) &&
+                                   (dma_write_request_address[11:7] != 5'd31);
 
     // ------------------------------------------------------------ MCDMA BAS 写的两条板上规则（2026-12-02）
     // BAS 把一个 AW burst 翻成 MWr TLP 时，下面两种 burst 会出错（板上 2811 个 (页内偏移, 长度) 用例与规则零不符，
@@ -358,7 +365,6 @@ module roce_dma #(
     //   B2：end_offset ≤ 128（单拍、不跨页、不会头拍拆分）且 L != 0 且 ((L-1)%4) + (s%4) >= 4（只看 L[1:0] 与 s[1:0]）。
     // B1 与 B2 互斥（B2 只有 1 个块，B1 至少 2 个块）。test/sim/bas_tlp_rules 的 check_plan.py 对 A 0..4095 × L 0..4096 穷举核对过
     // 这里的判定与下面各 burst 的拍数 / 地址。
-    wire [13:0] write_end_offset   = {7'd0, dma_write_request_address[6:0]} + {1'b0, dma_write_request_length};
     wire        write_end_low_1to3 = (write_end_in_page[6:2] == 5'd0) && (write_end_in_page[1:0] != 2'd0);
     wire        write_last_multi   = write_crosses_page ? (write_end_in_page > 14'd4224)
                                    : (write_end_offset > ((dma_write_request_address[6:0] != 7'd0) ? 14'd256 : 14'd128));
@@ -496,7 +502,7 @@ module roce_dma #(
         .clk(clk), .rst(rst),
         .s_valid(write_request_start), .s_ready(wr_req_ready),
         .s_data({dma_write_request_address[6:0], dma_write_request_length,
-                 write_crosses_page ? write_first_burst_beats : 6'd0,
+                 write_crosses_page ? write_cross_first_beats : 6'd0,
                  write_head_split, write_tail_split, write_dw_split}),
         .m_valid(wr_req_valid), .m_ready(write_align_ready), .m_data(wr_req_data)
     );

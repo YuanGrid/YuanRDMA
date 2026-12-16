@@ -208,7 +208,8 @@ module roce_engine
     // 每份只扇出到一个子模块，fitter 能把它放在该子模块旁边。dont_merge 防止综合把这些
     // 逻辑相同的寄存器并回一根（并回去就又是 B6416 那根 1.7 + 1.6 ns 的长网）。
     // 所有子模块同拍断言/释放，与 roce_top 里共享模块的第 3 级对齐。
-    (* dont_merge *) reg rst_tbl, rst_arb, rst_dma, rst_test, rst_disp, rst_resp, rst_req, rst_tx, rst_tx_out, rst_glue;
+    // rst_tx_inf：roce_tx 在途任务 FIFO（u_inflight）专用，与 rst_tx 同拍（rst_tx → u_inflight rd_ptr_gray_sync2 余量很小）。
+    (* dont_merge *) reg rst_tbl, rst_arb, rst_dma, rst_test, rst_disp, rst_resp, rst_req, rst_tx, rst_tx_inf, rst_tx_out, rst_glue;
     always @(posedge core_clk) begin
         rst_tbl    <= dp_rst;
         rst_arb    <= dp_rst;
@@ -218,6 +219,7 @@ module roce_engine
         rst_resp   <= dp_rst;
         rst_req    <= dp_rst;
         rst_tx     <= dp_rst;
+        rst_tx_inf <= dp_rst;
         rst_tx_out <= dp_rst;
         rst_glue   <= dp_rst;     // 本模块内的 skid / 头寄存
     end
@@ -553,8 +555,12 @@ module roce_engine
 
     // 自测的写数据就是 u_rd_narrow 之后的 128 B 窄读拍（u_dma_test 里 write_valid = read_valid），
     // WR_DW=2048 时两拍拼一拍；请求边界取同拍的读 last（client_read_last 对所有读客户端共用，
-    // client_read_valid[3] 那一拍就是本拍的 last）。WR_DW=1024 时 u_wr_pack3 是纯连线。
-    roce_wr_pack #(.IN_W(1024), .OUT_W(WR_DW)) u_wr_pack3 (
+    // client_read_valid[3] 那一拍就是本拍的 last）。
+    // IN_SKID：输入先进一个 RING skid（{last, data} 一起存），拼拍与写口 3 的 valid / 数据只看本地寄存器，
+    // u_read_data_skid 出口到这里的长线变成寄存器到寄存器（原关键路径终点 Select_2329 / write_owner_oh）。
+    // 自测数据多 1 拍延迟、吞吐不变；dma_test 的读 ready（= 写 ready）变成 skid 的寄存器。skid 里压着的拍也在
+    // dma_test_busy 期间：busy 要等最后一个写完成才清，写完成又要等这些拍都被 u_dma 收走，所以下面的互斥不受影响。
+    roce_wr_pack #(.IN_W(1024), .OUT_W(WR_DW), .IN_SKID(1'b1)) u_wr_pack3 (
         .clk(core_clk), .rst(rst_glue),
         .s_valid(test_write_valid), .s_ready(test_write_ready),
         .s_data(test_write_data), .s_last(client_read_last),
@@ -1032,7 +1038,7 @@ module roce_engine
     wire [TX_SB_W-1:0] tx_frame_sb;        // 整帧边带 {egress_prio, vlan_en, PCP, VID}
 
     roce_tx #(.DW(RD_DW)) u_tx (
-        .clk(core_clk), .rst(rst_tx), .local_mac(local_mac), .local_ip(local_ip),
+        .clk(core_clk), .rst(rst_tx), .rst_inflight(rst_tx_inf), .local_mac(local_mac), .local_ip(local_ip),
         .tx_job_valid({requester_job_valid, slot0_resp | slot0_cnp}),
         .tx_job_ready({requester_job_ready, slot0_ready}),
         .tx_job(tx_jobs),

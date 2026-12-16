@@ -19,7 +19,9 @@ module roce_tx_out #(
     // B0143：mac 域拆拍 skid（u_split_skid）用 roce_skid 的 RING 实现（端口逐拍等价）。B0142 mac_clk 的 u_split_skid 自环
     // （-0.113～-0.119，545 条）：下游 roce_pfc_egress 按本 skid 队头优先级算的 hold → mac_ready → 1051 位 main_data 装载使能，
     // 末跳 0.886 ns。RING 下 mac_ready 只进读指针 / 占用位。0 = 原结构。
-    parameter bit SPLIT_RING = 1'b0
+    parameter bit SPLIT_RING = 1'b0,
+    // 入口一级 roce_skid（RING）+ staging FIFO 写口多一级（WR_PIPE）。0 = 原入口（frame_* 直接进 ICRC 与 staging）。
+    parameter bit IN_PIPE = 1'b1
 )(
     input  wire              clk,
     input  wire              rst,
@@ -52,18 +54,49 @@ module roce_tx_out #(
     // ICRC 流水级数：DW=2048 时 XOR 树输入翻倍，多一级（结果走 result FIFO，延迟不影响吞吐）。
     localparam int ICRC_PIPE  = (DW >= 2048) ? 5 : 4;
 
+    // ------------------------------------------------------------ 入口（IN_PIPE）
+    // core_clk 原有两组关键路径都在这里：
+    //   (1) u_tx|u_skip_align|out_data → u_staging_fifo 的 M20K 写数据：0 级逻辑，单段长走线
+    //       （staging 的 M20K 被读侧拉到离 out_data 很远的位置）；
+    //   (2) u_staging_fifo|s_ready_reg → u_tx|u_skip_align（can_advance）→ u_tx dma_read_ready → u_read_data_skid
+    //       的 skid_valid / main_data：s_ready_reg 摆在 FIFO 指针旁，到 skip_align 先走一段长线。
+    // 入口加一级 roce_skid（RING）：frame_ready = skid 的 sr（寄存器，只扇出到 skid 自身与上游 skip_align，可以贴着上游放），
+    // frame_valid 只进写指针 / 占用位，数据项装载使能只看本项占用位；ICRC 与 staging 都改吃 skid 出口（同一个流，逐拍握手）。
+    // staging FIFO 再开 WR_PIPE：skid 出口到 M20K 中间多一级不带使能的寄存器，长线分两段。
+    // 代价：入口到 staging 读侧多 2 拍固定延迟；吞吐不变（skid 满吞吐，staging 深度不变）。台子 test/sim/tx_out_inpipe。
+    localparam int IN_W = SB_W + 2*LBW + BEAT_BYTES + 1 + DW;
+    wire                  fi_valid, fi_ready, fi_last;
+    wire [DW-1:0]         fi_data;
+    wire [BEAT_BYTES-1:0] fi_keep;
+    wire [LBW-1:0]        fi_last_bytes, fi_last_beat_bytes;
+    wire [SB_W-1:0]       fi_sb;
+    if (IN_PIPE) begin : g_in_pipe
+        roce_skid #(.WIDTH(IN_W), .RING(1'b1)) u_in_skid (
+            .clk(clk), .rst(rst),
+            .s_valid(frame_valid), .s_ready(frame_ready),
+            .s_data({frame_sb, frame_last_bytes, frame_last_beat_bytes, frame_keep, frame_last, frame_data}),
+            .m_valid(fi_valid), .m_ready(fi_ready),
+            .m_data({fi_sb, fi_last_bytes, fi_last_beat_bytes, fi_keep, fi_last, fi_data})
+        );
+    end else begin : g_in_direct
+        assign fi_valid = frame_valid;
+        assign frame_ready = fi_ready;
+        assign {fi_sb, fi_last_bytes, fi_last_beat_bytes, fi_keep, fi_last, fi_data} =
+               {frame_sb, frame_last_bytes, frame_last_beat_bytes, frame_keep, frame_last, frame_data};
+    end
+
     // ------------------------------------------------------------ ICRC
-    wire frame_push = frame_valid && frame_ready;
+    wire frame_push = fi_valid && fi_ready;
     reg  frame_first;
     always @(posedge clk) begin
         if (rst)       frame_first <= 1'b1;
-        else if (frame_push) frame_first <= frame_last;
+        else if (frame_push) frame_first <= fi_last;
     end
     wire        icrc_valid;
     wire [31:0] icrc_value;
     roce_icrc #(.DW(DW), .N_PIPE(ICRC_PIPE)) u_icrc (
         .clk(clk), .rst(rst),
-        .in_valid(frame_push), .in_data(frame_data), .in_keep(frame_keep), .in_first(frame_first), .in_last(frame_last),
+        .in_valid(frame_push), .in_data(fi_data), .in_keep(fi_keep), .in_first(frame_first), .in_last(fi_last),
         .out_valid(icrc_valid), .out_icrc(icrc_value), .out_icrc_ok()
     );
 
@@ -73,17 +106,17 @@ module roce_tx_out #(
     wire [LBW-1:0] staging_last_bytes;
     wire [LBW-1:0] staging_last_beat_bytes;
     wire [SB_W-1:0] staging_sb;
-    // S_READY_REG=1：frame_ready 是寄存器输出。B0138 core_clk 第三组（+0.021 / +0.035，lv3-4）是本 FIFO 的
+    // S_READY_REG=1：s_axis_tready 是寄存器输出（IN_PIPE=1 时它是 fi_ready，frame_ready 换成入口 skid 的 sr）。core_clk 原有一组路径（lv3-4）是本 FIFO 的
     // s_rst_sync3_reg → s_axis_tready（与 full 比较同一级）→ roce_tx → u_read_data_skid main_data 使能；frame_push 也经它
     // 进 u_icrc（u_tx reduce_nor → u_icrc din_reg +0.040）。改后这两条都从寄存器起步。代价：FIFO 满→不满时 ready 晚 1 拍。
     axis_async_fifo #(
         .DEPTH(64 / PAIR), .DATA_WIDTH(DW), .KEEP_ENABLE(0), .LAST_ENABLE(1),
-        .USER_ENABLE(1), .USER_WIDTH(SB_W + 2*LBW + BEAT_BYTES), .S_READY_REG(1)
+        .USER_ENABLE(1), .USER_WIDTH(SB_W + 2*LBW + BEAT_BYTES), .S_READY_REG(1), .WR_PIPE(IN_PIPE)
     ) u_staging_fifo (
         .s_clk(clk), .s_rst(rst),
-        .s_axis_tdata(frame_data), .s_axis_tkeep('0), .s_axis_tvalid(frame_valid), .s_axis_tready(frame_ready),
-        .s_axis_tlast(frame_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
-        .s_axis_tuser({frame_sb, frame_last_bytes, frame_last_beat_bytes, frame_keep}),
+        .s_axis_tdata(fi_data), .s_axis_tkeep('0), .s_axis_tvalid(fi_valid), .s_axis_tready(fi_ready),
+        .s_axis_tlast(fi_last), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
+        .s_axis_tuser({fi_sb, fi_last_bytes, fi_last_beat_bytes, fi_keep}),
         .m_clk(clk), .m_rst(rst),
         .m_axis_tdata(staging_data), .m_axis_tkeep(), .m_axis_tvalid(staging_valid), .m_axis_tready(in_ready),
         .m_axis_tlast(staging_last), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser({staging_sb, staging_last_bytes, staging_last_beat_bytes, staging_keep}),
