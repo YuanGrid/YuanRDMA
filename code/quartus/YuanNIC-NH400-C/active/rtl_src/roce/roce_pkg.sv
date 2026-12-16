@@ -5,8 +5,10 @@
 package roce_pkg;
 
     // 资源规格
-    // QP_NUM 从 16 扩到 128。QPN_BASE 必须是 QP_NUM 的整数倍——roce_rx_parse 用 dest_qpn[QP_W-1:0]
-    // 当 qp_index，128 时 128 % 128 == 0 成立，QPN 128..255 映到 index 0..127。
+    // QP_NUM 从 16 扩到 128，QPN 128..255 映到 index 0..127。
+    // roce_rx_parse 改成 qp_index = dest_qpn − QPN_BASE（减法映射），QPN_BASE 不再要求是 QP_NUM 的整数倍，
+    // 扩到 8192 及以上时基址仍是 128，老内核（QPN = 128 + idx）配新镜像照常可用。剩下的前提只有一条：
+    // QPN_BASE 是 lane 数的整数倍（roce_rx_demux 在 mac_clk 上直接拿 QPN 低位分 lane，见 qpn_base_ok()）。
     localparam int QP_NUM      = 128;
     // QP 索引位宽（参数化，QP_NUM=16 时 QP_W=4，与原来逐位相同）。扩 QP 时只改 QP_NUM。
     localparam int QP_W        = (QP_NUM > 1) ? $clog2(QP_NUM) : 1;
@@ -50,7 +52,12 @@ package roce_pkg;
     //   8192 → 13 / 12（与扩池前写死的值逐位相同），131072 → 17 / 16。
     // 池必须是 2 的幂，roce_tbl 的 initial 里有 $fatal 兜底。
     localparam int MTT_NUM     = 131072;
-    localparam int QPN_BASE    = 128;   // 必须是 QP_NUM 的整数倍（见 8-9 行）
+    localparam int QPN_BASE    = 128;   // 减法映射后只要求是 lane 数的整数倍（见 QP_NUM 处与 qpn_base_ok()）
+    // 由 roce_tbl 的 initial 调用（package 里不能写 initial）：QPN 低 PKG_LANE_W 位必须等于 qp_index 的 lane 位，
+    // roce_rx_demux 用 QPN 低位分 lane、roce_rx_parse 用减法求 qp_index，两者只有在基址按 lane 数对齐时一致。
+    function automatic bit qpn_base_ok();
+        return (QPN_BASE % (1 << PKG_LANE_W)) == 0;
+    endfunction
 
     localparam logic [31:0] ID_MAGIC   = 32'h524f_4345;
     localparam logic [31:0] HW_VERSION = 32'h0001_0000;
@@ -75,7 +82,10 @@ package roce_pkg;
     //   [5] REG_DBG_RX_DROP 与计数器 DBG_RX_DROP 存在（收方向按类型丢 ACK / NAK 的调试开关）
     //   [7] REG_ADP[1] LB_NO_ADP 存在（本机目的 QP 是否走 ADP 短档的运行时开关）
     localparam logic [19:0] REG_CAPS2      = 20'h00024;
-    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF | 32'h0000_0010;   // [0][1][2][3][5][7] | [4] VLAN
+    // [8] QP16 = QPN 减法映射（qp_index = QPN − 128，基址不必按 QP 数对齐）、CQE dw1 qp_idx 在 [31:16]（16 位）、
+    //   访问错快照 qp 字段 {[223:216], [19:13]}、DCQCN A_STATUS_GRP（0x0B58）。驱动 / 工具据此按 REG_CAPS[7:0] 的 QP 数工作。
+    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF | 32'h0000_0010 | 32'h0000_0100;   // [0][1][2][3][5][7] | [4] VLAN | [8] QP16
+    // [9] MTT40 暂不置位（它改 MTT 存储与拒绝语义，要与驱动 / provider 配套升级）。
     // RW 请求方 ADP 自适应短超时（roce_req）。CAPS2[1] = 0 的镜像读这里回 0xdeadbeef；CAPS2[2] = 0 的镜像 [31:18] 读 0、写无效。
     // 复位值 0x03310A03 = 对端 CX7（fw 28.39.1002，ADP 默认 profile 0）实测行为+ LB_NO_ADP 开。
     //   [0]     EN        复位 1：开（对齐 CX7 roce_adp_retrans_en 默认 1）；0 = 只按 QP ack_timeout 超时（IBTA C9-141）

@@ -85,7 +85,7 @@ module roce_dcqcn #(
     localparam logic [19:0] A_INC_BYTES= 20'h00B20;   // RW rpg_byte_reset × 64 B（默认 32767 → 2 MB）
     localparam logic [19:0] A_MIN_RATE = 20'h00B24;   // RW rpg_min_rate Mb/s（默认 1）
     localparam logic [19:0] A_LINE     = 20'h00B28;   // RW 线速 Mb/s（默认 400000）
-    localparam logic [19:0] A_STATUS   = 20'h00B2C;   // RO [STATUS_W-1:0] 被限速（credit=0）的 QP；STATUS_W = min(QP_NUM, 32)
+    localparam logic [19:0] A_STATUS   = 20'h00B2C;   // RO 被限速（credit=0）的 QP，A_STATUS_GRP 选中的 32 个一组（QP_NUM < 32 时高位 0）
     localparam logic [19:0] A_QP       = 20'h00B30;   // RW 选择要读的 QP（0..QP_NUM-1）
     localparam logic [19:0] A_QP_RC    = 20'h00B34;   // RO 选中 QP 的 RC（Mb/s）
     localparam logic [19:0] A_QP_RT    = 20'h00B38;   // RO 选中 QP 的 RT
@@ -97,6 +97,9 @@ module roce_dcqcn #(
     localparam logic [19:0] A_INIT_ALPHA  = 20'h00B4C; // RW α 初值（默认 1023）；写入即重载全部 QP_NUM 个 QP
     localparam logic [19:0] A_G           = 20'h00B50; // RW g ×1024（默认 5，即 g=5/1024）
     localparam logic [19:0] A_MAX_HAI_F   = 20'h00B54; // RW HAI 步长上限倍数（默认 1）；HAI 步长 = min(hai×f, max)
+    // A_STATUS 的 32 个 QP 窗口选择。复位 0 = 报 QP 0..31，与改前逐位相同；
+    //   写 k 后 A_STATUS 报 QP 32k..32k+31（k ≥ 组数时夹回 0）。CAPS2[8] 告知有这个寄存器，老镜像读回 0xdeadbeef。
+    localparam logic [19:0] A_STATUS_GRP  = 20'h00B58; // RW [STATUS_GW-1:0] A_STATUS 的组号
     localparam logic [19:0] A_CNT      = 20'h00B80;   // 8 个全局计数器
     localparam logic [19:0] A_CLEAR    = 20'h00BFC;
 
@@ -131,6 +134,10 @@ module roce_dcqcn #(
     reg  [19:0] cfg_hai_eff;          // = cfg_hai × cfg_max_hai_f（写后一拍算好，数据通路不做乘法）
     reg         hai_eff_pending;      // 上一拍有 A_HAI / A_MAX_HAI_F 写入，本拍重算 cfg_hai_eff
     reg         reload_alpha;         // 写 INIT_ALPHA 的下一拍重载全部 QP_NUM 个 QP 的 α
+    // A_STATUS 窗口（32 个 QP 一组）
+    localparam int STATUS_GRPS = (QP_NUM + 31) / 32;
+    localparam int STATUS_GW   = (STATUS_GRPS > 1) ? $clog2(STATUS_GRPS) : 1;
+    reg  [STATUS_GW-1:0] cfg_status_grp;
 
     // CSR 写口先在本模块打一拍（2026-11-25）。
     // B0118（C 卡 250 MHz）core_clk 违例簇：u_csr|u_avm_reg|reg_din[*] → u_dcqcn|mult_0 / add_10，
@@ -185,6 +192,7 @@ module roce_dcqcn #(
             cfg_inc_us    <= 16'd300;
             cfg_inc_bytes <= 24'd2_097_088;   // 32767 × 64 B
             cfg_qp_sel    <= {QP_W{1'b0}};
+            cfg_status_grp <= '0;             // 复位报 QP 0..31（与改前相同）
             cfg_init_alpha <= 10'd1023;       // initial_alpha_value = 1.0
             cfg_g          <= 10'd5;          // dce_tcp_g = 1019 → 1024-1019 = 5（即 g=5/1024）
             cfg_max_hai_f  <= 8'd1;           // 步长即 hai_rate，与 B6433 行为逐位一致
@@ -209,6 +217,7 @@ module roce_dcqcn #(
                 // QP_NUM = 16（2 的幂）时本夹紧是恒等，行为与改动前逐位一致。
                 A_QP:        cfg_qp_sel   <= (32'(wr_dat[QP_W-1:0]) < 32'(QP_NUM)) ?
                                               wr_dat[QP_W-1:0] : {QP_W{1'b0}};
+                A_STATUS_GRP: cfg_status_grp <= (wr_dat < 32'(STATUS_GRPS)) ? STATUS_GW'(wr_dat) : '0;
                 A_INIT_ALPHA:begin
                     cfg_init_alpha <= wr_dat[9:0];
                     reload_alpha   <= 1'b1;   // 下一拍把 QP_NUM 个 QP 的 α 一起重载（见扫描写回块）
@@ -254,8 +263,6 @@ module roce_dcqcn #(
 
     // ================================================================ 每 QP 上下文
     localparam logic [31:0] CREDIT_CAP = 32'd268_435_456;  // 128 KB（1/2048 字节单位）
-    // A_STATUS 的位宽：QP_NUM 小于 32 时按 QP_NUM 报，否则只报前 32 个
-    localparam int STATUS_W = (QP_NUM < 32) ? QP_NUM : 32;
 
     reg  [19:0] qp_rc       [0:QP_NUM-1];
     reg  [19:0] qp_rt       [0:QP_NUM-1];
@@ -627,6 +634,9 @@ module roce_dcqcn #(
 
     // ================================================================ 读口
     wire [19:0] cnt_rel = reg_offset - A_CNT;
+    // A_STATUS 按组取 32 位。QP_NUM ≤ 32 时只有一组，与改前相同；组内不足 32 个的高位补 0。
+    wire [STATUS_GRPS*32-1:0] status_pad = {{(STATUS_GRPS*32-QP_NUM){1'b0}}, ~tx_rate_ready};
+    wire [31:0] status_word = status_pad[cfg_status_grp*32 +: 32];
     wire [QP_W-1:0] qsel = cfg_qp_sel;
     always @* begin
         reg_read_data = 32'hdeadbeef;
@@ -644,8 +654,9 @@ module roce_dcqcn #(
             A_INC_BYTES:reg_read_data = {8'd0, cfg_inc_bytes};
             A_MIN_RATE: reg_read_data = {12'd0, cfg_min_rate};
             A_LINE:     reg_read_data = {12'd0, cfg_line};
-            // A_STATUS 固定 32 位字：QP_NUM > 32 时只报前 32 个 QP 的限速状态（调试用，不影响限速）。
-            A_STATUS:   reg_read_data = {{(32-STATUS_W){1'b0}}, ~tx_rate_ready[STATUS_W-1:0]};
+            // A_STATUS 固定 32 位字：QP_NUM > 32 时报 A_STATUS_GRP 选中的那 32 个 QP（复位第 0 组，调试用，不影响限速）。
+            A_STATUS:   reg_read_data = status_word;
+            A_STATUS_GRP: reg_read_data = 32'(cfg_status_grp);
             // QP_W 随 QP_NUM 涨（128 → 7），填充位宽必须用 (32-QP_W) 而不是写死 28。
             // QP_NUM=16（QP_W=4）时与改动前逐位相同（32-4=28）。
             A_QP:       reg_read_data = {{(32-QP_W){1'b0}}, cfg_qp_sel};

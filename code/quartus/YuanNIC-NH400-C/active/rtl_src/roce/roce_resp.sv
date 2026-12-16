@@ -68,10 +68,15 @@ module roce_resp
     input  wire  [508:0]           qpc_rd_data,
     input  wire  [15:0]            qpc_rd_addr_q,
     input  wire                    qpc_rd_fresh,
-    input  wire  [511:0]           qpc_last_write, // 与 qp_state_change 同拍：触发它的那次 QPC 写入值
-    input  wire  [QP_NUM*3-1:0]    qp_state_i,     // QPC 的 [2:0] 单独引出，见 roce_tbl.sv
-    input  wire  [QP_NUM-1:0]      qp_state_change,
-    output wire  [QP_NUM-1:0]      qp_set_error,
+    input  wire  [511:0]           qpc_last_write, // 与 qp_state_change_valid 同拍：触发它的那次 QPC 写入值
+    // 本 lane 的 QP 状态向量（LANE_QPS 项，下标 = lane 局部索引；原来是 QP_NUM 位全局下标）
+    input  wire  [LANE_QPS*3-1:0]  qp_state_l,     // QPC 的 [2:0] 单独引出，见 roce_tbl.sv
+    // QP 状态变化事件（有效 + 全局下标；原 QP_NUM 位 one-hot），内部解码成本 lane one-hot qsc_l
+    input  wire                    qp_state_change_valid,
+    input  wire  [QP_W-1:0]        qp_state_change_qp,
+    // 两路置错事件（原两路 one-hot 按位或成 QP_NUM 位）：[0] 主状态机、[1] 输出状态机，下标是全局 QP 号
+    output wire  [1:0]             qp_set_error_valid,
+    output wire  [2*QP_W-1:0]      qp_set_error_qp,
     input  wire                    doorbell_rq_valid,
     input  wire  [31:0]            doorbell_data,
     // 表命令总线（用于 MPT 写作废页缓存）
@@ -150,6 +155,20 @@ module roce_resp
     // 本 lane 编号（截到 LANE_BITS 位，供 qp_owned 用）。LANE_ID 是 int 参数，
     // 直接当实参传进 qp_owned 会带 32 位宽度，这里先截好，比较只剩 2 位。
     localparam logic [PKG_LANE_W-1:0] LANE_IDX = PKG_LANE_W'(LANE_ID & ((1 << LANE_BITS) - 1));
+    // 访问错快照的 qp 字段 = {[223:216], [19:13]} 共 15 位（见 MAIN_TRANSLATE_WAIT）。
+    initial if (QP_W > 15) $fatal(1, "roce_resp: QP_W=%0d 超过访问错快照 qp 字段的 15 位", QP_W);
+    // 状态变化事件解码成本 lane one-hot（= 原 qp_state_change 的本 lane 切片；第 lq 项的全局下标是常量）。
+    wire [LANE_QPS-1:0] qsc_l;
+    genvar qsc_gen;
+    generate
+        for (qsc_gen = 0; qsc_gen < LANE_QPS; qsc_gen = qsc_gen + 1) begin : gen_qsc_l
+            assign qsc_l[qsc_gen] = qp_state_change_valid && (qp_state_change_qp == {QP_LW'(qsc_gen), LANE_IDX});
+        end
+    endgenerate
+    // MAIN_IDLE 按 rx_header.qp_index 装载 state。原来取 QP_NUM 位全局总线，非属主项恒 RESET；
+    //   非法 QPN 的帧（qp_valid = 0）进 lane 0 时下标可能不属本 lane，这里照样给 RESET，与原来逐位相同。
+    wire [2:0] rx_state_l = qp_owned(rx_header.qp_index, LANE_IDX) ?
+                            qp_state_l[rx_header.qp_index[QP_W-1:LANE_BITS]*3 +: 3] : QPS_RESET;
     // ------------------------------------------------------------ access error 快照（B6433）
     // B6432 上 server send_bw 约 50% 轮次报 remote access error：现有计数只有总数，看不到哪个 QP、
     // 哪一段游标、哪个 key/地址越界。这里在复位后**第一次** access error 时锁存上下文（sticky，不覆盖），
@@ -198,7 +217,7 @@ module roce_resp
         rst_d2 <= rst_d1;
         if (rst_d1 && !rst && !rst_d2)
             $fatal(1, "roce_resp: rst 只有 1 拍，rst_qa（逐 QP 数组复位晚 1 拍）的等价前提不成立");
-        if (rst_qa && !rst && (doorbell_rq_valid || (|qp_state_change)))
+        if (rst_qa && !rst && (doorbell_rq_valid || qp_state_change_valid))
             $fatal(1, "roce_resp: rst 撤销那一拍来了门铃 / QP 状态写，会被 rst_qa 的数组清零盖掉");
     end
     // synthesis translate_on
@@ -234,8 +253,10 @@ module roce_resp
     localparam int RDH_W  = 48;                  // {psn[23:0], npk[23:0]}
     reg  [RDH_AW-1:0] qp_rdh_wp  [LANE_QPS];
     reg  [RDH_AW:0]   qp_rdh_cnt [LANE_QPS];
-    // 置错总线保持 QP_NUM 位（roce_tbl 按全局索引收，roce_top 把 4 个 lane 或起来）
-    reg  [QP_NUM-1:0] qp_set_error_main;
+    // 置错事件（有效 + 全局下标）。原来是 QP_NUM 位 one-hot，每拍清零、只在一处按 qp_index 置一位，
+    //   所以「有效 + 下标」逐拍等价；roce_tbl 按下标判属主（非属主下标不理，与原 one-hot 的非属主位相同）。
+    reg               qp_set_error_main_v;
+    reg  [QP_W-1:0]   qp_set_error_main_qp;
 
     // 工作副本
     rx_hdr_t    header;
@@ -538,11 +559,10 @@ module roce_resp
             // QP 级复位：清该 QP 的槽位与发射下标，并翻代让在途返回作废（不动别的 QP 的账）
             // QP 重建保持：同时立起该 QP 的保持位——qp_context 这一刻还是旧 QPC，等下一个 MAIN_IDLE
             // 把新 QPC 装进来再放开（那一拍在 MAIN_IDLE/MAIN_LOAD 的装载分支里清）。
-            for (int qp = 0; qp < QP_NUM; qp++)
-                if (qp_owned(QP_W'(qp), LANE_IDX) && qp_state_change[qp] &&
-                    (qp_state_i[qp*3 +: 3] <= QPS_INIT)) begin
-                    qp_pf_idx[qp[QP_W-1:LANE_BITS]] <= 16'd0;
-                    qp_pf_gen[qp[QP_W-1:LANE_BITS]] <= ~qp_pf_gen[qp[QP_W-1:LANE_BITS]];
+            for (int lq = 0; lq < LANE_QPS; lq++)   // 只遍历本 lane（原按 QP_NUM 展开、qp_owned 折叠）
+                if (qsc_l[lq] && (qp_state_l[lq*3 +: 3] <= QPS_INIT)) begin
+                    qp_pf_idx[lq] <= 16'd0;
+                    qp_pf_gen[lq] <= ~qp_pf_gen[lq];
                     // 保持位在**主状态机那个 always 块**里置起/清掉（同一个寄存器只能有一个驱动块，
                     // Quartus 13264 多驱动；roce_req 的门铃/取指三兄弟踩过同一个坑）。
                 end
@@ -595,10 +615,9 @@ module roce_resp
         else begin
             if (pf_ret_write_d) pf_valid[pf_ret_slot_d] <= 1'b1;
             if (pf_hit)      pf_valid[pf_slot]    <= 1'b0;   // 消费清位（同拍有返回写则以返回为准）
-            for (int qp = 0; qp < QP_NUM; qp++)
-                if (qp_owned(QP_W'(qp), LANE_IDX) && qp_state_change[qp] &&
-                    (qp_state_i[qp*3 +: 3] <= QPS_INIT))
-                    pf_valid[qp[QP_W-1:LANE_BITS]*PF_SLOTS +: PF_SLOTS] <= '0;
+            for (int lq = 0; lq < LANE_QPS; lq++)   // 只遍历本 lane（原按 QP_NUM 展开、qp_owned 折叠）
+                if (qsc_l[lq] && (qp_state_l[lq*3 +: 3] <= QPS_INIT))
+                    pf_valid[lq*PF_SLOTS +: PF_SLOTS] <= '0;
             // 等待兜底的后半：超时重同步清该 QP 的槽位（放在循环之后，同一拍以重同步为准）
             if (pf_resync_q)
                 pf_valid[pf_resync_qp*PF_SLOTS +: PF_SLOTS] <= '0;
@@ -1014,7 +1033,7 @@ module roce_resp
             response_in_valid <= 1'b0;
             resp_pending      <= 1'b0;
         end
-        qp_set_error_main      <= '0;
+        qp_set_error_main_v    <= 1'b0;
         event_duplicate        <= 1'b0;
         event_sequence_error    <= 1'b0;
         event_tx_ack     <= 1'b0;
@@ -1039,27 +1058,25 @@ module roce_resp
             spage_next_valid <= 1'b0;
         end
         if (doorbell_rq_valid) qp_rq_producer[doorbell_data[QP_W-1:LANE_BITS]] <= doorbell_data[31:16];   // 门铃 [QP_W-1:0] = qp_idx
-        // qp_state_change 是全局 QP_NUM 位的 one-hot 脉冲（roce_tbl 按全局索引打），
-        // 非属主位恒为 0。循环按 QP_NUM 静态展开，qp 每一轮都是常量：属主轮的下标
-        // qp[QP_W-1:LANE_BITS] 折成常量，非属主轮被 qp_owned 整段折掉。
-        // 不用 (1<<qp) 变址移位，也不做 32 项动态选路。
-        for (int qp = 0; qp < QP_NUM; qp++)
-            if (qp_owned(QP_W'(qp), LANE_IDX) && qp_state_change[qp]) begin
-                if (qp_state_i[qp*3 +: 3] <= QPS_INIT) begin
-                    qp_rq_producer[qp[QP_W-1:LANE_BITS]] <= 16'd0;
-                    qp_rq_consumer[qp[QP_W-1:LANE_BITS]] <= 16'd0;
-                    qp_message_active[qp[QP_W-1:LANE_BITS]] <= 1'b0;
+        // 状态变化事件已在文件前部解码成本 lane one-hot qsc_l（原来按 QP_NUM 展开、qp_owned 折掉非属主轮），
+        // 这里只遍历本 lane 的 LANE_QPS 项，lq 每一轮是常量。不用 (1<<qp) 变址移位，也不做 32 项动态选路。
+        for (int lq = 0; lq < LANE_QPS; lq++)
+            if (qsc_l[lq]) begin
+                if (qp_state_l[lq*3 +: 3] <= QPS_INIT) begin
+                    qp_rq_producer[lq] <= 16'd0;
+                    qp_rq_consumer[lq] <= 16'd0;
+                    qp_message_active[lq] <= 1'b0;
                     // QP 重建保持：QP 重建后 qp_context 还是旧 QPC，先按住该 QP 的预取，等下一个
                     // MAIN_IDLE 把新 QPC 装进来再放开（那里清）。这是本寄存器唯一的驱动块。
-                    qp_pf_hold[qp[QP_W-1:LANE_BITS]] <= 1'b1;
+                    qp_pf_hold[lq] <= 1'b1;
                 end
-                qp_expected_psn[qp[QP_W-1:LANE_BITS]] <= qpc_rq_psn(qpc_last_write);   // 同拍的 QPC 写入值
-                qp_dup_act[qp[QP_W-1:LANE_BITS]] <= 1'b0;                           // q_end 随 ePSN 重装
-                qp_rdh_wp[qp[QP_W-1:LANE_BITS]]  <= '0;                             // READ 历史作废（ePSN 随 QPC 重装）
-                qp_rdh_cnt[qp[QP_W-1:LANE_BITS]] <= '0;
-                qp_msn[qp[QP_W-1:LANE_BITS]]  <= 24'd0;
-                qp_nak_sent[qp[QP_W-1:LANE_BITS]]  <= 1'b0;
-                qp_ack_counter[qp[QP_W-1:LANE_BITS]] <= 5'd0;
+                qp_expected_psn[lq] <= qpc_rq_psn(qpc_last_write);   // 同拍的 QPC 写入值
+                qp_dup_act[lq] <= 1'b0;                           // q_end 随 ePSN 重装
+                qp_rdh_wp[lq]  <= '0;                             // READ 历史作废（ePSN 随 QPC 重装）
+                qp_rdh_cnt[lq] <= '0;
+                qp_msn[lq]  <= 24'd0;
+                qp_nak_sent[lq]  <= 1'b0;
+                qp_ack_counter[lq] <= 5'd0;
                 // 页缓存作废：QP 状态变化意味着主机可能已注销/重注册 MR，
                 // 同一个 rkey 可能指向新的物理页，旧映射必须丢弃。
                 // 两个缓存项（第 0 页 / 下一页）共用 key 与 PD，必须一起作废。
@@ -1110,7 +1127,7 @@ module roce_resp
                         rx_header_ready <= 1'b1;
                         header       <= rx_header;
                         qp_index      <= rx_header.qp_index;
-                        qp_context    <= {qpc_rd_data, qp_state_i[rx_header.qp_index*3 +: 3]};
+                        qp_context    <= {qpc_rd_data, rx_state_l};   // 本 lane 向量 + 属主判定（见 rx_state_l）
                         // QP 重建保持：这一拍之后 qp_context 就是新 QPC 了，该 QP 的预取保持放开。
                         // （保持位只由本 lane 的属主轮置起，这里按 qp_index 的 lane 局部号清。）
                         qp_pf_hold[rx_header.qp_index[QP_W-1:LANE_BITS]] <= 1'b0;
@@ -1354,13 +1371,13 @@ module roce_resp
                            acc_err_cnt <= acc_err_cnt + 32'd1;
                            if (!acc_err_seen) begin
                                acc_err_seen <= 1'b1;
-                               dbg_access_shot <= {cursor_remaining, cursor_offset,
+                               // 布局与 QP 数无关。原来 [19:13] 放 QP_W'(qp_index)，QP_W 变大后其上所有字段
+                               // 跟着上移；现在 [19:13] 固定放 qp_index[6:0]，qp_index[14:7] 放进原来恒 0 的最高 8 位 [223:216]
+                               // （拼接本身 216 位）。完整下标 = {[223:216], [19:13]}，到 32768 个 QP。128 QP 时高 8 位仍是 0，逐位相同。
+                               dbg_access_shot <= {8'(qp_index >> 7), cursor_remaining, cursor_offset,
                                                  {translate_length_main, 3'd0, rq_consumer},
                                                  translate_address_main[31:0], translate_key_main, header.psn,
-                                                 // qp_index 从 4 位截断改成 QP_W 位（128 QP 下 7 位），
-                                                 // 去掉原来的 3'd0 填充正好补上 3 位，字宽仍是 32。
-                                                 // 字段位置随之变成 [19:13]，软件解码按这个位置取。
-                                                 {header.opcode, header.bad, header.qp_valid, 2'd0, QP_W'(qp_index),
+                                                 {header.opcode, header.bad, header.qp_valid, 2'd0, 7'(qp_index),
                                                   header.payload_length}};
                            end
                            /* 同上（UD 无 ACK/NAK 语义）：翻译失败只报 CQE，不回 NAK。 */
@@ -1507,7 +1524,7 @@ module roce_resp
                                 header.src_ip[23:16], header.src_ip[31:24]},       //  字节倒成网络序）
                                7'd0, header.has_deth, header.deth_src_qp,          // dw4[31:0]
                                (header.has_immediate ? header.immediate : 32'd0), cqe_length,
-                               8'd0, 8'(qp_index), cursor_wqe_index,          // dw1[23:16] qp_idx（ABI 8 位）
+                               16'(qp_index), cursor_wqe_index,               // dw1[31:16] qp_idx（16 位；QP < 256 时与 8 位 ABI 逐位相同）
                                1'b0, 11'd0, header.has_deth, 1'b0, 1'b1, header.has_immediate, cqe_status, cqe_opcode};
                 if (cqe_valid && cqe_ready) begin
                     cqe_valid <= 1'b0;
@@ -1565,7 +1582,7 @@ module roce_resp
             MAIN_DRAIN: if (payload_consumed || (rx_payload_valid && rx_payload_last)) begin
                          // UD 的错误不把 QP 打进 ERR：UD 没有重传，一个坏包不该毁掉整个 QP。
                          // 错误本身仍按路径报（长度不符 → LOCAL_LEN_ERR CQE；翻译失败 → LOC_PROT_ERR）。
-                         if (need_error && !is_ud_send) qp_set_error_main[qp_index] <= 1'b1;
+                         if (need_error && !is_ud_send) begin qp_set_error_main_v <= 1'b1; qp_set_error_main_qp <= qp_index; end
                          main_state <= MAIN_WRITE_BACK;
                          payload_drain <= 1'b0;
                      end
@@ -1624,8 +1641,10 @@ module roce_resp
     reg          out_first, out_last_chunk;
     reg  [12:0]  out_chunk_length;
     reg  [63:0]  out_physical_address0, out_physical_page1;
-    reg  [QP_NUM-1:0] qp_set_error_out;
-    assign qp_set_error = qp_set_error_main | qp_set_error_out;
+    reg               qp_set_error_out_v;     // 同主状态机那一路，见 qp_set_error_main_v
+    reg  [QP_W-1:0]   qp_set_error_out_qp;
+    assign qp_set_error_valid = {qp_set_error_out_v, qp_set_error_main_v};
+    assign qp_set_error_qp    = {qp_set_error_out_qp, qp_set_error_main_qp};
     // ---- 本机环回 READ 响应的环回信用
     // 为什么要挡：本机环回的 READ 响应流由应答方按 TX 速率生成，而落地（请求方写主机）慢得多，环回 FIFO 满则丢；
     //   请求方的环回准入（roce_req LB_ADMIT）只挡本机目的的**请求**派发，一个 READ 请求带出整条消息的响应，挡不住（B0138 板上环回 read 1 QP
@@ -1708,7 +1727,7 @@ module roce_resp
         tx_job.frame_length    <= tx_frame_length(opcode, payload_length);
     endtask
     always @(posedge clk) begin
-        qp_set_error_out   <= '0;
+        qp_set_error_out_v <= 1'b0;
         response_out_ready <= 1'b0;
         lb_out_ready       <= 1'b0;
         lback_out_ready    <= 1'b0;
@@ -1798,7 +1817,7 @@ module roce_resp
                             out_state    <= OUT_IDLE;
                             lb_out_ready <= out_is_lb;
                         end else if (translate_error) begin
-                            qp_set_error_out[entry.qp_index] <= 1'b1;
+                            begin qp_set_error_out_v <= 1'b1; qp_set_error_out_qp <= entry.qp_index; end
                             out_state <= OUT_NAK;
                         end else
                             out_state <= OUT_EMIT;

@@ -3,10 +3,16 @@
 // MPT（64）、MTT（8192，奇偶两个 bank，一次读出相邻两页）、CQC（16），
 // 由 CSR 表命令写入（格式见 yuanrdma_hw.h）；另提供 lkey/rkey 地址翻译服务（CLIENTS 个客户端，
 // 轮询仲裁，每拍可受理一个，固定 4 拍返回）。
-// QP 状态：主机写 QPC 时若 state 变化，qp_state_change[entry] 打一拍；硬件 qp_set_error[entry] 把状态置 ERR。
+// QP 状态：主机写 QPC 时若 state 变化，打一拍状态变化事件（有效 + 全局下标）；硬件置错事件把状态置 ERR。
 // 按 lane 缩容：RAM 与 qp_state/timeout/prio 寄存器阵列只存本 lane 的 LANE_QPS 项，索引用 lane 局部索引
-//   （= 全局 QP 索引去掉低 LANE_BITS 位）；对外引出的 one-hot/镜像总线**仍是 QP_NUM 位、全局下标**。
+//   （= 全局 QP 索引去掉低 LANE_BITS 位）。
 //   全表模式（LANE_ID < 0，单测台子）局部索引 = 全局索引，深度 = QP_NUM。
+// 对外不再有 QP_NUM 位宽的总线。
+//   - qp_state_o / qp_timeout_o / qp_prio_o 只引出本 lane 的 LCL_DEPTH 项（下标 = lane 局部索引；全表模式不变）；
+//   - qp_state_change（原 QP_NUM 位 one-hot）→ qp_state_change_valid + qp_state_change_qp（全局下标）；
+//   - qp_set_error（原各来源 one-hot 按位或成 QP_NUM 位）→ SE_PORTS 路「有效 + 全局下标」，本模块按下标判属主。
+//   一次表写只改一个 QP、每个置错来源每拍只置一个 QP，所以与 one-hot 逐拍等价。以后把这些每 QP 视图搬进 RAM 时，
+//   三个向量也去掉（8192 QP 时 qp_state_o 若仍是全局位宽就有 24,576 位）。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_tbl
@@ -21,7 +27,13 @@ module roce_tbl
     // 早先这里直接用了 package 里写死的 LANE_W=2，LANES 一旦变化就会静默错位。
     parameter int LANE_BITS = PKG_LANE_W,
     // 消费方读口数（每口一份 RAM 副本，同一写口）
-    parameter int QPC_RD_PORTS = 3
+    parameter int QPC_RD_PORTS = 3,
+    // 硬件置错事件的路数（roce_engine：0 = roce_req，1 = roce_resp 主状态机，2 = roce_resp 输出状态机）
+    parameter int SE_PORTS = 3,
+    // 哪几路置错要被「同拍的状态变化」挡掉（roce_req 处理某 QP 期间主机改了它的状态，
+    //   这次的置错作废）。原来这道挡在 roce_req 的 gen_global_out 里（qp_set_error[go] && !qp_state_change[go]），
+    //   搬到这里用本模块的状态变化寄存器逐项挡，逐拍相同、组合深度少一级。roce_resp 两路原来就不挡。
+    parameter logic [SE_PORTS-1:0] SE_QSC_MASK = 'b1
 )(
     input  wire                     clk,
     input  wire                     rst,
@@ -43,9 +55,12 @@ module roce_tbl
     //   u_req|fetch_round_robin[1]（扇出 829）出发、21 级逻辑、走线占 59%
     //   → u_resp|out_address → u_resp|out_psn，
     // 这段扫描就是它的开头。改成直接用 qp_state_o[qp]（3 bit mux）可去掉这一级。
-    output wire  [QP_NUM*3-1:0]     qp_state_o,
-    output reg   [QP_NUM-1:0]       qp_state_change,
-    input  wire  [QP_NUM-1:0]       qp_set_error,
+    // 只引出本 lane 的项（位宽表达式 = LCL_DEPTH × 3，LCL_DEPTH 在下面定义；端口里不能引用体内 localparam）。
+    output wire  [((LANE_ID >= 0) ? (QP_NUM >> LANE_BITS) : QP_NUM)*3-1:0] qp_state_o,
+    output reg                      qp_state_change_valid,
+    output reg   [QP_W-1:0]         qp_state_change_qp,     // 全局下标
+    input  wire  [SE_PORTS-1:0]     qp_set_error_valid,
+    input  wire  [SE_PORTS*QP_W-1:0] qp_set_error_qp,       // 全局下标；非属主的下标本模块不理（与原 one-hot 的非属主位一样）
     // QPC[511:3] 的观测读口（寄存读 1 拍）：只给单元台子 roce_tbl_mirror 直接看 RAM，
     // 引擎里不接（rd_en 接 0）。CSR 的 QPC 表读回走内部的 u_qpc_ram_csr，见下。
     input  wire                     qpc_rd_en,
@@ -61,8 +76,8 @@ module roce_tbl
     output wire  [QPC_RD_PORTS-1:0]     qpc_rdp_fresh,
     // 所有 QP 都要并行看到的小字段（寄存器阵列，与 QPC 同沿写入，时序与原组合读等价）：
     //   timeout 给 roce_req 的重传定时器，prio = dw14 vlan_en ? eth_prio : TOS[7:5] 给 PFC 准入（req 派发、engine 回包）。
-    output wire  [QP_NUM*5-1:0]     qp_timeout_o,
-    output wire  [QP_NUM*3-1:0]     qp_prio_o,
+    output wire  [((LANE_ID >= 0) ? (QP_NUM >> LANE_BITS) : QP_NUM)*5-1:0] qp_timeout_o,
+    output wire  [((LANE_ID >= 0) ? (QP_NUM >> LANE_BITS) : QP_NUM)*3-1:0] qp_prio_o,
     // 最近一次 QPC 写入的数据（寄存一拍，与 qp_state_change 同拍有效）。qp_state_change 只由表写
     //   产生且一次只有一个 QP，所以 req/resp 状态变化时装载的初始 PSN / 重试次数直接取这里，
     //   与原来「那一拍按 qp 组合读 qpc」逐位相同（qpc_store 与 qp_state_change 同沿更新）。
@@ -108,6 +123,10 @@ module roce_tbl
         // CQ_NUM 与 QPC dw0 的 scq/rcq 位段宽度必须一致。package 里不能写 initial，
         // 检查做成函数在那里定义、这里调用——改 CQ_NUM 忘了扩位段，elaboration 期就报错，
         // 而不是等到 CQ40 的 CQE 静默落进 CQ8（与 QP 扩到 128 时 QP68/QP4 撞号同型的事故）。
+        // 减法映射后 QPN_BASE 只要求按 lane 数对齐（roce_rx_demux 用 QPN 低位分 lane）。
+        if (!qpn_base_ok())
+            $fatal(1, "roce_tbl: QPN_BASE=%0d 不是 lane 数 %0d 的整数倍，rx_demux 分 lane 与 rx_parse 的 qp_index 会不一致",
+                   QPN_BASE, 1 << PKG_LANE_W);
         if (!cq_field_fits())
             $fatal(1, "roce_tbl: CQ_W=%0d 超过 QPC dw0 的 scq/rcq 位段宽度 %0d（改 CQ_NUM 必须同时扩位段与 ynrdma_qpc.dw0）",
                    CQ_W, CQ_FIELD_W);
@@ -123,7 +142,7 @@ module roce_tbl
     // QPC[511:3] 只存在 M20K 里（每个读口一份副本，见 gen_rdp / u_qpc_ram_csr），
     // 寄存器阵列 qpc_store 与它的 QP_NUM×512 组合读已删除。
     // 以下三个阵列只存本 lane 的 LCL_DEPTH 项，全部用局部索引；对外引出的 qp_state_o /
-    // qp_timeout_o / qp_prio_o 仍按 QP_NUM 位展开（见 gen_qpc）。
+    // qp_state_o / qp_timeout_o / qp_prio_o 只按本 lane 的 LCL_DEPTH 项展开（见 gen_qpc）。
     reg  [2:0]   qp_state_store    [LCL_DEPTH];
     reg  [4:0]   qp_timeout_store  [LCL_DEPTH];
     reg  [2:0]   qp_prio_store     [LCL_DEPTH];
@@ -136,23 +155,38 @@ module roce_tbl
     //   = 4 Mbit。M20K 是 512×40，一项 64 位要 2 块、65536 深要 128 行 → 每 bank 256 块，
     //   双 bank 512 块/实例；roce_tbl 每 lane 一份（4 lane）= 2048 块（原 128）。预算 13272 够。
     //   位宽用 localparam 派生（MTT_IDX_W / MTT_ADDR_W），别写死 12:0 / 11:0。
+    // MTT 每项存完整 64 位地址。MTT40（每项只存 PA[51:12]）暂不启用，
+    //   它带 CAPS2[9] 与新的拒绝语义，属于协议面变更，要与驱动 / provider 配套升级。
     (* ramstyle = "no_rw_check,m20k" *) reg [63:0] mtt_even_bank [MTT_NUM/2];
     (* ramstyle = "no_rw_check,m20k" *) reg [63:0] mtt_odd_bank [MTT_NUM/2];
 
+    // 只引出本 lane 的 LCL_DEPTH 项，下标就是 lane 局部索引（原来按 QP_NUM 全局下标展开、非属主项恒 RESET / 0）。
+    //   消费方（roce_req / roce_resp / roce_engine）原来也只按常量 (lq << LANE_BITS) | LANE_ID 取本 lane 的切片，
+    //   现在直接取 lq 那一项，逐位相同。按变量全局下标取的两处（req REQ_LOAD、resp MAIN_IDLE）在消费方补属主判定。
     genvar qp;
     generate
-        for (qp = 0; qp < QP_NUM; qp = qp + 1) begin : gen_qpc
-            // 输出总线按全局下标展开；属主判定与索引都是常量（qp >> LIDX_LSB 由综合常量折叠），
-            // 不产生变址移位。非属主项恒给 RESET/0——总线上每个 lane 只 Drive 自己的那 32 项。
-            if (LANE_ID < 0 || qp % (1 << LANE_BITS) == LANE_ID) begin : gen_owned
-                assign qp_state_o[qp*3 +: 3] = qp_state_store[qp >> LIDX_LSB];
-                assign qp_timeout_o[qp*5 +: 5] = qp_timeout_store[qp >> LIDX_LSB];
-                assign qp_prio_o[qp*3 +: 3]    = qp_prio_store[qp >> LIDX_LSB];
-            end else begin : gen_foreign
-                assign qp_state_o[qp*3 +: 3] = QPS_RESET;
-                assign qp_timeout_o[qp*5 +: 5] = 5'd0;
-                assign qp_prio_o[qp*3 +: 3]    = 3'd0;
+        for (qp = 0; qp < LCL_DEPTH; qp = qp + 1) begin : gen_qpc
+            assign qp_state_o[qp*3 +: 3]   = qp_state_store[qp];
+            assign qp_timeout_o[qp*5 +: 5] = qp_timeout_store[qp];
+            assign qp_prio_o[qp*3 +: 3]    = qp_prio_store[qp];
+        end
+    endgenerate
+
+    // 置错事件按本 lane 的项逐项解码。GQ = 第 lq 项的全局下标（常量）；事件下标与它全等才算命中，
+    //   属主判定因此包含在比较里（非属主下标永远不等），与原来「只理本 lane 持有的 one-hot 位」相同。
+    //   SE_QSC_MASK 的那几路再被同拍的状态变化挡掉（qsc_l 是 qp_state_change_valid / _qp 的本 lane one-hot 版，同一寄存器沿）。
+    reg  [LCL_DEPTH-1:0] qsc_l;            // 本 lane 第 lq 项本拍有状态变化（= 原 qp_state_change 的本 lane 切片）
+    wire [LCL_DEPTH-1:0] se_hit;
+    genvar sp;
+    generate
+        for (qp = 0; qp < LCL_DEPTH; qp = qp + 1) begin : gen_se
+            localparam int GQ = LANE_MODE ? ((qp << LANE_BITS) | (LANE_ID & ((1 << LANE_BITS) - 1))) : qp;
+            wire [SE_PORTS-1:0] hit_p;
+            for (sp = 0; sp < SE_PORTS; sp = sp + 1) begin : gen_p
+                assign hit_p[sp] = qp_set_error_valid[sp] && (qp_set_error_qp[sp*QP_W +: QP_W] == QP_W'(GQ)) &&
+                                   !(SE_QSC_MASK[sp] && qsc_l[qp]);
             end
+            assign se_hit[qp] = |hit_p;
         end
     endgenerate
 
@@ -191,7 +225,7 @@ module roce_tbl
     // 写口条件与下面 always 里 TBL_QPC 写分支完全一致（含 lane 归属与 mtt 忙时的互斥）。
     // lane 归属判定落在 command_index 的低 LANE_BITS 位——QPC 表命令的 index 是**表项号**
     //   （= qp_index，0..QP_NUM-1，驱动用 qp->qp_index 直接写，不含 QPN_BASE）。QPN_BASE 只作用于
-    //   线上 QPN（roce_rx_parse 判 dest_qpn ∈ [QPN_BASE, QPN_BASE+QP_NUM) 后取低 QP_W 位当表项号），
+    //   线上 QPN（roce_rx_parse 判 dest_qpn ∈ [QPN_BASE, QPN_BASE+QP_NUM) 后用 dest_qpn − QPN_BASE 当表项号），
     //   所以这里不需要、也不能拿 QPN_BASE 去比；index_valid_qpc 用 QP_NUM 判界也仍成立。
     wire qpc_ram_we = !rst && !mtt_write_busy && table_request && table_write_enable &&
                       table_select == TBL_QPC && index_valid_qpc &&
@@ -229,13 +263,15 @@ module roce_tbl
         end
 
     // CSR 的 QPC 表读回口（表读那一拍给地址，下一拍出数据）
-    // CSR 要能读**任意** QP，所以这一份保持全表深度（DEPTH=QP_NUM、IDX_LSB=0），不复用
-    //   lane 模式——roce_top 已经按 table_index[LANE_W-1:0] 选属主 lane 应答（roce_top:351），
-    //   让属主 lane 读自己的项即可，不需要每 lane 存全表。
+    // 改成本 lane 深（DEPTH = LCL_DEPTH、IDX_LSB = LIDX_LSB，与读口副本同一组参数）。
+    //   原来每 lane 一份 QP_NUM 深，但写口 qpc_ram_we 只写本 lane 持有的项，非属主项从来没写过；roce_top 又按
+    //   table_index[LANE_W-1:0] 只取属主 lane 的应答，所以本 lane 深与全表深读回逐位相同。
+    //   块数：128 QP 时两者都是 13 块 / lane（509 位决定 13 列，深度 ≤ 512 不加块）；8192 QP 时 4 lane 816 → 204 块。
+    //   全表模式（LANE_ID < 0，单测台子）LCL_DEPTH = QP_NUM、LIDX_LSB = 0，与改前相同。
     reg              qpc_read_pending;
     reg  [LIDX_W-1:0] qpc_read_index;
     wire [508:0]     qpc_csr_data;
-    roce_qpc_ram #(.DEPTH(QP_NUM), .IDX_LSB(0)) u_qpc_ram_csr (
+    roce_qpc_ram #(.DEPTH(LCL_DEPTH), .IDX_LSB(LIDX_LSB)) u_qpc_ram_csr (
         .clk(clk), .rst(rst),
         .wr_en(qpc_ram_we), .wr_addr(16'(command_index)), .wr_data(table_write_data[511:3]),
         .rd_en(table_request && table_select == TBL_QPC), .rd_addr(16'(command_index)),
@@ -245,19 +281,19 @@ module roce_tbl
     integer entry;
     always @(posedge clk) begin
         table_ack  <= 1'b0;
-        qp_state_change   <= '0;
+        qp_state_change_valid <= 1'b0;     // 事件每拍清（_qp 保持上次值，消费方只在 valid 时看）
+        qsc_l      <= '0;
         cq_reset   <= '0;
         mtt_write_even <= 1'b0;
         mtt_write_odd <= 1'b0;
         // 硬件把 QP 置错（主机同拍写该 QP 时以主机为准）
-        // entry 是整个 QP_NUM 的全局下标（循环展开成常量），只有本 lane 拥有的项才写进缩容后的
-        //   阵列——否则非属主 lane 会把 entry>>LANE_BITS 写到别人的槽上。entry >> LIDX_LSB 与
-        //   entry % (1<<LANE_BITS) 也是常量，不产生变址移位。
-        for (entry = 0; entry < QP_NUM; entry = entry + 1)
-            if ((LANE_ID < 0 || entry % (1 << LANE_BITS) == LANE_ID) && qp_set_error[entry] &&
+        // entry 是本 lane 的局部下标（循环展开成常量），se_hit 已含属主判定（见 gen_se）。
+        //   主机写的挡法照旧只比局部下标（command_local），与改前「command_local == entry >> LIDX_LSB」逐位相同。
+        for (entry = 0; entry < LCL_DEPTH; entry = entry + 1)
+            if (se_hit[entry] &&
                 !(table_request && table_write_enable && table_select == TBL_QPC && index_valid_qpc &&
-                  command_local == LIDX_W'(entry >> LIDX_LSB)))
-                qp_state_store[entry >> LIDX_LSB] <= QPS_ERR;
+                  command_local == LIDX_W'(entry)))
+                qp_state_store[entry] <= QPS_ERR;
 
         // QPC 表读回的第二拍：u_qpc_ram_csr 的数据已出，补上 state 后应答
         qpc_read_pending <= 1'b0;
@@ -289,11 +325,15 @@ module roce_tbl
             case (table_select)
                 TBL_QPC: if (!index_valid_qpc) table_error <= 1'b1;
                          else if (table_write_enable) begin
-                             // store 是 lane 局部索引；qp_state_change 是 QP_NUM 位 one-hot 总线，
-                             // 仍用**全局**下标写位。
+                             // store 是 lane 局部索引；状态变化事件带**全局**下标（消费方按它判本 lane 的项），
+                             // qsc_l 是同一事件的本 lane one-hot（只给本模块的置错挡法用）。
                              if (LANE_ID < 0 || command_index[LANE_BITS-1:0] == LANE_BITS'(LANE_ID)) begin
                              qp_state_store[command_local]   <= table_write_data[2:0];
-                             if (qp_state_store[command_local] != table_write_data[2:0]) qp_state_change[command_index[QP_W-1:0]] <= 1'b1;
+                             if (qp_state_store[command_local] != table_write_data[2:0]) begin
+                                 qp_state_change_valid <= 1'b1;
+                                 qp_state_change_qp    <= command_index[QP_W-1:0];
+                                 qsc_l[command_local]  <= 1'b1;
+                             end
                              end
                          end else begin
                              // 高位在 M20K 里，寄存读要多一拍——这一拍不应答，下一拍再带数据应答
@@ -481,7 +521,7 @@ module roce_tbl
     reg           stage3_valid, stage3_ok, stage3_index_odd;
     reg  [CLIENT_W-1:0] stage3_client;
     reg  [11:0]   stage3_va_page_offset;
-    reg  [63:0]   even_bank_data, odd_bank_data;
+    reg  [63:0] even_bank_data, odd_bank_data;
     always @(posedge clk) begin
         stage3_valid     <= stage2b_valid;
         stage3_client     <= stage2b_client;

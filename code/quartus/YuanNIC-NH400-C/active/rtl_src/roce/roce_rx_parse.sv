@@ -116,8 +116,10 @@ module roce_rx_parse
         next_header.becn      = byte_bth_fecn[6];
         next_header.ecn_congestion        = (byte_tos[1:0] == 2'b11);
         next_header.dest_qpn      = dest_qpn;
-        // QPN_BASE 是 QP_NUM 的整数倍时，取低 QP_W 位就等于 dest_qpn-QPN_BASE（扩 QP 时保持这个前提）
-        next_header.qp_index    = dest_qpn[QP_W-1:0];
+        // 减法映射 qp_index = dest_qpn − QPN_BASE，基址不必是 QP_NUM 的整数倍（扩到 8192 及以上时仍是 128）。
+        // 只在 qp_valid（dest_qpn ∈ [QPN_BASE, QPN_BASE + QP_NUM)）时有意义。QPN_BASE = 128、QP_NUM = 128 时差的低 7 位
+        // 就是 dest_qpn[6:0]（减 128 只动第 7 位以上），综合后是纯连线，与改前逐位相同。
+        next_header.qp_index    = QP_W'(dest_qpn - 24'(QPN_BASE));
         next_header.qp_valid     = (dest_qpn >= 24'(QPN_BASE)) && (dest_qpn < 24'(QPN_BASE + QP_NUM));
         next_header.psn       = read_be24(51);
         next_header.has_reth  = opcode_has_reth;

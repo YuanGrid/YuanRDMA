@@ -108,13 +108,15 @@ module roce_engine
     output wire                   event_cnp_handled,     // 收到并接受的 CNP（本 QP 处于 RTS）
     output wire                   event_cnp_ignored,     // 收到但丢弃的 CNP（QP 非法 / 非 RTS）
     // DCQCN：每 QP 的 CNP / 准入事件，全部送给 roce_top 的全局上下文表。
-    // 用 one-hot 而不是「索引 + valid」：roce_top 要把 4 个 lane 的同名事件或起来，
-    // one-hot 直接或即可，不用对 4 个索引做比较。
-    output wire  [QP_NUM-1:0]     event_rx_cnp_qp,     // 收到 CNP 的 QP（one-hot）
-    output wire  [QP_NUM-1:0]     event_tx_admit_qp,   // 被准入发包的 QP（one-hot）
+    // 原来是 QP_NUM 位 one-hot（roce_top 把 4 个 lane 直接或起来），改成「有效 + 全局下标」，
+    //   roce_top 按 lane 解码回 DCQCN 的输入，逐拍相同。每个 lane 每拍最多一个 CNP、一个准入，所以下标表达无损。
+    output wire                   event_rx_cnp_valid,  // = event_cnp_handled
+    output wire  [QP_W-1:0]       event_rx_cnp_qp,     // 收到 CNP 的 QP（全局下标）
+    output wire                   event_tx_admit_valid,
+    output wire  [QP_W-1:0]       event_tx_admit_qp,   // 被准入发包的 QP（全局下标）
     output wire  [12:0]           event_tx_admit_length,
-    // 全局速率准入（roce_dcqcn 输出，broadcast 到所有 lane；每位对应全局 QP 索引）
-    input  wire  [QP_NUM-1:0]     tx_rate_ready,
+    // 速率准入（roce_dcqcn 输出）。；只给本 lane 的 LANE_QPS 位（下标 = lane 局部索引，roce_top 按常量切片）
+    input  wire  [LANE_QPS-1:0]   tx_rate_ready_l,
     // RX（头/payload 数据广播，valid 由 roce_rx_qpn_split 只对本 lane 拉高）
     input  wire                   rx_header_valid,
     output wire                   rx_header_ready,
@@ -230,11 +232,17 @@ module roce_engine
     wire [3*16-1:0]       qpc_rdp_addr, qpc_rdp_addr_q;
     wire [3*509-1:0]      qpc_rdp_data;
     wire [2:0]            qpc_rdp_fresh;
-    wire [QP_NUM*5-1:0]   qp_timeout_flat;
-    wire [QP_NUM*3-1:0]   qp_prio_flat;
+    // 每 QP 视图只有本 lane 的 LANE_QPS 项（下标 = lane 局部索引）；状态变化 / 置错是「有效 + 全局下标」事件。
+    wire [LANE_QPS*5-1:0] qp_timeout_l;
+    wire [LANE_QPS*3-1:0] qp_prio_l;
     wire [511:0]          qpc_last_write;
-    wire [QP_NUM*3-1:0]   qp_state_flat;
-    wire [QP_NUM-1:0]     qp_state_change, qp_set_error, qp_set_error_requester, qp_set_error_responder;
+    wire [LANE_QPS*3-1:0] qp_state_l;
+    wire                  qp_state_change_valid;
+    wire [QP_W-1:0]       qp_state_change_qp;
+    wire                  req_set_error_valid;           // roce_req 置错
+    wire [QP_W-1:0]       req_set_error_qp;
+    wire [1:0]            resp_set_error_valid;          // roce_resp 置错：[0] 主状态机、[1] 输出状态机
+    wire [2*QP_W-1:0]     resp_set_error_qp;
     cqc_t                 cqc [CQ_NUM];
     wire [2:0]            translate_valid, translate_ready, translate_response;
     wire [95:0]           translate_key;
@@ -244,7 +252,6 @@ module roce_engine
     wire [47:0]           translate_protection_domain;
     wire [63:0]           translate_physical_address0, translate_physical_page1;
     wire                  translate_error;
-    assign qp_set_error = qp_set_error_requester | qp_set_error_responder;
     genvar ci;
     generate
         for (ci = 0; ci < CQ_NUM; ci = ci + 1) begin : gen_cqc
@@ -252,18 +259,21 @@ module roce_engine
         end
     endgenerate
 
-    roce_tbl #(.CLIENTS(3), .LANE_ID(LANE_ID), .LANE_BITS(LANE_W)) u_tbl (
+    // 置错事件三路 = {resp 输出状态机, resp 主状态机, req}；只有 req 那路（[0]）被同拍的状态变化挡（SE_QSC_MASK）。
+    roce_tbl #(.CLIENTS(3), .LANE_ID(LANE_ID), .LANE_BITS(LANE_W), .SE_PORTS(3), .SE_QSC_MASK(3'b001)) u_tbl (
         .clk(core_clk), .rst(rst_tbl),
         .table_request(table_request), .table_write_enable(table_write_enable),
         .table_select(table_select), .table_index(table_index),
         .table_write_data(table_write_data), .table_ack(table_ack),
         .table_error(table_error), .table_read_data(table_read_data),
-        .qp_state_o(qp_state_flat), .qp_state_change(qp_state_change),
+        .qp_state_o(qp_state_l),
+        .qp_state_change_valid(qp_state_change_valid), .qp_state_change_qp(qp_state_change_qp),
         .qpc_rd_en(1'b0), .qpc_rd_addr(16'd0), .qpc_rd_data(), .qpc_rd_valid(),
         .qpc_rdp_addr(qpc_rdp_addr), .qpc_rdp_data(qpc_rdp_data),
         .qpc_rdp_addr_q(qpc_rdp_addr_q), .qpc_rdp_fresh(qpc_rdp_fresh),
-        .qp_timeout_o(qp_timeout_flat), .qp_prio_o(qp_prio_flat), .qpc_last_write(qpc_last_write),
-        .qp_set_error(qp_set_error), .cqc(cqc), .cq_reset(cq_reset),
+        .qp_timeout_o(qp_timeout_l), .qp_prio_o(qp_prio_l), .qpc_last_write(qpc_last_write),
+        .qp_set_error_valid({resp_set_error_valid, req_set_error_valid}),
+        .qp_set_error_qp({resp_set_error_qp, req_set_error_qp}), .cqc(cqc), .cq_reset(cq_reset),
         .translate_valid(translate_valid), .translate_ready(translate_ready),
         .translate_key(translate_key), .translate_virtual_address(translate_virtual_address),
         .translate_length(translate_length), .translate_access(translate_access),
@@ -670,8 +680,9 @@ module roce_engine
         .local_mac(local_mac), .lb_xoff(lb_xoff),      // 本机环回 READ 响应的环回信用
         .qpc_rd_addr(qpc_rdp_addr[2*16 +: 16]), .qpc_rd_data(qpc_rdp_data[2*509 +: 509]),
         .qpc_rd_addr_q(qpc_rdp_addr_q[2*16 +: 16]), .qpc_rd_fresh(qpc_rdp_fresh[2]),
-        .qpc_last_write(qpc_last_write), .qp_state_i(qp_state_flat),
-        .qp_state_change(qp_state_change), .qp_set_error(qp_set_error_responder),
+        .qpc_last_write(qpc_last_write), .qp_state_l(qp_state_l),
+        .qp_state_change_valid(qp_state_change_valid), .qp_state_change_qp(qp_state_change_qp),
+        .qp_set_error_valid(resp_set_error_valid), .qp_set_error_qp(resp_set_error_qp),
         .doorbell_rq_valid(lane_doorbell_rq), .doorbell_data(doorbell_data),
         .table_request(table_request), .table_write_enable(table_write_enable),
         .table_select(table_select),
@@ -787,12 +798,13 @@ module roce_engine
         .qpc_rd0_addr_q(qpc_rdp_addr_q[0 +: 16]), .qpc_rd0_fresh(qpc_rdp_fresh[0]),
         .qpc_rd1_addr(qpc_rdp_addr[16 +: 16]), .qpc_rd1_data(qpc_rdp_data[509 +: 509]),
         .qpc_rd1_addr_q(qpc_rdp_addr_q[16 +: 16]), .qpc_rd1_fresh(qpc_rdp_fresh[1]),
-        .qp_timeout_i(qp_timeout_flat), .qp_prio_i(qp_prio_flat), .qpc_last_write(qpc_last_write),
-        .debug_qp_context_low(debug_qp_context_low), .qp_state_i(qp_state_flat),
-        .qp_state_change(qp_state_change), .qp_set_error(qp_set_error_requester),
+        .qp_timeout_l(qp_timeout_l), .qp_prio_l(qp_prio_l), .qpc_last_write(qpc_last_write),
+        .debug_qp_context_low(debug_qp_context_low), .qp_state_l(qp_state_l),
+        .qp_state_change_valid(qp_state_change_valid), .qp_state_change_qp(qp_state_change_qp),
+        .qp_set_error_valid(req_set_error_valid), .qp_set_error_qp(req_set_error_qp),
         .doorbell_sq_valid(lane_doorbell_sq), .doorbell_data(doorbell_data),
         .rx_pfc(rx_pfc), .pfc_gate_enable(pfc_gate_enable),
-        .tx_rate_ready(tx_rate_ready),
+        .tx_rate_ready_l(tx_rate_ready_l),
         .rx_header_valid(req_header_valid), .rx_header_ready(req_header_ready),
         .rx_header(req_header),
         .rx_payload_valid(route_payload_valid[1]), .rx_payload_ready(route_payload_ready[1]),
@@ -857,8 +869,9 @@ module roce_engine
     );
 
     wire event_cnp_handled_lane;
-    wire [QP_NUM-1:0] event_rx_cnp_qp_lane;
+    wire [QP_W-1:0]   event_rx_cnp_qp_lane;
     assign event_cnp_handled  = event_cnp_handled_lane;
+    assign event_rx_cnp_valid = event_cnp_handled_lane;     // roce_req 的 event_rx_cnp 与 CNP 下标同拍
     assign event_rx_cnp_qp    = event_rx_cnp_qp_lane;
     assign event_cnp_ignored = 1'b0;      // roce_req 目前把「QP 非法 / 非 RTS」的 CNP 直接 DRAIN，
                                           // 与其它坏包一样不计；要分开统计需要在 u_req 里再加一个脉冲。
@@ -998,17 +1011,13 @@ module roce_engine
     genvar lq;
     generate
         for (lq = 0; lq < LANE_QPS; lq = lq + 1) begin : gen_resp_pfc_blk
-            // GQ 是 generate 常量 → qp_prio_flat 的切片静态，无变址移位；
-            // rx_pfc 是 9 位（[8]=802.3x，[7:0]=每优先级），下标只能是这 3 位。
-            // **必须掩掉高位**：LANE_ID 是 int 类型形参（没有 0..3 的类型约束），
-            // PKG_LANE_W'(LANE_ID) 只是显式位宽转换、不截断，LANE_ID 若被传成 4 就会
-            // 让 GQ 取到 128 以上 → qp_prio_flat[509:506] 越界（roce_top 层面 lint 报 2 条 SELRANGE）。
-            localparam int GQ = (lq << LANE_BITS) | (LANE_ID & ((1 << LANE_BITS) - 1));
+            // rx_pfc 是 9 位（[8]=802.3x，[7:0]=每优先级），下标只能是 prio 这 3 位。
+            // qp_prio_l 只有本 lane 的项、下标就是 lq（原来按全局常量下标 GQ 取 qp_prio_flat 的切片，逐位相同）。
             always @(posedge core_clk) begin
                 if (rst_glue) resp_pfc_blocked_q[lq] <= 1'b0;
                 else
                     resp_pfc_blocked_q[lq] <= pfc_gate_enable && resp_gate &&
-                                              (rx_pfc[8] || rx_pfc[qp_prio_flat[GQ*3 +: 3]]);
+                                              (rx_pfc[8] || rx_pfc[qp_prio_l[lq*3 +: 3]]);
             end
         end
     endgenerate
@@ -1052,21 +1061,13 @@ module roce_engine
         .debug_state(tx_debug_state)
     );
 
-    // 准入事件：roce_tx 给的是「索引 + 长度」，这里转成 one-hot 送给 roce_top。
-    // 不用 QP_NUM'(1) << idx —— 128 位变址移位是 7 级 LUT。改成 generate 展开的常量比较，
-    // 每位只有「索引相等」一级 + 与 lane_tx_admit 相与，扇出最坏是那位比较器而不是整条移位链。
+    // 准入事件：roce_tx 给的是「索引 + 长度」。；直接把「有效 + 下标」送给 roce_top（原来在这里展开成 QP_NUM 位 one-hot，
+    //   roce_top 再编码回下标），逐拍相同。
     wire                lane_tx_admit;
     wire [QP_W-1:0]     lane_tx_admit_qp_idx;
-    // (lane_tx_admit_qp_idx 只给 one-hot 转换用)
     wire [12:0]         lane_tx_admit_len;
-    wire [QP_NUM-1:0]   lane_tx_admit_qp_vec;
-    genvar gi;
-    generate
-        for (gi = 0; gi < QP_NUM; gi = gi + 1) begin : gen_admit_onehot
-            assign lane_tx_admit_qp_vec[gi] = lane_tx_admit && (lane_tx_admit_qp_idx == QP_W'(gi));
-        end
-    endgenerate
-    assign event_tx_admit_qp     = lane_tx_admit_qp_vec;
+    assign event_tx_admit_valid  = lane_tx_admit;
+    assign event_tx_admit_qp     = lane_tx_admit_qp_idx;
     assign event_tx_admit_length = lane_tx_admit_len;
 
     wire          egress_valid, egress_ready, egress_last;

@@ -703,12 +703,18 @@ module roce_top
     localparam int NEV          = 23;
     localparam int EVENT_MERGE_NUM = 16;
     wire [NEV-1:0][LANES-1:0] lane_event;
-    wire [LANES*QP_NUM-1:0]   lane_rx_cnp_qp;       // 每个 lane 收到 CNP 的 QP（one-hot）
-    wire [LANES*QP_NUM-1:0]   lane_tx_admit_qp;     // 每个 lane 准入发包的 QP（one-hot）
+    // 每 lane 的 CNP / 准入事件是「有效 + 全局下标」（原来各是 QP_NUM 位 one-hot），下面解码给 DCQCN。
+    wire [LANES-1:0]          lane_rx_cnp_valid;
+    wire [LANES*QP_W-1:0]     lane_rx_cnp_qp;       // 每个 lane 收到 CNP 的 QP
+    wire [LANES-1:0]          lane_tx_admit_valid;
+    wire [LANES*QP_W-1:0]     lane_tx_admit_qp;     // 每个 lane 准入发包的 QP
     wire [LANES*13-1:0]       lane_tx_admit_len;    // 准入事件的 payload 字节
     // DCQCN 的每 QP 速率闸门：由下面的 u_dcqcn 驱动，broadcast 给每个 lane 的 roce_req。
     // 声明放在 generate 之前，避免依赖「模块内声明可后置」这一点。
     wire [QP_NUM-1:0]         tx_rate_ready;
+    // 每个 lane 只拿自己持有的 LANE_QPS 位（局部下标 lq ↔ 全局 (lq << LANE_W) | lane，常量切片、纯连线）。
+    //   原来整条 QP_NUM 位广播给每个 lane，lane 内也只按常量取本 lane 的位。以后改成出队时读 DCQCN 信用，届时整条去掉。
+    wire [LANES*LANE_QPS-1:0] lane_tx_rate_ready;
     // 本机环回准入：u_loopback（下方）的 FIFO 过 XOFF 水位，已在 u_loopback 里两级同步到 core 域，广播给每个 lane 的 roce_req。
     wire                      lb_xoff_core;
 
@@ -746,10 +752,12 @@ module roce_top
                 .event_cnp_sent(lane_event[EV_CNP_SENT][lane]),
                 .event_cnp_handled(lane_event[EV_CNP_HANDLED][lane]),
                 .event_cnp_ignored(lane_event[EV_CNP_IGNORED][lane]),
-                .event_rx_cnp_qp(lane_rx_cnp_qp[lane*QP_NUM +: QP_NUM]),
-                .event_tx_admit_qp(lane_tx_admit_qp[lane*QP_NUM +: QP_NUM]),
+                .event_rx_cnp_valid(lane_rx_cnp_valid[lane]),
+                .event_rx_cnp_qp(lane_rx_cnp_qp[lane*QP_W +: QP_W]),
+                .event_tx_admit_valid(lane_tx_admit_valid[lane]),
+                .event_tx_admit_qp(lane_tx_admit_qp[lane*QP_W +: QP_W]),
                 .event_tx_admit_length(lane_tx_admit_len[lane*13 +: 13]),
-                .tx_rate_ready(tx_rate_ready),
+                .tx_rate_ready_l(lane_tx_rate_ready[lane*LANE_QPS +: LANE_QPS]),
                 .local_mac(local_mac), .local_ip(local_ip),
                 .table_request(table_request), .table_write_enable(table_write_enable),
                 .table_select(table_select), .table_index(table_index), .table_write_data(table_write_data),
@@ -1236,26 +1244,26 @@ module roce_top
     genvar dq;
     generate
         for (dq = 0; dq < DCQCN_QP_NUM; dq = dq + 1) begin : gen_dcqcn_or
-            // lane_rx_cnp_qp 是 LANES*QP_NUM 位（引擎输出，不能改），但每个 lane 的 one-hot 都是
-            // **全局** QP 索引，所以把各 lane 的同一全局索引 q 或起来就够。
-            // DCQCN_QP_NUM = QP_NUM = 128，所以这里覆盖全部 128 个 QP。
+            // 各 lane 的 CNP 事件是「有效 + 全局下标」，这里逐 QP 解码再或起来，等于原来把 4 个 lane 的
+            // one-hot 同一位或起来（每个 lane 每拍最多一个 CNP）。dq 是常量，每位是 4 个「7 位等值 + 有效」的或。
             reg [LANES-1:0] cnp_bits;
             always @* begin
                 for (int l = 0; l < LANES; l = l + 1)
-                    cnp_bits[l] = lane_rx_cnp_qp[l*QP_NUM + dq];
+                    cnp_bits[l] = lane_rx_cnp_valid[l] && (lane_rx_cnp_qp[l*QP_W +: QP_W] == QP_W'(dq));
             end
             assign lane_rx_cnp_or[dq] = |cnp_bits;
         end
     endgenerate
     // 准入长度与 QP：同一拍最多一个 lane 有准入事件（每个 lane 的 roce_tx 每拍最多出一个包），
     // 多 lane 同拍撞上时按 lane 0 优先——只影响升速的字节计数，量级可忽略。
-    // DCQCN_QP_NUM = QP_NUM = 128，全部 QP 的准入事件都送进 DCQCN 计字节升速。
+    // 原来对 one-hot 做「从高 lane 往低 lane、每 lane 遍历 QP」的优先编码，结果 = 有事件的最低 lane 的下标；
+    //   现在直接按 lane 从高到低取下标，同一结果。下标 ≥ DCQCN_QP_NUM 的事件（只在 DCQCN_QP_NUM < QP_NUM 时可能）照旧不算。
     reg  [DCQCN_QP_W-1:0] cnp_qp_q;  // 本拍收到 CNP 的 QP 索引（与 lane_rx_cnp_or 同拍）
     always @* begin
         cnp_qp_q = {DCQCN_QP_W{1'b0}};
         for (int l = LANES - 1; l >= 0; l = l - 1)
-            for (int q = 0; q < DCQCN_QP_NUM; q = q + 1)
-                if (lane_rx_cnp_qp[l*QP_NUM + q]) cnp_qp_q = DCQCN_QP_W'(q);
+            if (lane_rx_cnp_valid[l] && (32'(lane_rx_cnp_qp[l*QP_W +: QP_W]) < 32'(DCQCN_QP_NUM)))
+                cnp_qp_q = DCQCN_QP_W'(lane_rx_cnp_qp[l*QP_W +: QP_W]);
     end
 
     reg  [12:0] admit_len_q;
@@ -1266,12 +1274,11 @@ module roce_top
         admit_qp_q  = {DCQCN_QP_W{1'b0}};
         admit_any   = 1'b0;
         for (int l = LANES - 1; l >= 0; l = l - 1)
-            for (int q = 0; q < DCQCN_QP_NUM; q = q + 1)
-                if (lane_tx_admit_qp[l*QP_NUM + q]) begin
-                    admit_any   = 1'b1;
-                    admit_qp_q  = DCQCN_QP_W'(q);
-                    admit_len_q = lane_tx_admit_len[l*13 +: 13];
-                end
+            if (lane_tx_admit_valid[l] && (32'(lane_tx_admit_qp[l*QP_W +: QP_W]) < 32'(DCQCN_QP_NUM))) begin
+                admit_any   = 1'b1;
+                admit_qp_q  = DCQCN_QP_W'(lane_tx_admit_qp[l*QP_W +: QP_W]);
+                admit_len_q = lane_tx_admit_len[l*13 +: 13];
+            end
     end
     assign tx_admit_length_sum  = admit_len_q;
     assign lane_tx_admit_len_or = admit_any;
@@ -1281,6 +1288,14 @@ module roce_top
     // DCQCN_QP_NUM = QP_NUM = 128，高位补 0 次（退化成直连，无额外逻辑）。
     // 若将来 DCQCN_QP_NUM < QP_NUM，高位的 QP 恒放行不受限速。
     assign tx_rate_ready = {{(QP_NUM-DCQCN_QP_NUM){1'b1}}, dcqcn_rate_ready};
+    genvar trl, trq;
+    generate
+        for (trl = 0; trl < LANES; trl = trl + 1) begin : gen_rate_lane
+            for (trq = 0; trq < LANE_QPS; trq = trq + 1) begin : gen_rate_q
+                assign lane_tx_rate_ready[trl*LANE_QPS + trq] = tx_rate_ready[(trq << LANE_W) | trl];
+            end
+        end
+    endgenerate
 
     roce_dcqcn #(.CORE_CLOCK_MHZ(CORE_CLOCK_MHZ), .QP_NUM(DCQCN_QP_NUM)) u_dcqcn (
         .clk(core_clk), .rst(dp_rst_misc),
