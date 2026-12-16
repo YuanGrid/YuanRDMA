@@ -956,50 +956,115 @@ module roce_req
     //   来源 3  sqd_go 事件（ARM_REQ 触发，record 读完后决定重新参与调度）
     // 超时 / RNR 到期保留原 timer_expired / rnr_expired 扫描路径（主状态机 IDLE 检查），
     //   不入 rq（先保语义等价，以后改成每拍一项的扫描器时再把超时也纳入 rq）。
-    always @(posedge clk) begin
-        if (rst) begin
-            rq_wp       <= 6'd0;
-            rq_rp       <= 6'd0;
-            rq_in_queue <= '0;
-        end else begin
-            // 来源 1：门铃入队（sqd_hit_db：producer 更新脉冲，已寄存一拍）
-            // sqd_hit_db 是每 QP one-hot wire（gen_sqd 展开），这里用 for 扫最低有效位
-            if (|sqd_hit_db) begin
-                // 找第一个有门铃事件的 QP
-                for (int lq = LANE_QPS - 1; lq >= 0; lq--) begin
-                    if (sqd_hit_db[lq] && qp_is_rts[lq] && !rq_in_queue[lq] && !rq_full) begin
-                        rq_fifo[rq_wp[5:0]] <= {3'd0, QP_LW'(lq)};
-                        rq_wp               <= rq_wp + 6'd1;
-                        rq_in_queue[lq]     <= 1'b1;
-                    end
-                end
+    //
+    // 同拍多源**不得互相覆盖**：原来三个独立 if 都写 rq_wp，同一拍只有一个写口，后写的把先写的整个
+    //   丢掉（台子实测来源 1、2 同拍命中 79 拍 / 12 万拍）。现在三个源各自算出「本拍想入队的 QP」，
+    //   按来源 1 > 2 > 3 选一个真正写入；没写进去的源下一拍自动重新评估——三个源的条件都是电平式的
+    //   （门铃 hit 由 sqd_state 保持到消费、ACK 退休每拍按 wb 状态重算、sqd_go 是寄存的事件脉冲），
+    //   所以不会丢，只是晚一拍。
+    reg  [LANE_QPS-1:0] rq_hit_db, rq_hit_wb, rq_hit_go;
+    reg  [4:0]          rq_qp_db,  rq_qp_wb,  rq_qp_go;
+    // 状态变化清在队位：必须先判本 lane（qsc_here），否则别的 lane 的 QP 变化会错清本 lane 同号位
+    wire [LANE_QPS-1:0] rq_qsc_clr = (qp_state_change_valid &&
+                                      (qp_state_change_qp[LANE_BITS-1:0] == LANE_IDX))
+                                     ? (LANE_QPS'(1) << qp_state_change_qp[QP_W-1:LANE_BITS])
+                                     : LANE_QPS'(0);
+    integer rq_scan;
+    always_comb begin
+        rq_hit_db = '0;  rq_qp_db = 5'd0;
+        for (rq_scan = LANE_QPS - 1; rq_scan >= 0; rq_scan--) begin
+            if (sqd_hit_db[rq_scan] && qp_is_rts[rq_scan] && !rq_in_queue[rq_scan]) begin
+                rq_hit_db[rq_scan] = 1'b1;
+                rq_qp_db = 5'(rq_scan);
             end
-            // 来源 2：ACK 退休写回后 QP 仍有待发包 -> 重新入队（wb_go 是阻塞变量，每拍在 always 头清零 / REQ_WRITE_BACK 置起）
-            // 条件：wb_go && fetch_done_current != tx_index（下一包等待被调度）
-            if (wb_now && (state == REQ_WRITE_BACK) && (fetch_done_current != tx_index) &&
-                !rq_in_queue[qp_lidx] && !rq_full && qp_is_rts[qp_lidx]) begin
-                rq_fifo[rq_wp[5:0]] <= {3'd0, qp_lidx};
-                rq_wp               <= rq_wp + 6'd1;
-                rq_in_queue[qp_lidx] <= 1'b1;
-            end
-            // 来源 3：sqd_go 事件（ARM_REQ 完成后 QP 重入队）
-            if (|sqd_go) begin
-                for (int lq = LANE_QPS - 1; lq >= 0; lq--) begin
-                    if (sqd_go[lq] && qp_is_rts[lq] && !rq_in_queue[lq] && !rq_full) begin
-                        rq_fifo[rq_wp[5:0]] <= {3'd0, QP_LW'(lq)};
-                        rq_wp               <= rq_wp + 6'd1;
-                        rq_in_queue[lq]     <= 1'b1;
-                    end
-                end
-            end
-            // 出队：由 rq_deq（主状态机 REQ_IDLE 拉起）驱动，统一在此块处理。
-            if (rq_deq) begin
-                rq_rp                   <= rq_rp + 6'd1;
-                rq_in_queue[rq_head_qp] <= 1'b0;
+        end
+        rq_hit_wb = '0;  rq_qp_wb = 5'd0;
+        if (wb_now && (state == REQ_WRITE_BACK) && (fetch_done_current != tx_index) &&
+            qp_is_rts[qp_lidx] && !rq_in_queue[qp_lidx]) begin
+            rq_hit_wb[qp_lidx] = 1'b1;
+            rq_qp_wb = 5'(qp_lidx);
+        end
+        rq_hit_go = '0;  rq_qp_go = 5'd0;
+        for (rq_scan = LANE_QPS - 1; rq_scan >= 0; rq_scan--) begin
+            if (sqd_go[rq_scan] && qp_is_rts[rq_scan] && !rq_in_queue[rq_scan]) begin
+                rq_hit_go[rq_scan] = 1'b1;
+                rq_qp_go = 5'(rq_scan);
             end
         end
     end
 
+    // 排队写口仲裁（rq_fifo 是一块 MLAB，每拍只有一个写口，三个来源必须互斥——
+    //   同拍都"成立"时只能有一个真正执行，其余推迟到下一拍重新评估，三个条件都是电平式的）。
+    //   优先级：停放 > 入队 > 并回。停放排第一是因为它让出主队列头，直接决定后面 QP 能不能入队。
+    wire        rq_enq_raw    = !rq_full && (|rq_hit_db || |rq_hit_wb || |rq_hit_go);
+    wire [4:0]  rq_enq_qp     = |rq_hit_db ? rq_qp_db : (|rq_hit_wb ? rq_qp_wb : rq_qp_go);
+    wire        rq_unpark_raw = !pk_empty && qp_is_rts[pk_head_qp] && !tx_pfc_blocked_q[pk_head_qp] && !rq_full;
+
+    // 停放判据：队头**只差** PFC / 环回这一道闸。其余资格（WQE 未发完 / RTS / 不在 RNR 等待或出错 /
+    //   PSN 窗口 / 速率）必须都满足，否则它和「没资格的队头」一样留在队里等，不能搬进停放队——
+    //   否则会把本该等 ACK 的 QP 停起来，它回来时还要等一次 XON。
+    //   rq_deq 与 rq_park 天然互斥：rq_deq 走 tx_candidates（已含 !tx_pfc_blocked_q），rq_park 要求被挡。
+    wire        rq_head_sw_ok = !rq_empty &&
+                                (qp_fetch_done[rq_head_qp] != qp_tx_index[rq_head_qp]) &&
+                                !qp_local_error[rq_head_qp] && !qp_rnr_waiting[rq_head_qp] &&
+                                txwin_ok_q[rq_head_qp] && tx_rate_ready_l[rq_head_qp];
+    wire        rq_park = rq_head_sw_ok && tx_pfc_blocked_q[rq_head_qp] && !pk_full &&
+                          !tx_any &&        // 有别的 QP 可发就让它们先发，不为停放占用 IDLE 拍
+                          (state == REQ_IDLE) &&
+                          !(ctx_pending && !ctx_ready) &&
+                          !(rx_header_valid && !rx_header_ready && !(tx_any && prefer_tx)) &&
+                          !(|timer_expired) && !(|rnr_expired);
+    wire        rq_enq        = !rq_park && rq_enq_raw;
+    wire        rq_unpark     = !rq_park && !rq_enq && rq_unpark_raw;
+    // 并回判据用**电平**不用沿：停放队头放开了就逐拍并一项回主队列尾。
+    //   用沿的话并回第一项之后沿就消失了，后面几项永远出不来（8 项要 8 拍，沿只有 1 拍）。
+    //   停放期间 QP 被改状态 / 销毁：直接丢弃那一项并清在队位，否则在队位泄漏、QP 重建后永不入队。
+    wire        pk_head_rts = qp_is_rts[pk_head_qp];
+    wire        rq_drop    = !pk_empty && !pk_head_rts;
+
+    // 写口取值（优先级：停放 > 入队 > 并回）
+    wire        rq_wr_v    = rq_park || rq_enq || rq_unpark;
+    wire [5:0]  rq_wr_addr = rq_park ? {1'b1, pk_wp} : {1'b0, rq_wp};
+    wire [7:0]  rq_wr_data = rq_park ? {3'd0, QP_LW'(rq_head_qp)}
+                           : (rq_enq ? {3'd0, QP_LW'(rq_enq_qp)} : rq_fifo[{1'b1, pk_rp}]);
+
+    always @(posedge clk) begin
+        if (rst) begin
+            rq_wp       <= 5'd0;
+            rq_rp       <= 5'd0;
+            pk_wp       <= 5'd0;
+            pk_rp       <= 5'd0;
+            rq_in_queue <= '0;
+        end else begin
+            // 排队内容写口（三个来源互斥，见上）
+            if (rq_wr_v)
+                rq_fifo[rq_wr_addr] <= rq_wr_data;
+            // 主队列尾指针：入队 / 并回各推进一拍
+            if (rq_enq || rq_unpark)
+                rq_wp <= rq_wp + 5'd1;
+            // 停放队尾指针
+            if (rq_park)
+                pk_wp <= pk_wp + 5'd1;
+            // 停放队头指针：并回 / 因状态离开 RTS 丢弃
+            if (rq_unpark || rq_drop)
+                pk_rp <= pk_rp + 5'd1;
+            // 主队列头指针：真出队（派发）或在 PFC 期间让出队头
+            if (rq_deq || rq_park)
+                rq_rp <= rq_rp + 5'd1;
+            // 在队位：入队置 1；真出队 / 丢弃清 0（停放期间保持 1，所以不会被重复入队）。
+            //   qp_state_change 最高优先（QP 被复位 / 销毁，在队位必须清，否则重建后永不入队）。
+            if (|rq_qsc_clr)
+                rq_in_queue <= rq_in_queue & ~rq_qsc_clr;
+            else begin
+                if (rq_enq)
+                    rq_in_queue[rq_enq_qp] <= 1'b1;
+                if (rq_deq)
+                    rq_in_queue[rq_head_qp] <= 1'b0;
+                if (rq_drop)
+                    rq_in_queue[pk_head_qp] <= 1'b0;
+            end
+        end
+    end
     genvar qp_gen;
     generate
         for (qp_gen = 0; qp_gen < LANE_QPS; qp_gen = qp_gen + 1) begin : gen_timer
@@ -1143,17 +1208,30 @@ module roce_req
     wire [QP_LW-1:0] tx_pick;
 
     // ---- 就绪队列：64 深 x 8 位 MLAB FIFO，[7:5]=reason [4:0]=lane 局部 QP 下标
-    // reason 0=门铃/ACK退休/sqd事件  1=超时(reserved，超时仍走原 timer_expired 扫描)
+    // reason 0=门铃/ACK退休/sqd事件  1=停放队（XOFF 期间被挡下的项）
     // rq_in_queue：在队位图（防重复入队）
     // 出队前检查 tx_candidates[rq_head_qp]：rq 只是优先顺序，不放宽资格检查。
     // 若队头 QP 还没资格（fetch_done==tx_index / QP 不在 RTS / PFC 挡住），
     //   清出队位、fallback 用 rr_pick（该 QP 资格恢复后会重新入队）。
+    //
+    // PFC / 环回准入停放：rq_fifo 的低 32 项是主就绪队列，高 32 项是停放 FIFO（同一块 MLAB）。
+    //   指针 rq_wp / rq_rp / pk_wp / pk_rp 都是 5 位（0..31，2 的幂取模）；高区地址 = {1'b1, ptr}。
+    //   出队：队头只差 PFC / 环回这一道闸（其余资格都够）→ 移进停放 FIFO，主队列放它走但不派发，
+    //   rq_in_queue 保持 1（不会被重复入队，也算"还有活"）。
+    //   XON（tx_pfc_blocked_q 该 QP 位由 1 变 0）→ 停放 FIFO 整批并回主队列尾，逐拍一项。
+    //   用 tx_pfc_blocked_q 而不是 rx_pfc 的边沿：QP 可能中途改优先级 / 改本机目的，
+    //   判据要跟资格门控本身同一个信号，才对得上"什么时候又能发了"。
+    //   停放 FIFO 也满时不停放，队头留在主队列（`!pk_full` 关门），不丢、不重复、不空转。
     (* ramstyle = "mlab" *) reg [7:0] rq_fifo [64];
-    reg [5:0]  rq_wp, rq_rp;
+    reg [4:0]  rq_wp, rq_rp;
+    reg [4:0]  pk_wp, pk_rp;
     reg [LANE_QPS-1:0] rq_in_queue;
     wire        rq_empty = (rq_wp == rq_rp);
-    wire        rq_full  = ((rq_wp - rq_rp) >= 6'd62);
-    wire [4:0]  rq_head_qp = rq_fifo[rq_rp[5:0]][4:0];
+    wire        rq_full  = ((rq_wp - rq_rp) == 5'd31);
+    wire [4:0]  rq_head_qp = rq_fifo[{1'b0, rq_rp}][4:0];
+    wire        pk_empty = (pk_wp == pk_rp);
+    wire        pk_full  = ((pk_wp - pk_rp) == 5'd31);
+    wire [4:0]  pk_head_qp = rq_fifo[{1'b1, pk_rp}][4:0];
 
     // ---- deadline 定时器：替换 qp_timer 递增计数器 / qp_rnr_countdown 倒计时
     // dl_mem[q]  : [22]=armed  [21:0]=rto_deadline (free_counter 时刻)
@@ -2070,6 +2148,9 @@ module roce_req
                     prefer_tx <= 1'b0;
                     state  <= REQ_LOAD;
                 end
+                // 队头被 PFC / 环回挡住、其余资格都够 → 本拍只把队头移进停放队，
+                //   不派发（状态机留 IDLE）。入队 always 块里 rq_park 负责写停放队 + 推进 rq_rp。
+                //   与上面那条分支互斥：rq_head_eligible 走 tx_candidates（含 !tx_pfc_blocked_q）。
             end
             REQ_LOAD: begin
                 qp_context[2:0] <= qp_state_l[qp_lidx*3 +: 3];   // qp_index 恒属本 lane，取本 lane 向量的 qp_lidx 项与原全局切片逐位相同
