@@ -66,8 +66,8 @@
  *   3) 是配置空间先失效还是 MMIO 先失效。
  *
  * 用法：
- *   insmod yuannic.ko dbg=0x1F          # 全开（默认）
- *   insmod yuannic.ko dbg=0x0           # 全关，走生产路径
+ *   insmod yuannic.ko dbg=0x1F          # 全开
+ *   insmod yuannic.ko dbg=0x0           # 全关，走生产路径（默认）
  *   insmod yuannic.ko dbg=0x8 watch_ms=200   # 只开配置空间监视
  * 所有输出带 "[+1234ms]" 前缀，单位是模块加载后的毫秒。
  */
@@ -77,7 +77,7 @@
 #define YNIC_DBG_WATCH       BIT(3)  /* 配置空间/链路状态变化 */
 #define YNIC_DBG_MMIO_HEART  BIT(4)  /* MMIO 心跳（每 watch_ms 读一次 bar[0]） */
 
-static int dbg = 0x1F;
+static int dbg = 0x0;   /* 默认全关：LIFE / IOCTL 每次 mmap / ioctl 都打一行，常开会把 syslog 刷满 */
 module_param(dbg, int, 0644);
 MODULE_PARM_DESC(dbg, "debug bitmask: 1=life 2=mmio 4=ioctl 8=watch 16=mmio-heartbeat");
 
