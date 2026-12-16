@@ -26,6 +26,27 @@ package roce_pkg;
     localparam int LANE_BITS   = PKG_LANE_W;
     localparam int QP_LW       = (QP_W > LANE_BITS) ? QP_W - LANE_BITS : 1;
     localparam int LANE_QPS    = QP_NUM >> LANE_BITS;
+    // ------------------------------------------------------------ 活跃 QP 契约
+    // QP_NUM 是「可创建」数，**活跃数**才是数据面的资源依据：同时活跃 128（每 lane 32），
+    // 最差 4 个 QP 满速、单 QP 能满速。凡是「每活跃 QP 一项」的存储（就绪队列、停放队、
+    // 以后的池化槽位）一律按 ACTIVE_QPS_LANE 定深，**不要再用 LANE_QPS** —— 那个数随 QP_NUM
+    // 线性涨：QP_NUM=8192 时每 lane 2048 项，就绪队列会变成 2048 深 × 13 位的 MLAB 加 13 位指针。
+    // 每 QP 上下文（QPC / PSN / WQE 游标）仍按 QP_NUM 全量常驻 M20K，那是另一条账（每 QP 几十
+    // bit 的 block RAM，与活跃数无关），不是这里说的资源。
+    // 代价（写清楚，别当等价）：活跃数超过 ACTIVE_QPS_LANE 时按活跃数定深的队列会背压
+    // （入队推迟一拍，三个入队来源都是电平式的，不丢项），不是功能错。
+    localparam int ACTIVE_QPS      = 128;
+    localparam int ACTIVE_QPS_LANE = ACTIVE_QPS >> LANE_BITS;   // 32
+    // 就绪队 / 停放队每 lane 的深度 = 2 × 活跃数（32 → 64）。满判据 (wp - rp) == RQ_DEPTH-1
+    // 靠指针模 2^RQ_PTR_W 回绕才唯一，所以深度必须正好是 2 的幂（rq_depth_ok() 兜底）。
+    // 当前 128 QP（LANE_QPS=32）：每半区 64 项，是每 lane 活跃数 32 的 2 倍余量（改前是每半区 32 项）。
+    localparam int RQ_DEPTH        = 2 * ACTIVE_QPS_LANE;
+    localparam int RQ_PTR_W        = (RQ_DEPTH > 1) ? $clog2(RQ_DEPTH) : 1;
+    // 由 roce_req 的仿真断言调用（package 里不能写 initial）：深度是 2 的幂，且装得下
+    // 一个活跃集（满判据吃掉一项，所以要多留 1）。
+    function automatic bit rq_depth_ok();
+        return ((1 << RQ_PTR_W) == RQ_DEPTH) && (RQ_DEPTH >= ACTIVE_QPS_LANE + 1);
+    endfunction
     // QP 按 lane 分配：qp_index[PKG_LANE_W-1:0] == lane 编号。roce_tbl 的 QPC/SQ/RQ 状态只由
     // 属主 lane 持有，非属主 lane 的这些项恒为 0，扫描/取指天然看不到它们。
     function automatic logic qp_owned(input logic [QP_W-1:0] qp, input logic [PKG_LANE_W-1:0] lane_id);
@@ -35,6 +56,19 @@ package roce_pkg;
     function automatic logic [QP_LW-1:0] qp_local(input logic [QP_W-1:0] qp);
         qp_local = qp[QP_W-1:LANE_BITS];
     endfunction
+    // ------------------------------------------------------------ 活跃槽（roce_slot_alloc）
+    // 每个 lane 一个槽分配器：NSLOT 个槽装「本 lane 当前活跃的 QP」，QPN → 槽是全相联 CAM。
+    // NSLOT 取每 lane 的 QP 数（LANE_QPS，现为 32）：同一 lane 的活跃 QP 数不会超过它，所以槽满
+    // 只会背压、不会丢；lane 间不均（一个 lane 挤多个 QP）同样只背压。槽索引位宽与 QP_LW 相同，
+    // 消费方按本地索引查 32 项表；CAM 键仍是全局 QPN，避免在请求路径上多做一次截位。
+    // 槽外状态按 QPN 存冷副本，写回 / 填充走 SLOT_BANKS 份表，换入时先写回、后填充。
+    localparam int NSLOT            = LANE_QPS;   // 32：每 lane 活跃槽数
+    localparam int SLOT_W           = (NSLOT > 1) ? $clog2(NSLOT) : 1;   // 5，与 QP_LW 相同
+    localparam int SLOT_QPN_W       = QP_W;       // CAM 键是全局 QPN（7）
+    localparam int SLOT_AGE_W       = 5;          // 近似 LRU 年龄宽度
+    localparam int SLOT_AGE_TICK_LG = 8;          // 每 2^8 拍年龄 +1
+    localparam int SLOT_ACK_HOLD    = 7;          // ensure 完成后的保护窗口（拍）
+    localparam int SLOT_BANKS       = 3;          // req / resp / dcqcn 三份冷副本
     // CQ 16 → 64。CQ_W 随 CQ_NUM 走（16 时 4、64 时 6）。**不要在任何地方再写死 4**：
     // CQ 编号 N 与 N&15 撞号是最可能的事故模式（与 QP 扩到 128 时 QP68/QP4 撞号同型：高位静默截断，
     // 编译与仿真都不报错，只是 CQE 写进了别的 CQ 的环）。定向台子 test/sim/roce_cq64 钉住这一点。

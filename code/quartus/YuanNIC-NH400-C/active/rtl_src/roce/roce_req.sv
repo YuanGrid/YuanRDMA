@@ -343,7 +343,15 @@ module roce_req
     endfunction
 
     // ------------------------------------------------------------ 片上 WQE 环与 meta
-    (* ramstyle = "no_rw_check,m20k" *) reg [1023:0] wqe_ram  [LANE_QPS*WQE_SLOTS];
+    // WQE 本身是 64 B：DMA 读回的 1024 位里 WQE 在低 512 位（rd_align 从第 0 字节对齐、keep 屏蔽
+    // 高位），高 512 位读口从来不取。再往下看真正被读的字段：只到 dw10（= 44 B = 352 位）——
+    // dw0 opcode/flags、dw1 length、dw2 lkey、dw3 immediate、dw4-5 local addr、dw6-7 remote addr、
+    // dw8 rkey、dw9 remote_qpn、dw10 remote_qkey；dw11~dw15 是保留区，req 端一个都不读。
+    // 实测（QP_NUM=1024 综合）：Quartus 早就按「被读的位片」把它裁到 318 位
+    // （8192 项 × 318 = 2.61 Mbit/lane ≈ 128 块 M20K），所以收窄声明**不再省 M20K**。
+    // 收窄的真实收益是 wqe_write_data 那个写数据寄存器从 1024 位降到 352 位（每 lane 少 672 个
+    // 触发器，也减小写使能/写数据的扇出）；声明与实际字段一致，则不再依赖综合工具的位片裁剪。
+    (* ramstyle = "no_rw_check,m20k" *) reg [351:0] wqe_ram  [LANE_QPS*WQE_SLOTS];
     (* ramstyle = "no_rw_check,m20k" *) reg [47:0]  meta_ram [LANE_QPS*WQE_SLOTS];
     // 片上 WQE 环地址 = {qp_local, slot[4:0]}，位宽随 QP_LW（QP_NUM=16 时 9 位，128 时 10 位）
     localparam int WQE_ADDR_W = QP_LW + 5;
@@ -355,16 +363,16 @@ module roce_req
     reg  [47:0]  meta_write_data;
     reg          wqe_write_enable;
     reg  [WQE_ADDR_W-1:0] wqe_write_address;
-    reg  [1023:0] wqe_write_data;
+    reg  [351:0] wqe_write_data;       // WQE 有效字段 dw0~dw10（44 B，dw11 以上不读也不存）
     // B0138 core_clk 最差路径（+0.003）：wqe_write_data 原来在取指块里「!rst && dma_read_valid」时才装，
-    // dma_read_valid 由读数据 skid 的 tag 译码而来（roce_dma_arb），这个使能扇出到 1024 位寄存器、跨约 140 列
+    // dma_read_valid 由读数据 skid 的 tag 译码而来（roce_dma_arb），这个使能扇出到很宽的寄存器、跨约 140 列
     // （u_read_data_skid tag → u_arb → u_req 使能 LUT → wqe_write_data ena，末跳 2.0 ns）。
     // 改成每拍无条件跟着 dma_read_data 走、不挂复位：它只在 wqe_write_enable = 1 的那拍被 RAM 写口读，
     // 而 wqe_write_enable 只在 dma_read_valid 那拍的下一拍为 1（其余每拍清 0），那一拍装进来的正是同一拍的读数据，
     // 所以写进 wqe_ram 的内容与地址逐拍不变；tag 译码只剩写使能 / 地址 / done 这几位。
-    always @(posedge clk) wqe_write_data <= dma_read_data;
+    always @(posedge clk) wqe_write_data <= dma_read_data[351:0];
     always @(posedge clk) begin
-        if (wqe_write_enable)  wqe_ram[wqe_write_address]   <= wqe_write_data;   // WQE 是 64 B，高 512 位由 rd_align 的 keep 屏蔽、恒 0
+        if (wqe_write_enable)  wqe_ram[wqe_write_address]   <= wqe_write_data;   // WQE 只存 dw0~dw10（44 B）
         if (meta_write_enable) meta_ram[meta_write_address] <= meta_write_data;
     end
     // 读口单独一个 always：B6458 起读地址要在 TX_ADDRESS 那一拍**组合**给出（见下方
@@ -1112,7 +1120,7 @@ module roce_req
 
     // 写口取值（优先级：停放 > 入队 > 并回）
     wire        rq_wr_v    = rq_park || rq_enq || rq_unpark;
-    wire [QP_LW:0]    rq_wr_addr = rq_park ? {1'b1, pk_wp} : {1'b0, rq_wp};
+    wire [RQ_PTR_W:0] rq_wr_addr = rq_park ? {1'b1, pk_wp} : {1'b0, rq_wp};
     wire [QP_LW-1:0]  rq_wr_data = rq_park ? QP_LW'(rq_head_qp)
                            : (rq_enq ? QP_LW'(rq_enq_qp) : rq_fifo[{1'b1, pk_rp}]);
 
@@ -1304,16 +1312,40 @@ module roce_req
     //   停放 FIFO 也满时不停放，队头留在主队列（`!pk_full` 关门），不丢、不重复、不空转。
     // 深度随 LANE_QPS 走（主 LANE_QPS 项 + 停放 LANE_QPS 项），条目只存 lane 局部下标，
     //   指针 QP_LW 位（LANE_QPS 是 2 的幂，自然回绕）。高区地址 = {1'b1, ptr}。
-    (* ramstyle = "mlab" *) reg [QP_LW-1:0] rq_fifo [LANE_QPS*2];
-    reg [QP_LW-1:0]  rq_wp, rq_rp;
-    reg [QP_LW-1:0]  pk_wp, pk_rp;
+    // 深度 = RQ_DEPTH（= 2 × 每 lane 活跃 QP 数 = 64），**不再随 QP_NUM 涨**：
+    //   原来两半区各 LANE_QPS 项、指针 QP_LW 位，QP_NUM=8192 时是 2048 项 × 13 位、13 位减法比较。
+    //   现在指针 6 位、每半区 64 项，与 QP_NUM 无关；条目只存 lane 局部 QP 号（QP_LW 位）。
+    //   当前 128 QP（LANE_QPS=32）：每半区 64 项 = 活跃数 32 的 2 倍余量（改前每半区 32 项）；
+    //   QP_NUM=256 时与按 LANE_QPS 定深的老形状逐项相同。
+    (* ramstyle = "mlab" *) reg [QP_LW-1:0] rq_fifo [RQ_DEPTH*2];
+    reg [RQ_PTR_W-1:0]  rq_wp, rq_rp;
+    reg [RQ_PTR_W-1:0]  pk_wp, pk_rp;
     reg [LANE_QPS-1:0] rq_in_queue;
     wire        rq_empty = (rq_wp == rq_rp);
-    wire        rq_full  = ((rq_wp - rq_rp) == QP_LW'(LANE_QPS-1));
+    wire        rq_full  = ((rq_wp - rq_rp) == RQ_PTR_W'(RQ_DEPTH-1));
     wire [QP_LW-1:0]  rq_head_qp = rq_fifo[{1'b0, rq_rp}];
     wire        pk_empty = (pk_wp == pk_rp);
-    wire        pk_full  = ((pk_wp - pk_rp) == QP_LW'(LANE_QPS-1));
+    wire        pk_full  = ((pk_wp - pk_rp) == RQ_PTR_W'(RQ_DEPTH-1));
     wire [QP_LW-1:0]  pk_head_qp = rq_fifo[{1'b1, pk_rp}];
+    // synthesis translate_off
+    // 峰值占用：深度按活跃 QP 契约定成 RQ_DEPTH=64，台子按 dut.sim_rq_max_occ /
+    //   dut.sim_pk_max_occ 取数——活跃 QP ≤ ACTIVE_QPS_LANE（32）时峰值必须 ≤ 32，即留 2 倍余量。
+    //   这两个是 1 拍寄存的观测量，不参与综合。
+    int sim_rq_max_occ = 0;
+    int sim_pk_max_occ = 0;
+    always @(posedge clk) begin
+        if (!rst) begin
+            if (int'(rq_wp - rq_rp) > sim_rq_max_occ) sim_rq_max_occ <= int'(rq_wp - rq_rp);
+            if (int'(pk_wp - pk_rp) > sim_pk_max_occ) sim_pk_max_occ <= int'(pk_wp - pk_rp);
+        end
+    end
+    // 参数自检：就绪队深度必须是 2 的幂且装得下一个活跃集（见 roce_pkg 的 rq_depth_ok()）。
+    initial begin
+        if (!roce_pkg::rq_depth_ok())
+            $fatal(1, "roce_req: RQ_DEPTH=%0d (RQ_PTR_W=%0d) 不是 2 的幂或装不下 ACTIVE_QPS_LANE=%0d",
+                   roce_pkg::RQ_DEPTH, roce_pkg::RQ_PTR_W, roce_pkg::ACTIVE_QPS_LANE);
+    end
+    // synthesis translate_on
 
     // ---- deadline 定时器：「armed 位图 + deadline 表 + 每拍扫一项」
     //   armed 每 QP 1 位，留寄存器位图：判定 timer_expired / rnr_expired 只需每拍并行读它（32 位与门）。
@@ -1472,7 +1504,7 @@ module roce_req
     wire [WQE_ADDR_W-1:0] ram_read_port    = (state == REQ_TX_ADDRESS) ? tx_slot_address
                                                                       : ram_read_address;
     always @(posedge clk) begin
-        wqe_read_data  <= wqe_ram[ram_read_port];
+        wqe_read_data  <= {160'd0, wqe_ram[ram_read_port]};
         meta_read_data <= meta_ram[ram_read_port];
     end
 
@@ -2979,6 +3011,153 @@ module roce_req
             rc_xlat_stale <= 1'b1;
         end
     end
+    // synthesis translate_off
+    // ------------------------------------------------------------ 活跃槽位前提的不变式监视（只给仿真，不综合）
+    // 每 lane 32 个活跃槽的改造靠下面几条成立，这里在现行 RTL 上逐拍取证：
+    //   (a) 定时器 armed（RTO：dl_armed && tmo_en；RNR：qp_rnr_waiting / rnr_ld_v）的 QP 一定不 quiescent；
+    //   (b) quiescent 能否由本模块的寄存器一拍算出，方案定义缺哪些项；
+    //   (c) 每 lane 同时非 quiescent 的 QP 数峰值（契约 ≤ ACTIVE_QPS_LANE）；
+    //   (d) 就绪队 / 停放队的峰值占用（含指针回绕期间）。
+    // 每拍对每个 QP 算 16 个「非 quiescent 理由」r[15:0]：
+    //   0 unacked != next（psn_eq_q 影子）  1 RTO armed 且定时器开  2 等 RNR 或 RNR 装载在队
+    //   3 在途 READ 非 0  4 有未取 WQE（producer != issued）  5 取指在途（issued != done）  6 在就绪 / 停放队
+    //   —— 0..6 是方案「quiescent」定义里列出的项；下面是 RTL 里另外还会按 QP 号引用的在途状态 ——
+    //   7 已取未发（done != tx_index）  8 已发未退休（unacked_index != tx_index）  9 主状态机正在处理它
+    //   10 取指三级流水 / WQE 环写口上有它  11 sqd 状态机非 IDLE 或 record 读 / epoch 写在途
+    //   12 rto_hold_q  13 定时器重启待写（timer_restart / dl_rst_pend）  14 qp_recovering
+    //   15 上下文 RAM 的 qsc 待写槽里是它
+    // 只计数、不报错：台子按层次名取 sim_inv_*，或加 +REQ_INV_REPORT 在仿真结束时打印一段汇总。
+    localparam int SIM_INV_NT = 16;
+    localparam int SIM_INV_ND = 7;
+    longint sim_inv_cyc = 0;
+    longint sim_inv_a_tmr = 0;              // RTO armed 而除定时器外全空（QP·拍）
+    int     sim_inv_a_tmr_run = 0;          // 上面这种情形的最长连续拍数（写回让 psn 相等后 dl_armed 晚一拍清）
+    longint sim_inv_a_tmr_first = -1;
+    int     sim_inv_a_tmr_qp = -1;
+    longint sim_inv_a_rnr = 0;              // 等 RNR 而除定时器外全空（QP·拍）
+    longint sim_inv_a_rnr_first = -1;
+    int     sim_inv_a_rnr_qp = -1;
+    longint sim_inv_rnr_sticky = 0;         // rnr_armed 仍为 1 而该 QP 已完全 quiescent（QP·拍）
+    longint sim_inv_gap [SIM_INV_NT];       // 方案定义判 quiescent、完整定义判非 quiescent：按理由计 QP·拍
+    longint sim_inv_gap_first [SIM_INV_NT];
+    int     sim_inv_gap_qp [SIM_INV_NT];
+    longint sim_inv_exit [SIM_INV_NT];      // 由 quiescent 变为非 quiescent 的那一拍，各理由出现的次数
+    longint sim_inv_exit_n = 0;
+    int     sim_inv_nq_max = 0;             // 每拍非 quiescent 的 QP 数峰值（完整定义）
+    longint sim_inv_nq_max_cyc = 0;
+    int     sim_inv_nqd_max = 0;            // 同上（方案定义）
+    longint sim_inv_nq_hist [9];            // 完整定义的非 quiescent 数分布：0-3, 4-7, …, 28-31, ≥32
+    int     sim_inv_used = 0;               // 仿真期间非 quiescent 过的 QP 个数
+    int     sim_inv_rq_max = 0, sim_inv_pk_max = 0, sim_inv_rqpk_max = 0;   // 按指针差取模的峰值
+    int     sim_inv_a_run [LANE_QPS];
+    reg  [LANE_QPS-1:0] sim_inv_deep_d = '1;
+    reg  [LANE_QPS-1:0] sim_inv_used_v = '0;
+    initial begin
+        for (int k = 0; k < SIM_INV_NT; k++) begin
+            sim_inv_gap[k] = 0; sim_inv_gap_first[k] = -1; sim_inv_gap_qp[k] = -1; sim_inv_exit[k] = 0;
+        end
+        for (int k = 0; k < 9; k++) sim_inv_nq_hist[k] = 0;
+        for (int lq = 0; lq < LANE_QPS; lq++) sim_inv_a_run[lq] = 0;
+    end
+    always @(posedge clk) begin : sim_inv_mon
+        logic [SIM_INV_NT-1:0] r;
+        logic [SIM_INV_NT-1:0] tmr_mask, rnr_mask;
+        logic                  dq, deep;
+        int                    nq, nqd, occ_rq, occ_pk;
+        tmr_mask = '0; tmr_mask[1] = 1'b1; tmr_mask[13] = 1'b1;
+        rnr_mask = tmr_mask; rnr_mask[2] = 1'b1;
+        if (rst) begin
+            sim_inv_deep_d <= '1;
+        end else begin
+            sim_inv_cyc = sim_inv_cyc + 1;
+            nq = 0; nqd = 0;
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                r     = '0;
+                r[0]  = !psn_eq_q[lq];
+                r[1]  = dl_armed[lq] && tmo_en_q[lq];
+                r[2]  = qp_rnr_waiting[lq] || rnr_ld_v[lq];
+                r[3]  = (qp_reads_outstanding[lq] != 5'd0);
+                r[4]  = (qp_sq_producer[lq] != qp_fetch_issued[lq]);
+                r[5]  = (qp_fetch_issued[lq] != qp_fetch_done[lq]);
+                r[6]  = rq_in_queue[lq];
+                r[7]  = (qp_fetch_done[lq] != qp_tx_index[lq]);
+                r[8]  = (qp_unacked_index[lq] != qp_tx_index[lq]);
+                r[9]  = (state != REQ_IDLE) && (qp_lidx == QP_LW'(lq));
+                r[10] = (fetch_sel_valid && (fetch_sel_qp == QP_LW'(lq))) ||
+                        (fetch_req_valid && (fetch_req_qp == QP_LW'(lq))) ||
+                        (fetch_fired_d && (fetch_fired_qp_d == QP_LW'(lq))) ||
+                        (wqe_write_enable && (wqe_write_address[WQE_ADDR_W-1:5] == QP_LW'(lq)));
+                r[11] = (sqd_state[lq] != SQD_IDLE) || sqd_rd_busy[lq] || sqd_arm_busy[lq] || sqd_arm_pend_q[lq] ||
+                        (sqd_aw_pick && (sqd_aw_qp == QP_LW'(lq)));
+                r[12] = rto_hold_q[lq];
+                r[13] = dl_rst_pend[lq] || timer_restart[lq];
+                r[14] = qp_recovering[lq];
+                r[15] = qsc_pend_v && (qsc_pend_qp == QP_LW'(lq));
+                dq    = (r[SIM_INV_ND-1:0] == '0);
+                deep  = (r == '0);
+                // (a) 定时器 armed 时，除定时器本身以外的理由必须至少有一个
+                if (r[1] && ((r & ~tmr_mask) == '0)) begin
+                    sim_inv_a_tmr = sim_inv_a_tmr + 1;
+                    sim_inv_a_run[lq] = sim_inv_a_run[lq] + 1;
+                    if (sim_inv_a_run[lq] > sim_inv_a_tmr_run) sim_inv_a_tmr_run = sim_inv_a_run[lq];
+                    if (sim_inv_a_tmr_first < 0) begin sim_inv_a_tmr_first = sim_inv_cyc; sim_inv_a_tmr_qp = lq; end
+                end else
+                    sim_inv_a_run[lq] = 0;
+                if (r[2] && ((r & ~rnr_mask) == '0)) begin
+                    sim_inv_a_rnr = sim_inv_a_rnr + 1;
+                    if (sim_inv_a_rnr_first < 0) begin sim_inv_a_rnr_first = sim_inv_cyc; sim_inv_a_rnr_qp = lq; end
+                end
+                if (rnr_armed[lq] && deep) sim_inv_rnr_sticky = sim_inv_rnr_sticky + 1;
+                // (b) 方案定义与完整定义的差：按缺的那一项计
+                if (dq && !deep)
+                    for (int k = SIM_INV_ND; k < SIM_INV_NT; k++)
+                        if (r[k]) begin
+                            sim_inv_gap[k] = sim_inv_gap[k] + 1;
+                            if (sim_inv_gap_first[k] < 0) begin sim_inv_gap_first[k] = sim_inv_cyc; sim_inv_gap_qp[k] = lq; end
+                        end
+                if (sim_inv_deep_d[lq] && !deep) begin
+                    sim_inv_exit_n = sim_inv_exit_n + 1;
+                    for (int k = 0; k < SIM_INV_NT; k++) if (r[k]) sim_inv_exit[k] = sim_inv_exit[k] + 1;
+                end
+                if (!deep) begin nq = nq + 1; sim_inv_used_v[lq] = 1'b1; end
+                if (!dq) nqd = nqd + 1;
+                sim_inv_deep_d[lq] <= deep;
+            end
+            // (c)
+            if (nq > sim_inv_nq_max) begin sim_inv_nq_max = nq; sim_inv_nq_max_cyc = sim_inv_cyc; end
+            if (nqd > sim_inv_nqd_max) sim_inv_nqd_max = nqd;
+            sim_inv_nq_hist[(nq >= 32) ? 8 : nq / 4] = sim_inv_nq_hist[(nq >= 32) ? 8 : nq / 4] + 1;
+            sim_inv_used = $countones(sim_inv_used_v);
+            // (d) 指针差按 RQ_PTR_W 位取模（回绕期间也算对）
+            occ_rq = int'(RQ_PTR_W'(rq_wp - rq_rp));
+            occ_pk = int'(RQ_PTR_W'(pk_wp - pk_rp));
+            if (occ_rq > sim_inv_rq_max) sim_inv_rq_max = occ_rq;
+            if (occ_pk > sim_inv_pk_max) sim_inv_pk_max = occ_pk;
+            if (occ_rq + occ_pk > sim_inv_rqpk_max) sim_inv_rqpk_max = occ_rq + occ_pk;
+        end
+    end
+    final begin
+        if ($test$plusargs("REQ_INV_REPORT")) begin
+            $display("[REQ_INV] lane=%0d QP_NUM=%0d LANE_QPS=%0d 拍=%0d", LANE_ID, QP_NUM, LANE_QPS, sim_inv_cyc);
+            $display("[REQ_INV] (a) RTO armed 而其余全空 %0d QP·拍（最长连续 %0d 拍，首次 拍 %0d QP %0d）；等 RNR 而其余全空 %0d（首次 拍 %0d QP %0d）；rnr_armed 粘住且已 quiescent %0d QP·拍",
+                     sim_inv_a_tmr, sim_inv_a_tmr_run, sim_inv_a_tmr_first, sim_inv_a_tmr_qp,
+                     sim_inv_a_rnr, sim_inv_a_rnr_first, sim_inv_a_rnr_qp, sim_inv_rnr_sticky);
+            for (int k = SIM_INV_ND; k < SIM_INV_NT; k++)
+                $display("[REQ_INV] (b) 方案定义漏项 r%0d：%0d QP·拍（首次 拍 %0d QP %0d）", k, sim_inv_gap[k],
+                         sim_inv_gap_first[k], sim_inv_gap_qp[k]);
+            $display("[REQ_INV] (b) 退出 quiescent %0d 次，各理由：r0 %0d r1 %0d r2 %0d r3 %0d r4 %0d r5 %0d r6 %0d r7 %0d r8 %0d r9 %0d r10 %0d r11 %0d r12 %0d r13 %0d r14 %0d r15 %0d",
+                     sim_inv_exit_n, sim_inv_exit[0], sim_inv_exit[1], sim_inv_exit[2], sim_inv_exit[3], sim_inv_exit[4],
+                     sim_inv_exit[5], sim_inv_exit[6], sim_inv_exit[7], sim_inv_exit[8], sim_inv_exit[9], sim_inv_exit[10],
+                     sim_inv_exit[11], sim_inv_exit[12], sim_inv_exit[13], sim_inv_exit[14], sim_inv_exit[15]);
+            $display("[REQ_INV] (c) 非 quiescent 峰值 %0d（拍 %0d；方案定义 %0d）；非 quiescent 过的 QP %0d 个；分布 0-3:%0d 4-7:%0d 8-11:%0d 12-15:%0d 16-19:%0d 20-23:%0d 24-27:%0d 28-31:%0d >=32:%0d",
+                     sim_inv_nq_max, sim_inv_nq_max_cyc, sim_inv_nqd_max, sim_inv_used,
+                     sim_inv_nq_hist[0], sim_inv_nq_hist[1], sim_inv_nq_hist[2], sim_inv_nq_hist[3], sim_inv_nq_hist[4],
+                     sim_inv_nq_hist[5], sim_inv_nq_hist[6], sim_inv_nq_hist[7], sim_inv_nq_hist[8]);
+            $display("[REQ_INV] (d) 就绪队峰值 %0d、停放队峰值 %0d、合计 %0d（每半区深 %0d）；按 int 差取的旧计数 %0d / %0d",
+                     sim_inv_rq_max, sim_inv_pk_max, sim_inv_rqpk_max, RQ_DEPTH, sim_rq_max_occ, sim_pk_max_occ);
+        end
+    end
+    // synthesis translate_on
     assign debug_state = {tx_offset, 18'd0, ack_counter, unacked_psn, next_psn, 4'(qp_index),   // [23:20] 只 4 位
                           local_error, recovering, reads_outstanding, {2'b00, retry_left},
                           {1'b0, dispatch_reason}, state};
