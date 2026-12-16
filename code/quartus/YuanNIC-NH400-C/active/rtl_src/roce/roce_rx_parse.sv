@@ -28,7 +28,15 @@ module roce_rx_parse
     // （装载 2 选 1 与引擎 u_disp 的译码被 Hyper-Retiming 拉到一起）。M20K 摆在 parse 旁、u_hdr_skid
     // 贴着引擎，中间没有可用的寄存器；这一级给长线中段一个只带 1 级装载 2 选 1 的寄存器。头部多 1 拍延迟，吞吐不变
     // （roce_skid 满吞吐），payload 不动；头与 payload 之间本来就是两条独立握手（引擎按头里的 payload_length 取 payload）。
-    parameter bit HDR_SKID = 1'b0
+    parameter bit HDR_SKID = 1'b0,
+    // HDR_FIFO_SAME_CLK（默认 0 = 头 FIFO 逐字不变）：头 FIFO 两侧都是 clk，开 axis_async_fifo 的 SAME_CLK，
+    // 读侧不经两级格雷码同步，写入 → 出口从 5 拍缩到 3 拍。
+    // 为什么要：服务端单 QP 连收时，下一包的头要在 u_resp 报本包 done 的那一拍到 u_rx_disp 门口，前视才接得上
+    // （u_resp 的 rx_header_ready 是寄存的，晚到 1 拍就空转 1 拍）。下一包头写进 FIFO 的时刻由 payload 排空决定，
+    // 约在本包 done 之前 6 拍；不开 HDR_SKID 时头路径是 FIFO 5 拍 + roce_top u_hdr_skid 1 拍 = 6 拍，余量正好是 0。
+    // 开 HDR_SKID 再加 1 拍后约一半的包晚到 1 拍，PMTU 1024 单 QP 连收每包 7.77 → 8.26 拍，吞吐低约 6%。
+    // 开 SAME_CLK 后头路径 3 + 1 + 1 = 5 拍，比不开 HDR_SKID 时还早 1 拍到。
+    parameter bit HDR_FIFO_SAME_CLK = 1'b0
 )(
     input  wire              clk,
     input  wire              rst,
@@ -190,7 +198,8 @@ module roce_rx_parse
     wire        hq_valid, hq_ready;
     rx_hdr_t    hq_data;
     axis_async_fifo #(
-        .DEPTH(16), .DATA_WIDTH($bits(rx_hdr_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
+        .DEPTH(16), .DATA_WIDTH($bits(rx_hdr_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
+        .SAME_CLK(HDR_FIFO_SAME_CLK ? 1 : 0)
     ) u_header_fifo (
         .s_clk(clk), .s_rst(rst),
         .s_axis_tdata(next_header), .s_axis_tkeep('0), .s_axis_tvalid(push_header),

@@ -103,7 +103,15 @@ module axis_async_fifo #
     // 写侧握手不变：s_axis_tready、wr_ptr_reg、满判断用的格雷码（wr_ptr_gray_cur_reg，= 原来的 wr_ptr_gray_reg）逐拍与原结构相同；
     // 只有读侧看到新条目晚 1 个 s_clk（空 → 非空晚 0～1 个 m_clk），读侧释放空间也随之最多晚同样的量，满只会更保守。
     // 台子 test/sim/rx_demux_wpipe_equiv。
-    parameter WR_PIPE = 0
+    parameter WR_PIPE = 0,
+    // SAME_CLK（默认 0 = 原结构逐位不变）：s_clk 与 m_clk 接的是同一个时钟时，读侧的 empty 直接比较写侧的格雷码写指针
+    // wr_ptr_gray_reg，不经 wr_ptr_gray_sync1/2 两级同步。空 → 非空提前 2 拍（写入后第 1 个沿就能读），其余不变：
+    // 写侧握手、满判断（仍用同步过来的读指针，只会更保守）、复位同步链都照旧。只支持 FRAME_FIFO=0。
+    // 同一个时钟下 wr_ptr_gray_reg 与 RAM 在同一个沿更新（WR_PIPE=1 时两者都晚一拍、仍同沿），所以读侧看到指针时数据已经写进 RAM；
+    // 读写同址只在满或空时发生，满不写、空不读，没有同沿读写同一地址。两侧时钟不同的实例不能开（会把格雷码直接接进组合逻辑）。
+    // s_rst 与 m_rst 也要接同一个复位（两侧指针同一拍清零）：只复位一侧时，另一侧指针还没清，读侧会把残留条目当成非空读出（仿真断言见下）。
+    // 用法：roce_rx_parse 的头 FIFO（两侧都是 core_clk），见那里的说明。
+    parameter SAME_CLK = 0
 )
 (
     /*
@@ -217,6 +225,11 @@ initial begin
         $error("Error: WR_PIPE requires FRAME_FIFO and MARK_WHEN_FULL clear (instance %m)");
         $finish;
     end
+
+    if (SAME_CLK && FRAME_FIFO) begin
+        $error("Error: SAME_CLK requires FRAME_FIFO clear (instance %m)");
+        $finish;
+    end
 end
 
 localparam KEEP_OFFSET = DATA_WIDTH;
@@ -301,7 +314,9 @@ reg [RAM_PIPELINE+1-1:0] m_axis_tvalid_pipe_reg = 0;
 // (gray code equivalent of first MSB different but rest same)
 wire full = wr_ptr_gray_now == (rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}});
 // empty when pointers match exactly
-wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg) : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
+// SAME_CLK：读侧用的写指针格雷码直接取 wr_ptr_gray_reg（同一个时钟，不需要同步），否则取同步器第二级。
+wire [ADDR_WIDTH:0] wr_ptr_gray_rd = SAME_CLK ? wr_ptr_gray_reg : wr_ptr_gray_sync2_reg;
+wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg) : (rd_ptr_gray_reg == wr_ptr_gray_rd);
 // B0143 M_EMPTY_REG（见参数说明）：读使能用的 empty。M_EMPTY_REG=0 时就是上面的 empty。
 reg  [ADDR_WIDTH:0] rd_ptr_gray_inc_reg = {{ADDR_WIDTH{1'b0}}, 1'b1};   // bin2gray(rd_ptr_reg + 1)
 reg  m_empty_hold_q  = 1'b1;
@@ -649,6 +664,12 @@ always @(posedge s_clk) begin
 end
 
 // synthesis translate_off
+always @(posedge m_clk) begin
+    if (SAME_CLK && s_rst !== m_rst) begin
+        $fatal(1, "axis_async_fifo SAME_CLK：s_rst=%b 与 m_rst=%b 不同步 (instance %m)", s_rst, m_rst);
+    end
+end
+
 always @(posedge s_clk) begin
     if (WR_PIPE && wr_ptr_gray_cur_reg !== bin2gray(wr_ptr_reg)) begin
         $fatal(1, "axis_async_fifo WR_PIPE：wr_ptr_gray_cur_reg=%h 与 bin2gray(wr_ptr_reg)=%h 不一致 (instance %m)",
@@ -825,8 +846,8 @@ end
 // B0143 M_EMPTY_REG：两个比较只吃寄存器（本拍读指针 / 读指针 + 1 的格雷码、本拍同步写指针），下一拍按本拍是否真读了二选一。
 // m_read_q 与读指针的装载条件相同；复位那拍读指针被清零，所以复位（m_rst / m_rst_sync3_reg）时 m_read_q 置 0、下一拍强制判空。
 always @(posedge m_clk) begin
-    m_empty_hold_q  <= (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
-    m_empty_inc_q   <= (rd_ptr_gray_inc_reg == wr_ptr_gray_sync2_reg);
+    m_empty_hold_q  <= (rd_ptr_gray_reg == wr_ptr_gray_rd);
+    m_empty_inc_q   <= (rd_ptr_gray_inc_reg == wr_ptr_gray_rd);
     m_read_q        <= (m_axis_tready_pipe || (|(~m_axis_tvalid_pipe_reg))) &&
                        !empty_rd && !m_rst_sync3_reg && !m_drop_frame_reg && pipe_ready && !m_rst;
     m_empty_force_q <= m_rst || m_rst_sync3_reg;
@@ -834,7 +855,7 @@ end
 
 // Read-side status
 always @(posedge m_clk) begin
-    wr_ptr_conv_reg <= gray2bin(wr_ptr_gray_sync2_reg);
+    wr_ptr_conv_reg <= gray2bin(wr_ptr_gray_rd);
     m_depth_reg <= wr_ptr_conv_reg - rd_ptr_reg;
     m_depth_commit_reg <= FRAME_FIFO ? wr_ptr_commit_sync_reg - rd_ptr_reg : wr_ptr_conv_reg - rd_ptr_reg;
 end

@@ -598,7 +598,8 @@ module roce_top
             wire [RX_DW-1:0]       pay_data;
             wire [RX_DW/8-1:0]     pay_keep;
             // HDR_SKID：头 FIFO 出口多一级 roce_skid（头 FIFO → u_hdr_skid 长线，见 roce_rx_parse 参数说明），头部再多 1 拍
-            roce_rx_parse #(.DW(RX_DW), .HDR_SKID(1'b1)) u_rx_parse (
+            // HDR_FIFO_SAME_CLK：头 FIFO 读侧不经格雷码同步，头部少 2 拍（单 QP 连收的前视余量，见 roce_rx_parse 参数说明）
+            roce_rx_parse #(.DW(RX_DW), .HDR_SKID(1'b1), .HDR_FIFO_SAME_CLK(1'b1)) u_rx_parse (
                 .clk(core_clk), .rst(dp_rst_parse[rx_lane]),
                 .in_valid(parse_in_valid), .in_ready(parse_in_ready),
                 .in_data(parse_in_flat[0 +: RX_DW]),
