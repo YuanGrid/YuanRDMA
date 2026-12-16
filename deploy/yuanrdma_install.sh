@@ -435,7 +435,7 @@ if [ "$IN_PACKAGE" = 1 ]; then
     printf '  详见包内 README.md 与 doc/user-guide.md\n'
 else
     printf '  1. 编译用户态 ：cd deploy && ./yuannic_user_build.sh（产物在 deploy/YuanNIC_User_Package，打包时本脚本与 INSTALL.md 一起带进包）\n'
-    printf '  2. 编译固件   ：Quartus Prime Pro 打开 code/quartus/YuanNIC-NH400-C/active/project/YuanRDMA.qpf 编译；.jic 的生成见使用手册附录二\n'
+    printf '  2. 编译固件   ：Quartus Prime Pro 打开 code/quartus/YuanNIC-NH400-{A,C}/active/project/YuanRDMA.qpf（按板卡选）编译；.jic 的生成见使用手册附录二\n'
     printf '  3. 上板       ：cd deploy && ./flash_and_init.sh\n'
 fi
 exit 0

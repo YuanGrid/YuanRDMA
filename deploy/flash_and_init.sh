@@ -21,8 +21,9 @@
 #   ./flash_and_init.sh --sram  <镜像名 | sof 路径 | Build 号>
 #   ./flash_and_init.sh --flash YN400GA7B041C-A26.12.02-B0116-20261123-1X400G-4203a24c      # .jic 是 A 型（boot+active 整片）
 #   ./flash_and_init.sh --sram  YN400GA7B041C-R26.12.02-B0116-20261123-1X400G-4203a24c.sof  # .sof 用 R 型（active）
+#   ./flash_and_init.sh --flash YN400GA7B027A-A<版本>-B<Build>-<日期>-1X400G-<hash>       # NH400-A 的镜像同理
 #                                                    # 完整镜像名（可带 .jic），从型号段
-#                                                    # 型号段（YN400GA7B041C）认板，在
+#                                                    # 型号段（YN400GA7B027A / YN400GA7B041C）认板，在
 #                                                    # firmware/ 里找
 #   ./flash_and_init.sh --flash B6369                # 简写：在 firmware/ 里按 Build 号找
 #   ./flash_and_init.sh --flash path/to/xxx.jic      # 显式路径，由调用者负责
@@ -101,9 +102,10 @@ BDF=${BDF:-0000:6f:00.0}
 
 CABLE=${CABLE:-}
 DEVICE_INDEX=${DEVICE_INDEX:-1}
-# 配置器件名，只用于 --flash 烧 .jic 的 `pvi;<cfg_dev>;<file>` 形式。
-# 取值依据：code/quartus/YuanNIC-NH400-C/jic_cfg/fpga_gen_jic.pfg 的 <flash_device>，板载 flash 为 MX66U2G——这个值**没有在实卡上核对过**。
-CFG_DEVICE=${CFG_DEVICE:-MX66U2G}
+# 配置器件名，只用于烧写前的提示打印（器件型号已编在 .jic 里，命令行不再传）。
+# 各板取值见 code/quartus/YuanNIC-NH400-{A,C}/jic_cfg/fpga_gen_jic.pfg 的 <flash_device>：
+# NH400-A 为 MT25QU02G，NH400-C 为 MX66U2G。留空时提示「按 .jic 内的 flash_device」。
+CFG_DEVICE=${CFG_DEVICE:-}
 QUARTUS_BIN=${QUARTUS_BIN:-}
 # 找 quartus_pgm 所在目录，结果写进 QUARTUS_BIN。返回 0 = 找到；1 = 哪里都没有；
 # 2 = 设了 QUARTUS_BIN 但目录里没有 quartus_pgm（设了就只认它，不再往下找）。顺序：
@@ -159,23 +161,24 @@ ok()   { printf '   \033[32mOK\033[0m   %s\n' "$*"; }
 warn() { printf '   \033[33mWARN\033[0m %s\n' "$*"; }
 die()  { printf '   \033[31mFAIL\033[0m %s\n' "$*" >&2; exit 1; }
 
-# 板卡标识（img_model 的输出：C）-> 板卡名。
+# 板卡标识（img_model 的输出：A / C）-> 板卡名。
 board_name() {
     case "$1" in
+        A) echo "YuanNIC-NH400-A" ;;
         C) echo "YuanNIC-NH400-C" ;;
         *) echo "未知板卡" ;;
     esac
 }
 
-# 从文件名里取型号段（YN400GA7B041C），取不到返回空。
+# 从文件名里取型号段（YN400GA7B027A / YN400GA7B041C），取不到返回空。
 # .sof 和 .jic 两种名字都要认——同一个 Build 归档时两个文件同名不同后缀。
 img_model() {
     local b
     b=$(basename -- "$1")
     b=${b%.sof}
     b=${b%.jic}
-    # 型号段 YN400GA7B041C → 板卡标识 C。
-    printf '%s\n' "$b" | sed -nE 's/^YN400GA7B041(C)-.*/\1/p'
+    # 型号段 → 板卡标识：YN400GA7B027A → A，YN400GA7B041C → C。
+    printf '%s\n' "$b" | sed -nE 's/^YN400GA7B027(A)-.*/\1/p; s/^YN400GA7B041(C)-.*/\1/p'
 }
 
 while [ $# -gt 0 ]; do
@@ -230,11 +233,11 @@ fi
 if [ "$FLASH_MODE" != 0 ] && [ -n "$IMG" ] && [ ! -f "$IMG" ]; then
     case "$IMG" in
         B[0-9]*) ;;
-        YN400GA7B041C-*) ;;
+        YN400GA7B027A-*|YN400GA7B041C-*) ;;
         # 路径形式但文件不存在：报明确的「找不到文件」，不要等到后面
         */*) die "找不到镜像文件：$IMG" ;;
         *)   die "认不出镜像参数「$IMG」：应为 .${IMG_EXT} 路径、B<Build> 简写，
-        或 YN400GA7B041C-… 形式的完整镜像名" ;;
+        或 YN400GA7B027A-… / YN400GA7B041C-… 形式的完整镜像名" ;;
     esac
 fi
 
@@ -304,10 +307,10 @@ sleep 1
 
 # ================================================================ 3. JTAG 烧写
 if [ "$FLASH_MODE" != 0 ]; then
-    [ -n "$IMG" ] || die "需要镜像名（YN400GA7B041C-…）、.${IMG_EXT} 路径或 Build 号，例：./flash_and_init.sh --$([ "$FLASH_MODE" = 1 ] && echo flash || echo sram) B0116"
+    [ -n "$IMG" ] || die "需要镜像名（YN400GA7B027A-… / YN400GA7B041C-…）、.${IMG_EXT} 路径或 Build 号，例：./flash_and_init.sh --$([ "$FLASH_MODE" = 1 ] && echo flash || echo sram) B0116"
 
     # 三种参数形式：显式文件路径 / 完整镜像名 / B<Build> 简写。
-    # 完整镜像名按型号段（YN400GA7B041C）认板；不读板卡实际型号，型号对不对由调用者确认。
+    # 完整镜像名按型号段（YN400GA7B027A / YN400GA7B041C）认板；不读板卡实际型号，型号对不对由调用者确认。
     if [ -f "$IMG" ]; then
         # 显式路径：板卡由调用者负责，型号段能认出就打出来。
         # 后缀必须和开关对上——--flash 给 .sof 会被烧成「烧 flash」的名义下的 SRAM 配置，
@@ -367,7 +370,7 @@ if [ "$FLASH_MODE" != 0 ]; then
         base=${IMG%.sof}
         base=${base%.jic}
         IMG_MODEL=$(img_model "$base")
-        [ -n "$IMG_MODEL" ] || die "认不出镜像名的型号段（期望 YN400GA7B041C-…）：$IMG"
+        [ -n "$IMG_MODEL" ] || die "认不出镜像名的型号段（期望 YN400GA7B027A-… / YN400GA7B041C-…）：$IMG"
         title=$base
         IMG="$FW_BACKUP/$base.${IMG_EXT}"
         [ -f "$IMG" ] || die "找不到 $base.${IMG_EXT}：
@@ -737,8 +740,18 @@ else
 fi
 
 if [ -x "$NIC/bin/ynictrl" ]; then
-    ver=$("$NIC/bin/ynictrl" -c YN400GA7B041C -a 0 -q 2>/dev/null | grep -E "VERSION|CHIPVERSION")
-    [ -n "$ver" ] && echo "$ver" | sed 's/^/        /' || warn "ynictrl 读不到版本（yuannic 没加载？）"
+    # -q 不需要 -c，TYPE 是板上实际型号（硬件版本 0 = NH400-A、2 = NH400-C）；-c 只决定操作走哪套
+    # flash 流程，这里按 -q 报出来的型号选，A / C 两块板共用本脚本。读不出或型号不认识时不猜，告警并打出原值。
+    nic_type=$("$NIC/bin/ynictrl" -a 0 -q 2>/dev/null | sed -n 's/^ *TYPE *: *//p' | head -1)
+    case "$nic_type" in
+        YN400GA7B027A|YN400GA7B041C) nic_model=$nic_type ;;
+        *)  nic_model=""
+            warn "ynictrl -q 的 TYPE 不是 YN400GA7B027A / YN400GA7B041C（读到「${nic_type}」），不读版本" ;;
+    esac
+    if [ -n "$nic_model" ]; then
+        ver=$("$NIC/bin/ynictrl" -c "$nic_model" -a 0 -q 2>/dev/null | grep -E "VERSION|CHIPVERSION")
+        [ -n "$ver" ] && echo "$ver" | sed 's/^/        /' || warn "ynictrl 读不到版本（yuannic 没加载？）"
+    fi
 fi
 
 printf '\n'

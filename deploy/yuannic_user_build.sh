@@ -13,7 +13,7 @@
 #                                   + 《YuanNIC-400G-C板卡资源和引脚手册》.xlsx（都取自 docs/manual/）
 #   YuanNIC_User_Package/tools/     运维脚本（flash_and_init.sh / roce_perf_test.sh / roce_func_test.sh / yuanrdma_install.sh）
 #   YuanNIC_User_Package/INSTALL.md 环境安装指南（取自仓库根 INSTALL.md，配合 tools/yuanrdma_install.sh 用）
-#   YuanNIC_User_Package/firmware/  最新一版烧写镜像（.jic + .rpd + .sof），取自 firmware/
+#   YuanNIC_User_Package/firmware/  每块板最新一版烧写镜像（.jic + .rpd + .sof），取自 firmware/
 #   YuanNIC_User_Package-V<版本>-B<Build>-<YYYYMMDD>.tgz
 #                                   整个目录的打包，可直接交给最终用户（包内顶层目录名不带版本）
 #
@@ -132,7 +132,7 @@ usage()
   YuanNIC_User_Package/ko/         yuanrdma.ko / yuanmcdma.ko / yuannic.ko
   YuanNIC_User_Package/etc/libibverbs.d/  空目录，libibverbs 启动时 opendir 用（消除 Warning）
   YuanNIC_User_Package/doc/        user-guide.md / perftest-guide.md / 使用手册 .pdf + .docx / 板卡资源和引脚手册 .xlsx
-  YuanNIC_User_Package/firmware/   最新一版烧写镜像（.jic / .rpd / .sof + SHA256SUMS）
+  YuanNIC_User_Package/firmware/   每块板最新一版烧写镜像（.jic / .rpd / .sof + SHA256SUMS）
   YuanNIC_User_Package-V<版本>-B<Build>-<YYYYMMDD>.tgz   可直接交付的压缩包
 
 与系统 DOCA/OFED 的隔离：
@@ -632,7 +632,7 @@ YuanNIC_User_Package/
 ├── tools/             flash_and_init.sh（烧写 + 环境初始化）/ roce_perf_test.sh（性能测试）
 │                      / roce_func_test.sh（功能测试：CM 互通、本机环回、NCCL、GPUDirect）
 │                      / yuanrdma_install.sh（系统环境体检与安装）
-├── firmware/          最新一版固件（.jic / .rpd / .sof，见 firmware/README.md）
+├── firmware/          每块板最新一版固件（.jic / .rpd / .sof，见 firmware/README.md）
 └── doc/
     ├── user-guide.md      完整使用说明
     ├── perftest-guide.md  perftest 测试指南
@@ -827,10 +827,11 @@ sudo ./bin/yuancli pfc status        # 看 HOLD_US 0 µs、阈值 128/105
 
 ## 6. 固件更新（ynictrl）
 
-`-c` 写板卡型号 `YN400GA7B041C`，`-a` 是网卡序号（`-q` 输出里的 Adapter 编号）。
-镜像用包内 `firmware/` 里 `YN400GA7B041C-` 开头的文件；**ynictrl 不读取板卡的实际型号来核对**，烧之前先确认是这块卡。
+`-c` 写板卡型号（YuanNIC-NH400-A 为 `YN400GA7B027A`，YuanNIC-NH400-C 为 `YN400GA7B041C`），`-a` 是网卡序号
+（`-q` 输出里的 Adapter 编号）。镜像用包内 `firmware/` 里与板卡型号同名开头的文件；
+**ynictrl 不读取板卡的实际型号来核对**，烧之前先用 `ynictrl -a 0 -q` 的 TYPE 确认是这块卡。
 
-> **ynictrl 在线升级只能烧 `.rpd` 文件：`firmware/YN400GA7B041C-R<版本>-….rpd`。**
+> **ynictrl 在线升级只能烧 `.rpd` 文件：`firmware/<型号>-R<版本>-….rpd`。**
 > `firmware/` 里同一版本还有 `.jic`（整片 flash 镜像，只能用 Quartus Programmer 经 JTAG 烧）和
 > `.sof`（JTAG 临时加载，掉电即失），**这两种都不能交给 ynictrl**，写进 flash 会把 active 区写坏、网卡起不来。
 > 也不要把别的文件改名成 `.rpd`。本包的 ynictrl 会按扩展名和文件头拒绝非 .rpd 文件（报 `Only .rpd files can be written to flash`
@@ -1111,7 +1112,7 @@ cp "$ROOT/INSTALL.md" "$OUT/INSTALL.md"
 echo "  INSTALL.md 已放入包根目录"
 
 # ---------------------------------------------------------------------------
-# 9. 固件镜像：取最新一版，把 .jic / .rpd / .sof 带进交付包
+# 9. 固件镜像：每块板各取最新一版，把 .jic / .rpd / .sof 带进交付包
 # ---------------------------------------------------------------------------
 # 交付包里带上烧写镜像，客户拿到包就能自己把卡烧到与本文档栈配套的 RTL 版本，
 # 不用再回开发机取固件。镜像名形如
@@ -1133,7 +1134,7 @@ fw_keys=""
 if [ -d "$FW_SRC" ]; then
     # 找出目录里出现过的型号（只认带版本号的正规镜像，固定名的 *_Release.sof 之类不算）
     models=$(ls "$FW_SRC" 2>/dev/null \
-        | sed -n 's/^\(YN400GA7B041C\)-[ABR][0-9][0-9.]*-B[0-9][0-9]*-[0-9]\{8\}-.*\.\(jic\|rpd\|sof\)$/\1/p' | sort -u)
+        | sed -n 's/^\(YN400GA7B027A\|YN400GA7B041C\)-[ABR][0-9][0-9.]*-B[0-9][0-9]*-[0-9]\{8\}-.*\.\(jic\|rpd\|sof\)$/\1/p' | sort -u)
     for model in $models; do
         # 版本键 = 类型字母之后的全部（<版本>-B<build>-<日期>-<速率>-<githash>），A/B/R 三类共用
         best_key=""; best_rank=""
@@ -1177,17 +1178,17 @@ if [ -d "$FW_SRC" ]; then
         cat > "$FW_OUT/README.md" <<'FWEOF'
 # 固件镜像
 
-文件名以型号段 `YN400GA7B041C`（YuanNIC-NH400-C）开头，
+文件名以型号段开头：`YN400GA7B027A` 是 YuanNIC-NH400-A，`YN400GA7B041C` 是 YuanNIC-NH400-C。
 `B<build>-<日期>` 是版本，与 `ynictrl -q` 读回的 VERSION 对应。烧之前先核对 `SHA256SUMS`。
 
 | 文件 | 用途 | 怎么烧 |
 |---|---|---|
-| `<型号>-A….jic` | 整片 flash 镜像（Factory boot + active） | JTAG：`tools/flash_and_init.sh --flash <文件名>`（掉电保持，配置器件 MX66U2G） |
+| `<型号>-A….jic` | 整片 flash 镜像（Factory boot + active） | JTAG：`tools/flash_and_init.sh --flash <文件名>`（掉电保持；配置器件 NH400-A 为 MT25QU02G、NH400-C 为 MX66U2G） |
 | `<型号>-R….rpd` | active 镜像 | 在线升级：`bin/ynictrl -c <型号> -a 0 -p <文件>`（`-a` 是网卡序号；只写 active 区，Factory 区不动）。**ynictrl 只能烧这个 .rpd** |
 | `<型号>-B….rpd` | Factory boot 镜像 | 一般不需要单独烧（`ynictrl -b` 写备份区）；整片恢复用 `.jic` |
 | `<型号>-R….sof` | active 镜像（易失） | JTAG 临时加载：`tools/flash_and_init.sh --sram <文件名>`，掉电恢复 flash 里的版本 |
 
-`flash_and_init.sh` 只认型号段为 `YN400GA7B041C` 的镜像名，`ynictrl` 按 `-c` 走流程，
+`flash_and_init.sh` 只认型号段为 `YN400GA7B027A` / `YN400GA7B041C` 的镜像名，`ynictrl` 按 `-c` 走流程，
 **两者都不读取板卡的实际型号来核对**——烧之前请自己确认（`ynictrl -q` 的型号、卡上标签）。
 FWEOF
         echo "  共 $fw_count 个镜像，校验和写入 firmware/SHA256SUMS"
