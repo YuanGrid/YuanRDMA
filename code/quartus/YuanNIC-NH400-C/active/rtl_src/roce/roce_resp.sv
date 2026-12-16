@@ -53,7 +53,16 @@ module roce_resp
     // 中途重发（重复 READ 的 PSN 不在原 READ 的起点）的首包 opcode。1 = MIDDLE / LAST（默认，上板用这个，与 CX7 / rxe 相同）；
     //   0 = FIRST / ONLY（改前，只给台子做对照：不建 READ 历史、不进 MAIN_DUP_RD，行为与改前逐拍相同）。
     //   两种取值的 AETH MSN 都是 QP 当前 MSN。
-    parameter int DUP_RD_MID = 1
+    parameter int DUP_RD_MID = 1,
+    // 重复 READ 复用（默认开，上板用这个）。0 = 原规则（重复 READ 一律开新一轮、整轮作废），只给台子做阴性对照。
+    // 1 = 两条一起用：
+    //   1) 作废范围收窄：旧条目只作废「下一包 PSN ≥ 该 QP 最近一轮的起点」的部分（输出状态机的 out_stale_q 里多一个
+    //      `out_psn >= qp_rd_start` 判据：按下一包 PSN），新一轮不会重新生成、请求方还在等的包照发；
+    //   2) 复用：重复 READ 的 PSN 落在该 QP 的窗口 [qlo, qhi)（已受理、还没发出的响应 PSN 连续区间）里时直接用排队的那一份，
+    //      不入队、不换读响应代号、不回 ACK。请求方超时补发不会再把整轮排队响应作废——板上 16 QP × 1 MiB 丢整条消息、
+    //      implied NAK 自持的那一环就断在这里。见「读响应窗口」一段。
+    // 只在 DUP_RD_CEASE != 0 时生效（DUP_RD_CEASE = 0 的对照保持改前行为）。
+    parameter int DUP_RD_REUSE = 1
 )(
     input  wire                    clk,
     input  wire                    rst,
@@ -267,6 +276,27 @@ module roce_resp
     // 位宽 8：同一 QP 的条目只进一条 FIFO（线路 32 / lb 128 深），每次 +1 都伴随一个重复请求条目排在旧条目之后，
     //   旧条目还在时代号最多前进 128 + 1 次（lb FIFO 满 + 主状态机手里一个），256 不会绕回撞上。
     reg  [RD_GEN_W-1:0] qp_rd_gen  [LANE_QPS];   // 留在寄存器：输出状态机按条目变址读（见输出状态机的 out_stale_q）
+    // ---- 读响应窗口（DUP_RD_REUSE）
+    // 每个 QP 一个「已受理、还没发出」的读响应 PSN 连续区间 [qlo, qhi)。重复 READ 的 PSN 落在里面 = 请求方要的那一份
+    // 还在排队，直接复用它：不入队第二份、不换读响应代号、不作废任何条目。
+    //   qlo   = 最小未发 PSN。输出状态机每发一包 READ 响应、且发到的 PSN 正好是 qlo 时 +1（回卷后排在队里的旧跨度
+    //           可能从更高的 PSN 先发，那些 PSN 归补发的条目，qlo 不动）。重开一轮时回卷到重复请求的 PSN。
+    //   qhi   = 区间末端，直接用工作副本 dup_end（CUR 组 RAM 里的那个字段，MAIN_IDLE 装载、包尾整字写回），
+    //           不再另存一份。重开一轮 / 窗口从新请求重新起算 = 该请求的 PSN + 包数；
+    //           受理的 READ 起点正好是 qhi 时延伸（真的连续）、跨过空洞（中间的 SEND / WRITE 或被作废的跨度）不延伸。
+    //           某一跨度的最后一包发出后 qlo = qhi（窗口关闭），再来同一条 READ 的重复请求就走「新一轮」，
+    //           与改前一致：请求方已经收过的东西不会再回一遍。
+    //   qstart= 最近一次重开轮的起点 PSN，只给输出状态机用：只中止起点 PSN ≥ qstart 的旧条目，起点更早的照发。
+    // qlo / qstart 在寄存器里：分类 / 输出状态机都按 32 项变址读；写只在主状态机那块（输出侧给组合脉冲），单驱动。
+    // qsc（QP 状态变化）不清这两项：旧窗口要等该 QP 排队的响应发完（qlo 追上 qhi）才自然失效，期间最坏是多丢一条
+    //   请求方重发的响应，它再重发一次、等队列排空就命中不了旧窗口了——自愈，不挂死。
+    reg  [23:0] qp_rd_qlo   [LANE_QPS];
+    reg  [23:0] qp_rd_start [LANE_QPS];
+    // 输出状态机报给主状态机的「刚刚真正发出去一包读响应」（OUT_EMIT 握手那一拍寄存一拍）。主状态机据此把 qlo 往前推。
+    // 寄存一拍是为了单向：qlo 只在主状态机那一块写，输出块只读 entry / out_psn。
+    reg              out_rd_pkt_q;
+    reg  [QP_LW-1:0] out_rd_qp_q;
+    reg  [23:0]      out_rd_psn_q;
     // ---- READ 历史（判重复 READ 是不是中途重发）
     // 每 QP 记最近 RDH_N（16）条受理的新 READ：{起始 PSN, 包数}，环形写（qp_rdh_wp），qp_rdh_cnt = 有效条数（饱和 16）。
     // 16 够用：本端 max_dest_rd_atomic ≤ 16（驱动 clamp），请求方在途 READ 不超过它；会被重发的 READ 都还在途，
@@ -779,9 +809,17 @@ module roce_resp
     } response_entry_t;
     response_entry_t       response_in, response_out;
     reg         response_in_valid;
+    // 条目已在 response_in 描述（还没交出去）——覆盖 response_in_valid 与「快路径把条目留在 FIFO 入口、
+    // 自己去 MAIN_WRITE_BACK 了」那个空档（resp_pending）。窗口延伸 / 复用判据要用它（见「读响应窗口」）。
+    reg         response_in_desc;
+    always @(posedge clk) response_in_desc <= !rst && (response_in_valid || resp_pending);
     // 本模块自己压进回包 FIFO、尚未被接收的条目。FINISH 快路径会在回包还没走掉时就回到 IDLE，
     // 所以 MAIN_ACK 不能再靠 response_in_valid 判断「是不是我的回包」——那可能是上一包的在途响应。
     reg         resp_pending;
+    // 本包在 MAIN_ACK 里压进 FIFO 的那一条：置 1 到它被 FIFO 接收为止。resp_pending 在 FIFO 满时可能是上一包的
+    // （上一个条目 valid 一直挂着），拿它判「本包已交接」会让本条根本不入队、直接去 WRITE_BACK（整条读响应被
+    // 跳过，板上 16 QP 满队列时丢整条 1 MiB 消息的形态）。
+    reg         ack_enq;
     // ---- 回包 FIFO（两条：线路与本机环回）
     // 线路回包进 u_response_fifo（原来那条），本机目的（环回）回包进 u_lb_response_fifo。为什么拆：
     //   本机环回的 READ 响应要受环回信用门控（输出状态机每个 chunk 看 lb_xoff）。只有一条 FIFO 时，被挡住的环回 READ
@@ -973,6 +1011,14 @@ module roce_resp
     wire        dup_restart  = (DUP_RD_CEASE == 3) ? is_read_request : dup_q_delta[23];
     // 本重复请求之后的 PSN：READ 占 read_packet_count 个（与 fin_expected_psn 同一个量），其余 1 个。
     wire [23:0] dup_req_end  = header.psn + (is_read_request ? read_packet_count : 24'd1);
+    // 复用判据（见「读响应窗口」）：重复 READ 的 PSN 落在本 QP 的窗口 [qlo, qhi) 里 = 请求方要的那一份还在排队。
+    // qhi 就是工作副本 dup_end（从 CUR 组 RAM 装进来，重开一轮 / 延伸时同拍更新）。差值按 24 位模算：正常窗口（不到
+    //   2^23 包）为正；窗口已关（qlo == qhi）为 0；qlo 漂到 qhi 之后为巨值——用最高位挡掉，不会误判成命中。
+    wire [QP_LW-1:0] dup_rd_qp  = qp_index[QP_W-1:LANE_BITS];
+    wire [23:0]      rd_win_len = dup_end - qp_rd_qlo[dup_rd_qp];
+    wire [23:0]      rd_dup_dp  = header.psn - qp_rd_qlo[dup_rd_qp];
+    wire             rd_dup_hit = (DUP_RD_REUSE != 0) && (DUP_RD_CEASE != 0) && is_read_request &&
+                                  !rd_win_len[23] && (rd_dup_dp < rd_win_len);
 
     // ------------------------------------------------------------ 包尾的下一值（组合）
     // FINISH / ACK / WRITE_BACK 三态的输入全部来自工作副本和 header，彼此没有先后依赖，
@@ -1037,6 +1083,14 @@ module roce_resp
         qpd_wd_cur.cursor_key  <= fin_cursor_key;     qpd_wd_cur.cursor_address <= fin_cursor_address;
         qpd_wd_cur.cursor_remaining <= fin_cursor_remaining; qpd_wd_cur.cursor_offset <= fin_cursor_offset;
         qpd_wd_cur.cursor_wqe_index <= cursor_wqe_index;     qpd_wd_cur.dup_end <= dup_end;
+        // 走到这里的 READ 一定是受理成功、已在下面入队的（翻译失败的 READ 走 ACK / DRAIN，不经这里），
+        //   窗口末端跟上它的跨度。连续受理时 dup_end 原本就等于 header.psn，这只是延伸；不连续时分类那一拍已把
+        //   窗口从这条 READ 重新起算，这里给出的正是它的末端。窗口与队列里的条目一一对应，不会出现「窗口说有、
+        //   队列里没有」而把重复请求吃掉。
+        if (DUP_RD_REUSE != 0 && is_read_request) begin
+            dup_end            <= dup_req_end;
+            qpd_wd_cur.dup_end <= dup_req_end;
+        end
         qp_rq_consumer[qp_index[QP_W-1:LANE_BITS]] <= rq_consumer;
         qp_message_active[qp_index[QP_W-1:LANE_BITS]] <= fin_message_active;
         if (fin_send_response) begin
@@ -1176,6 +1230,7 @@ module roce_resp
         if (response_in_valid && response_in_ready) begin
             response_in_valid <= 1'b0;
             resp_pending      <= 1'b0;
+            ack_enq           <= 1'b0;
         end
         qp_set_error_main_v    <= 1'b0;
         event_duplicate        <= 1'b0;
@@ -1239,6 +1294,7 @@ module roce_resp
             cqe_valid   <= 1'b0;
             response_in_valid <= 1'b0;
             resp_pending      <= 1'b0;
+            ack_enq           <= 1'b0;
             page_valid  <= 1'b0;      // 页缓存随复位清空
             page_next_valid  <= 1'b0;
             spage_valid      <= 1'b0;
@@ -1255,6 +1311,11 @@ module roce_resp
             // access error 快照的「已锁存」标志：软件写窗口基址或复位清；与 capture 在同一 always 块里，
             // capture 分支（MAIN_TRANSLATE_WAIT）后写，优先级更高。
             if (dbg_access_snapshot_clr) acc_err_seen <= 1'b0;
+            // 上一拍真正发出去了一包读响应，且它的 PSN 正好是窗口下界 → 下界前移一格。
+            //   按到达顺序发出时 qlo 一路跟着走，发到最后正好等于 qhi（窗口自然关闭）；乱序 / 补发的跨度不动 qlo。
+            //   本语句在 case 之前：同拍的重开轮（下面写 qlo）与块尾 rst_qa 都覆盖它。
+            if (DUP_RD_REUSE != 0 && out_rd_pkt_q && (out_rd_psn_q == qp_rd_qlo[out_rd_qp_q]))
+                qp_rd_qlo[out_rd_qp_q] <= out_rd_psn_q + 24'd1;
             case (main_state)
             // QPC 读 roce_tbl 的 M20K 寄存读口（地址 = rx_header.qp_index，恒发），装载拆成
             // 「命中就直接装 / 未命中先 MAIN_LOAD 一拍」两条路：
@@ -1313,6 +1374,15 @@ module roce_resp
                     payload_drain   <= 1'b1;
                 end else if (psn_delta != 24'd0 && psn_delta[23]) begin          // 重复包
                     event_duplicate <= 1'b1;
+                    if (rd_dup_hit) begin
+                        // 这一份还在排队（窗口 [qlo, qhi) 里）、迟早会按原顺序发出去——不再入队第二份、不换读响应
+                        //   代号、不作废任何条目、不回 ACK，直接收尾。请求方的超时补发 / 完整一轮重发命中排队条目时
+                        //   都走这里，整批在排队的响应不会被作废（板上 16 QP × 1 MiB 丢整条消息的那一环）。
+                        // 不更新 dup_end / qlo：窗口保持原样，同一 PSN 的连续几个重复请求都还能命中。
+                        // dup_act / dup_wr_late 也不动：本轮标记与包尾写回照原样。
+                        done_reg    <= 1'b1;
+                        main_state  <= MAIN_WRITE_BACK;
+                    end else begin
                     // 记本轮队尾；早于队尾 = 新一轮重发，读响应代号 +1（数组直接写，输出状态机隔一拍就看得到）。
                     // rd_gen 工作副本同拍 +1，MAIN_ACK 入队的条目带新代号。
                     if (DUP_RD_CEASE != 0) begin
@@ -1322,6 +1392,10 @@ module roce_resp
                         if (dup_restart) begin
                             qp_rd_gen[qp_index[QP_W-1:LANE_BITS]] <= rd_gen + 1'b1;
                             rd_gen                                <= rd_gen + 1'b1;
+                            // 新一轮的窗口 = [本请求 PSN, 本请求 PSN + 包数)。qhi 走 dup_end（上面已写）。
+                            //   在 qlo 之前的条目（起点更早、请求方还在等的）不归这个窗口，由一个更早的 qstart 保护。
+                            qp_rd_qlo[qp_index[QP_W-1:LANE_BITS]]   <= header.psn;
+                            qp_rd_start[qp_index[QP_W-1:LANE_BITS]] <= header.psn;
                         end
                     end
                     if (is_read_request) begin
@@ -1333,6 +1407,7 @@ module roce_resp
                         need_ack  <= 1'b1;
                         ack_psn <= expected_psn - 24'd1;
                         main_state      <= MAIN_ACK;
+                    end
                     end
                 end else if (psn_delta != 24'd0) begin                       // 超前：NAK 一次
                     event_sequence_error <= 1'b1;
@@ -1351,6 +1426,21 @@ module roce_resp
                     // 按 ePSN 来的请求（新请求）结束重发轮，q_end 回到 ePSN。只在确有变化时写，UD 的 delta 恒 0 也走这里，无害。
                     if (DUP_RD_CEASE != 0 && dup_act) dup_act <= 1'b0;
                     dup_wr_late <= 1'b1;    // 本拍写 dup_act（无论置 1 还是清 0）：同拍的 qsc 让位
+                    // 新请求（PSN == ePSN）对窗口的影响。
+                    //   READ 的起点正好接在 dup_end 上：真的连续，窗口在包尾延伸（见 fin_fast_path），这里不动。
+                    //   READ 的起点不在 dup_end 上：中间夹过 SEND / WRITE 或被作废的跨度，窗口从这条 READ 重新起算
+                    //     （不这样，旧窗口的 qlo 再也等不到同 PSN 的发出脉冲，窗口就永久挂住、复用对这条 QP 失效）。
+                    //     qstart 同写：新窗口之前的条目不是这一轮要作废的（这里也不换代）。
+                    //   非 READ（SEND / WRITE）：READ 跨度到此为止，窗口关掉（qlo = qhi）。
+                    if (DUP_RD_REUSE != 0) begin
+                        if (is_read_request) begin
+                            if (header.psn != dup_end) begin
+                                qp_rd_qlo[dup_rd_qp]   <= header.psn;
+                                qp_rd_start[dup_rd_qp] <= header.psn;
+                            end
+                        end else if (qp_rd_qlo[dup_rd_qp] != dup_end)
+                            qp_rd_qlo[dup_rd_qp] <= dup_end;
+                    end
                     if (!length_ok && !is_read_request) begin
                         need_error <= 1'b1; need_ack <= 1'b1; syndrome <= AETH_NAK_INV;
                         main_state <= MAIN_ACK;
@@ -1701,16 +1791,21 @@ module roce_resp
                 // 之后经 MAIN_DRAIN / MAIN_WRITE_BACK 写回 qp_nak_sent。syndrome 每包在 MAIN_CLASSIFY 先置 AETH_ACK，
                 // 只有 RNR 分支会把 [7:5] 置成 001，所以别的路径不受影响；本态停留多拍时重复置 1 是幂等的。
                 if (syndrome[7:5] == 3'b001) nak_sent <= 1'b1;
-                // 入队条件改用 resp_pending：FINISH 快路径会把回包留在 FIFO 入口就回 IDLE，
-                // 那时 response_in_valid 可能仍是上一包的在途条目，用它会误判成本包已入队。
+                // 入队判据只看「有没有本模块的条目还卡在 FIFO 入口」（resp_pending / response_in_valid），
+                // 但收尾判据必须是**本包**压进去的那一条（ack_enq）。resp_pending 在 FIFO 满时属于上一包：上一包
+                // FINISH 快路径把条目留在入口就回 IDLE 了，下一条的 MAIN_ACK 看到它 valid 就以为自己也交接完，
+                // 本条不入队、不回 ACK，整条读响应被跳过（板上 16 QP × 1 MiB 满队列丢整条消息的那一环）。
                 if ((need_ack || is_read_request) && !resp_pending && !response_in_valid) begin
                     response_in_valid <= 1'b1;            // 条目字段见 response_in 装载块（MAIN_ACK 取 need_ack / msn）
                     resp_pending      <= 1'b1;
+                    ack_enq           <= 1'b1;
                     if (syndrome == AETH_ACK) event_tx_ack <= !(is_read_request && !need_ack);
                     else                 event_tx_nak <= 1'b1;
                 end
                 // 本条已进 FIFO 就算交接完成；FIFO 入口的 valid 由顶部统一撤。
-                if (resp_pending && response_in_valid) begin
+                // ack_enq 在这里清：本条还卡在 FIFO 入口时就离开 MAIN_ACK，下一包的 MAIN_ACK 不能把它当成自己的。
+                if (ack_enq) begin
+                    ack_enq <= 1'b0;
                     // payload 已在 MAIN_WRITE_DATA 收完、且不需要置 QP 错误时，DRAIN 只是空转一拍，
                     // 直接进 WRITE_BACK。
                     main_state <= (payload_consumed && !need_error) ? MAIN_WRITE_BACK : MAIN_DRAIN;
@@ -1776,6 +1871,8 @@ module roce_resp
                 qp_rq_consumer[lq]       <= 16'd0;
                 qp_message_active[lq]    <= 1'b0;
                 qp_rd_gen[lq]            <= '0;
+                qp_rd_qlo[lq]            <= '0;      // 窗口随 QP 复位整体作废（dup_end 在 RAM 里由 qpd_init_cur 归零）
+                qp_rd_start[lq]          <= '0;
             end
         end
     end
@@ -1849,9 +1946,16 @@ module roce_resp
     //   它与已交给 roce_tx 的任务一样算「已发出」。
     // 中止的动作：线路条目在装载时已弹出，直接回 OUT_IDLE；lb 条目还在 lb FIFO 队头，弹掉（lbp_valid 在恢复时已清）。
     reg          out_stale_q, out_fresh;
+    // 作废范围收窄——按**下一包**的 PSN（out_psn）判：新一轮从 qstart 起会重新生成 ≥ qstart 的包，
+    //   旧条目里这些包作废（含在途流的剩余部分，C9-110）；< qstart 的包新一轮不会再生成、请求方还在等，照发。
+    //   READ_CHUNK 紧接 EMIT 那一拍 out_stale_q 还是刚发那一包的 PSN（晚一拍），跨 qstart 的那一包由
+    //   OUT_TRANSLATE_WAIT 的中止点兜住，不会多出旧包。
+    //   输出状态机只读 qp_rd_start（主状态机写）；DUP_RD_REUSE = 0 时退化成改前的「代号不符就作废」。
+    wire [QP_LW-1:0] out_entry_qp = entry.qp_index[QP_W-1:LANE_BITS];
     always @(posedge clk)
         out_stale_q <= (DUP_RD_CEASE != 0) && entry.is_read &&
-                       (qp_rd_gen[entry.qp_index[QP_W-1:LANE_BITS]] != entry.rd_gen);
+                       (qp_rd_gen[out_entry_qp] != entry.rd_gen) &&
+                       ((DUP_RD_REUSE == 0) || (out_psn >= qp_rd_start[out_entry_qp]));
     // 模式 2（near-miss）：只在本条目一包都没发时丢（= 只丢排队条目），发过包的在途流照发。
     wire         rd_abort    = out_stale_q && !out_fresh && ((DUP_RD_CEASE != 2) || out_first);
     wire         rd_abort_tw = rd_abort && (DUP_RD_CEASE != 4);
@@ -1885,6 +1989,10 @@ module roce_resp
         lb_out_ready       <= 1'b0;
         lback_out_ready    <= 1'b0;
         out_fresh          <= 1'b0;
+        // 这一拍真正交出去一包读响应（OUT_EMIT 握手成功）→ 寄存 QP 与 PSN，主状态机下一拍据此推 qlo。
+        out_rd_pkt_q <= !rst && (out_state == OUT_EMIT) && entry.is_read && tx_job_valid && tx_job_ready;
+        out_rd_qp_q  <= lbq_dec_q;
+        out_rd_psn_q <= out_psn;
         // lb_xoff 先在本模块寄存一拍（顶层同步器只扇出到各 lane 的 lb_xoff_q）；逃生 = 主状态机正等着往满的 lb FIFO 压条目。
         lb_xoff_q <= !rst && LB_RESP_GATE && lb_xoff;
         lb_esc_q  <= !rst && response_in_valid && response_in_lb && !response_in_ack && !lb_in_ready;
