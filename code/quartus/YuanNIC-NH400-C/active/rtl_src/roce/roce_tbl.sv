@@ -155,10 +155,13 @@ module roce_tbl
     //   = 4 Mbit。M20K 是 512×40，一项 64 位要 2 块、65536 深要 128 行 → 每 bank 256 块，
     //   双 bank 512 块/实例；roce_tbl 每 lane 一份（4 lane）= 2048 块（原 128）。预算 13272 够。
     //   位宽用 localparam 派生（MTT_IDX_W / MTT_ADDR_W），别写死 12:0 / 11:0。
-    // MTT 每项存完整 64 位地址。MTT40（每项只存 PA[51:12]）暂不启用，
-    //   它带 CAPS2[9] 与新的拒绝语义，属于协议面变更，要与驱动 / provider 配套升级。
-    (* ramstyle = "no_rw_check,m20k" *) reg [63:0] mtt_even_bank [MTT_NUM/2];
-    (* ramstyle = "no_rw_check,m20k" *) reg [63:0] mtt_odd_bank [MTT_NUM/2];
+    // MTT40（CAPS2[9]）：每项只存 PA[51:12]（MTT_PA_W = 40 位）。原来声明 64 位、综合裁掉不用的低 12 位后实存 52 位
+    //   （2K×10 方式 6 列 × 32 行 = 每 bank 192 块，按布局布线报告）；40 位是 4 列 = 每 bank 128 块，4 lane × 2 bank 共省 512 块。
+    //   x86-64 / ARMv8 物理地址最多 52 位；驱动把设备 DMA mask 设成 52 位，开 IOMMU 时 IOVA 也在 mask 以内。
+    //   写 MTT 时 8 项里任何一项 PA[63:52] ≠ 0 就整组拒绝（table_error，一项都不写），不静默截位。
+    localparam int MTT_PA_W = 40;
+    (* ramstyle = "no_rw_check,m20k" *) reg [MTT_PA_W-1:0] mtt_even_bank [MTT_NUM/2];
+    (* ramstyle = "no_rw_check,m20k" *) reg [MTT_PA_W-1:0] mtt_odd_bank [MTT_NUM/2];
 
     // 只引出本 lane 的 LCL_DEPTH 项，下标就是 lane 局部索引（原来按 QP_NUM 全局下标展开、非属主项恒 RESET / 0）。
     //   消费方（roce_req / roce_resp / roce_engine）原来也只按常量 (lq << LANE_BITS) | LANE_ID 取本 lane 的切片，
@@ -199,7 +202,7 @@ module roce_tbl
     reg  [511:0] mtt_write_entries;
     reg          mtt_write_even, mtt_write_odd;
     reg  [MTT_ADDR_W-1:0] mtt_write_address;
-    reg  [63:0]  mtt_write_value;
+    reg  [MTT_PA_W-1:0] mtt_write_value;   // MTT40：PA[51:12]
 
     wire [23:0]  command_index = table_index;
     // lane 局部索引（= 全局 QP 索引去掉低 LIDX_LSB 位）。全表模式取 [QP_W-1:0]，逐位同缩容前。
@@ -214,6 +217,16 @@ module roce_tbl
     wire         index_valid_mtt = (command_index[2:0] == 3'd0) &&
                                    (command_index_ext + 25'd8 <= 25'(MTT_NUM));
     wire         index_valid_cqc = (command_index < CQ_NUM);
+    // MTT40：8 项里任何一项 PA[63:52] ≠ 0 → 整组拒绝。与 mpt_mtt_base_bad 一样直接看 table_write_data（CMD_DATA 寄存器，
+    //   表命令那一拍之前就已写好）；只进 table_error 与「开不开始写」的判定，mtt_write_entries 的装载不受它控制（见 TBL_MTT 分支）。
+    wire [7:0]   mtt_pa_hi_bad_e;
+    genvar mtt_chk;
+    generate
+        for (mtt_chk = 0; mtt_chk < 8; mtt_chk = mtt_chk + 1) begin : gen_mtt_pa_chk
+            assign mtt_pa_hi_bad_e[mtt_chk] = |table_write_data[mtt_chk*64 + 12 + MTT_PA_W +: 64 - 12 - MTT_PA_W];
+        end
+    endgenerate
+    wire         mtt_pa_hi_bad = |mtt_pa_hi_bad_e;
     // CQC 下标显式按 CQ_W 切，宽度由 CQ_NUM 决定，不再写死 4 位。
     wire [CQ_W-1:0] command_cq = command_index[CQ_W-1:0];
     // MTT 扩池：MPT 的 mtt_base 是 32 位，但池里只有 MTT_NUM 项。写 MPT 时就拒绝越界 base，
@@ -309,7 +322,7 @@ module roce_tbl
             for (entry = 0; entry < CQ_NUM; entry = entry + 1) cqc[entry].valid <= 1'b0;
         end else if (mtt_write_busy) begin
             mtt_write_address   <= MTT_ADDR_W'((mtt_write_base + MTT_IDX_W'(mtt_write_step)) >> 1);
-            mtt_write_value   <= mtt_write_entries[mtt_write_step*64 +: 64];
+            mtt_write_value   <= mtt_write_entries[mtt_write_step*64 + 12 +: MTT_PA_W];   // MTT40：PA[51:12]
             mtt_write_even <= (mtt_write_step[0] == 1'b0);
             mtt_write_odd <= (mtt_write_step[0] == 1'b1);
             mtt_write_step    <= mtt_write_step + 3'd1;
@@ -352,15 +365,19 @@ module roce_tbl
                          end else
                              table_read_data[223:0] <= {mpt_mtt_base[command_index[5:0]], mpt_length[command_index[5:0]], mpt_virtual_address[command_index[5:0]],
                                                   mpt_key[command_index[5:0]], mpt_flags[command_index[5:0]]};
-                TBL_MTT: if (!index_valid_mtt) table_error <= 1'b1;
+                TBL_MTT: begin
+                         // MTT40：装载不看判定结果（只在 mtt_write_busy 期间被读，拒绝 / 出错时装了也没人用），
+                         //   PA 高位检查只进 table_error 与 busy 的判定，不加到 512 位装载使能上。
+                         mtt_write_entries <= table_write_data;
+                         if (!index_valid_mtt || (table_write_enable && mtt_pa_hi_bad)) table_error <= 1'b1;
                          else if (table_write_enable) begin
                              table_ack  <= 1'b0;          // 8 拍写完再应答
                              mtt_write_busy <= 1'b1;
                              mtt_write_step    <= 3'd0;
                              // 按 MTT_IDX_W 切，不写死 13 位：扩池后写 MTT[8192] 才不会落进 MTT[0]。
                              mtt_write_base <= command_index[MTT_IDX_W-1:0];
-                             mtt_write_entries <= table_write_data;
                          end
+                     end
                 TBL_CQC: if (!index_valid_cqc) table_error <= 1'b1;
                          else if (table_write_enable) begin
                              // CQ 下标按 CQ_W 切（16 时 4、64 时 6）。原来写死 [3:0]，
@@ -521,7 +538,7 @@ module roce_tbl
     reg           stage3_valid, stage3_ok, stage3_index_odd;
     reg  [CLIENT_W-1:0] stage3_client;
     reg  [11:0]   stage3_va_page_offset;
-    reg  [63:0] even_bank_data, odd_bank_data;
+    reg  [MTT_PA_W-1:0] even_bank_data, odd_bank_data;   // MTT40：PA[51:12]
     always @(posedge clk) begin
         stage3_valid     <= stage2b_valid;
         stage3_client     <= stage2b_client;
@@ -537,8 +554,9 @@ module roce_tbl
         translate_response <= '0;
         if (stage3_valid && !rst) translate_response[stage3_client] <= 1'b1;
         translate_error <= !stage3_ok;
-        translate_physical_address0 <= {(stage3_index_odd ? odd_bank_data[63:12] : even_bank_data[63:12]), stage3_va_page_offset};
-        translate_physical_page1 <= {(stage3_index_odd ? even_bank_data[63:12] : odd_bank_data[63:12]), 12'd0};
+        // MTT40：PA[63:52] 恒 0（写入时已拒绝高位非 0 的项），与原来存 64 位时对合法项逐位相同
+        translate_physical_address0 <= {12'd0, (stage3_index_odd ? odd_bank_data : even_bank_data), stage3_va_page_offset};
+        translate_physical_page1 <= {12'd0, (stage3_index_odd ? even_bank_data : odd_bank_data), 12'd0};
     end
 endmodule
 `default_nettype wire

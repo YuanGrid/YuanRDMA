@@ -81,11 +81,12 @@ package roce_pkg;
     //   [4] VLAN / GID 表（REG_VLAN_CTRL、REG_GID_IP/L2(i)、QPC dw14）
     //   [5] REG_DBG_RX_DROP 与计数器 DBG_RX_DROP 存在（收方向按类型丢 ACK / NAK 的调试开关）
     //   [7] REG_ADP[1] LB_NO_ADP 存在（本机目的 QP 是否走 ADP 短档的运行时开关）
+    //   [9] MTT40：MTT 每项只存 PA[51:12]；写 MTT 时 8 项里任何一项 PA[63:52] ≠ 0 整组拒绝（table_error）。
+    //       驱动只认带这一位的镜像，并把设备 DMA mask 设成 52 位（yuanrdma_hw.h YNRDMA_CAPS2_MTT40）
     localparam logic [19:0] REG_CAPS2      = 20'h00024;
     // [8] QP16 = QPN 减法映射（qp_index = QPN − 128，基址不必按 QP 数对齐）、CQE dw1 qp_idx 在 [31:16]（16 位）、
     //   访问错快照 qp 字段 {[223:216], [19:13]}、DCQCN A_STATUS_GRP（0x0B58）。驱动 / 工具据此按 REG_CAPS[7:0] 的 QP 数工作。
-    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF | 32'h0000_0010 | 32'h0000_0100;   // [0][1][2][3][5][7] | [4] VLAN | [8] QP16
-    // [9] MTT40 暂不置位（它改 MTT 存储与拒绝语义，要与驱动 / provider 配套升级）。
+    localparam logic [31:0] CAPS2_VALUE    = 32'h0000_00AF | 32'h0000_0010 | 32'h0000_0100 | 32'h0000_0200;   // [0][1][2][3][5][7] | [4] VLAN | [8] QP16 | [9] MTT40
     // RW 请求方 ADP 自适应短超时（roce_req）。CAPS2[1] = 0 的镜像读这里回 0xdeadbeef；CAPS2[2] = 0 的镜像 [31:18] 读 0、写无效。
     // 复位值 0x03310A03 = 对端 CX7（fw 28.39.1002，ADP 默认 profile 0）实测行为+ LB_NO_ADP 开。
     //   [0]     EN        复位 1：开（对齐 CX7 roce_adp_retrans_en 默认 1）；0 = 只按 QP ack_timeout 超时（IBTA C9-141）
