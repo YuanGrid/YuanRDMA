@@ -135,6 +135,7 @@ int neti_write_fwinfo(int model, u32 addr, const char *name, const char *sn);
 int neti_sernum_valid(const char *sn);
 int neti_sernum_present(const char *sn);
 int neti_altera_sernum_refresh(const char *sn);
+int neti_altera_mac_refresh(u8 port, const u8 *mac);
 int neti_altera_info_update(u32 addr, const char *fwinfo, const char *sn, char *old_sn);
 int neti_write_bootinfo(int model, u32 jump_addr, u32 img_addr, u8 num);
 int neti_read_bootinfo(int model, u32 img_addr, u8 *num);
@@ -997,7 +998,11 @@ int neti_write_mac(int model, u32 addr, u32 len,int if_id, char *buf)
 			goto neti_quit;
 		}
 		memset(fs_buf, 0, sizeof(u8) * NF_WRITE_SIZE);
-		altera_flash_read(addr, NF_WRITE_SIZE, fs_buf);
+		if(altera_flash_read(addr, NF_WRITE_SIZE, fs_buf) != XST_SUCCESS) {
+			printf("info sector read failed\n");
+			ret = XST_FAILURE;
+			goto neti_quit;
+		}
 		offset += (port) * NF_PORT_SIZE;
 		memcpy((fs_buf + offset), buffer, len);
 #if 0
@@ -1009,9 +1014,19 @@ int neti_write_mac(int model, u32 addr, u32 len,int if_id, char *buf)
 		}
 		printf("\n");
 #endif
-		altera_flash_erase(addr, NF_WRITE_SIZE);
-		altera_flash_write(addr , NF_WRITE_SIZE, fs_buf);
-		altera_flash_verify(addr , NF_WRITE_SIZE, fs_buf);
+		ret = altera_flash_erase(addr, NF_WRITE_SIZE);
+		if(ret == XST_SUCCESS)
+			ret = altera_flash_write(addr , NF_WRITE_SIZE, fs_buf);
+		if(ret == XST_SUCCESS)
+			ret = altera_flash_verify(addr , NF_WRITE_SIZE, fs_buf);
+		if(ret != XST_SUCCESS) {
+			printf("write mac address to flash failed\n");
+			goto neti_quit;
+		}
+		/* flash 写成功后让 FPGA 重读 info 扇区，否则 -q 读到的还是配置时装载的旧镜像（空 MAC） */
+		if(neti_altera_mac_refresh(port, buffer) != XST_SUCCESS)
+			printf("warning: mac address is in flash, but the adapter still reports the old one; "
+			       "it takes effect after the next power cycle\n");
 
 	} else {
 		Status = SpiFlashInit(&SpiInstance, SPI_DEVICE_ID);
@@ -1045,7 +1060,8 @@ int neti_write_mac(int model, u32 addr, u32 len,int if_id, char *buf)
 		Spi_Flash_write(&SpiInstance, addr, NF_WRITE_SIZE, fs_buf);
 		Spi_Flash_verify(&SpiInstance, addr, NF_WRITE_SIZE, fs_buf);
 	}
-	printf("set one mac address success\n");
+	if(ret == XST_SUCCESS)
+		printf("set one mac address success\n");
 
 neti_quit:
 	if(buffer) {
@@ -1873,6 +1889,38 @@ int neti_altera_sernum_refresh(const char *sn)
 	}
 	if(verbose)
 		printf("info registers still report \"%.*s\"\n", NF_SERNUM_LEN, (char *)got);
+	return XST_FAILURE;
+}
+
+/*
+ * 400G 板：让 FPGA 重新装载 info 扇区，并确认 MAC 已更新。
+ *
+ * 与序列号同理：驱动和 -q 读到的 MAC 不是 flash 本身，而是 FPGA 里的镜像
+ * （BAR 0x1600000 + port * NF_PORT_SIZE），只在配置完成后自动装载一次。
+ * 只写 flash 不重载时，-s 会报成功而 -q 仍是空 MAC，要等到下次上电才对上。
+ * 调用前本进程对 flash 的操作必须都已结束（重载期间 FPGA 占用 SDM mailbox）。
+ */
+int neti_altera_mac_refresh(u8 port, const u8 *mac)
+{
+	u8 got[MAC_ADDR_LENGTH];
+	int waited_ms;
+	int i;
+
+	altera_info_reload();
+	for(waited_ms = 0; waited_ms <= ALTERA_INFO_RELOAD_TIMEOUT_MS; waited_ms += 10) {
+		usleep(10 * 1000);
+		altera_info_ram_read((u32)port * NF_PORT_SIZE, MAC_ADDR_LENGTH, got);
+		if(memcmp(got, mac, MAC_ADDR_LENGTH) == 0) {
+			if(verbose)
+				printf("info registers refreshed after %d ms\n", waited_ms + 10);
+			return XST_SUCCESS;
+		}
+	}
+	if(verbose) {
+		printf("info registers still report ");
+		for(i = 0; i < MAC_ADDR_LENGTH; i++)
+			printf("%02x%s", got[i], (i + 1 < MAC_ADDR_LENGTH) ? ":" : "\n");
+	}
 	return XST_FAILURE;
 }
 
