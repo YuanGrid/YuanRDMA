@@ -36,7 +36,8 @@
 #define CARD_SN_PREFIX			"YN"	/* -n 写入的序列号必须以它开头 */
 #define CARD_SN_PREFIX_OLD		"MD"	/* 早期出厂的序列号，只用于识别与显示，不再允许写入 */
 #define CARD_MODEL_PREFIX_MD	"MD"	/* 旧 MD 型号（MD2X100GF27LA 等）升级件文件名的前缀 */
-#define CARD_MODEL_YN400G		"YN400GA7B041C"	/* 400G 板型号（YuanNIC-NH400-C），-c 与 -q 的 TYPE 共用 */
+#define CARD_MODEL_YN400G_A		"YN400GA7B027A"	/* YuanNIC-NH400-A（AGIB027，硬件版本 0），-c 与 -q 的 TYPE 共用 */
+#define CARD_MODEL_YN400G_C		"YN400GA7B041C"	/* YuanNIC-NH400-C（AGIB041，硬件版本 2），-c 与 -q 的 TYPE 共用 */
 #define CARD_VERSION_PREFIX		"ba"
 /*
  * 4 lane 引擎后 rpd 约 37MB，超过原来的 32MB；flash 是 2Gb(256MB)。
@@ -149,7 +150,7 @@ void usage(void)
 	printf("       %s [-h|--help] [-V|--version]\n", NF_PROGRAM_NAME);
 	printf("\n");
 	printf("  -c, --card model                Select the card model 400G/100G/25G/10G to be operated,\n");
-	printf("                                  model name is YN400GA7B041C/\n");
+	printf("                                  model name is YN400GA7B027A/YN400GA7B041C/\n");
 	printf("                                  MD2X100GF27LA/MD4X025GF27LB/MD4X025GF27LA/\n");
 	printf("                                  MD2X025GF27LA/MD4X010GF27LA\n");
 	printf("  -a, --adapter <num>             Select the Adapter to be operated,Use with -p/-s/-r\n");
@@ -189,7 +190,7 @@ void usage(void)
 	//printf("    ynictrl -c YN400GA7B041C -j 2\n");
 	printf("  fec enable\n");
 	printf("    ynictrl -c YN400GA7B041C -a 0 -i 0 -f enable\n");
-	printf("  (其余型号把 -c 后面的型号换掉即可，如 -c MD2X100GF27LA)\n");
+	printf("  (YuanNIC-NH400-A 把 -c 后面的型号换成 YN400GA7B027A，镜像也用 YN400GA7B027A- 开头的文件)\n");
 }
 
 
@@ -304,8 +305,8 @@ int neti_model_code(const char *model)
 	memcpy(name, model, len);
 	name[len] = '\0';
 
-	/* 400G 板 YN400GA7B041C，走 Altera QSPI flash 流程 */
-	if(strcmp(name, CARD_MODEL_YN400G) == 0) {
+	/* 400G 板 YN400GA7B027A（NH400-A）/ YN400GA7B041C（NH400-C），走 Altera QSPI flash 流程 */
+	if(strcmp(name, CARD_MODEL_YN400G_A) == 0 || strcmp(name, CARD_MODEL_YN400G_C) == 0) {
 		return MODEL_400G;
 	}
 
@@ -488,14 +489,14 @@ int neti_proname_valid_new(char cmd, const char *name)
 
 	if(cmd == 'p') {
 		pattern =
-			"^(YN400GA7B041C|MD[0-9]X[0-9]{3}G[FCW][0-9]{2}L[ABC])"	  // 型号（YN400GA7B041C / 旧 MD2X100GF27LA）
+			"^(YN400GA7B027A|YN400GA7B041C|MD[0-9]X[0-9]{3}G[FCW][0-9]{2}L[ABC])"	  // 型号（YN400GA7B027A / YN400GA7B041C / 旧 MD2X100GF27LA）
 			"-R[0-9]{2}\\.[0-9]{2}\\.[0-9]{2}"		   // 版本号（R25.06.07）
 			"-B[0-9]{4,}"								// 构建编号（B0029）
 			"-[0-9]{8}"								  // 日期（20250322）
 			"-[0-9a-zA-Z]+X[0-9D]+G-[0-9a-zA-Z]{8}\\..+$";					 // 结尾和扩展名
 	} else if(cmd == 'b') {
 		pattern =
-			"^(YN400GA7B041C|MD[0-9]X[0-9]{3}G[FCW][0-9]{2}L[ABC])"
+			"^(YN400GA7B027A|YN400GA7B041C|MD[0-9]X[0-9]{3}G[FCW][0-9]{2}L[ABC])"
 			"-[AB][0-9]{2}\\.[0-9]{2}\\.[0-9]{2}"
 			"-B[0-9]{4,}"
 			"-[0-9]{8}"
@@ -1160,8 +1161,8 @@ int neti_get_sys_info(int ifport)
 					}
 					printf("   TYPE        : ");
 					if(tspd == 4) {
-						/* 400G 板显示产品型号 */
-						printf("%s\n", CARD_MODEL_YN400G);
+						/* 400G 板显示产品型号：硬件版本 0 为 NH400-A，2 为 NH400-C，其他版本不支持 */
+						printf("%s\n", thw == 2 ? CARD_MODEL_YN400G_C : (thw == 0 ? CARD_MODEL_YN400G_A : "unknown"));
 					} else if((tspd >= 0) && (tspd <= 4) && (tif >= 0) && (tif <= 2)
 							&& (tbrd >= 0) && (tbrd <= 1) && (thw >= 0) && (thw <= 2)) {
 						snprintf(hw_info, sizeof(hw_info), "%s%dX%s%s%s%s",
@@ -2901,7 +2902,7 @@ int main(int argc, char *argv[])
 			case 'c':
 				flag = neti_model_code(optarg);
 				if(flag == MODEL_MIN) {
-					printf("card model error! should be YN400GA7B041C or MDxxxxxx\n");
+					printf("card model error! should be YN400GA7B027A, YN400GA7B041C or MDxxxxxx\n");
 					ret = XST_FAILURE;
 					goto quit_pro;
 				}
@@ -3024,7 +3025,7 @@ int main(int argc, char *argv[])
 					printf("optarg=%s,optind=%d,argv[optind]=%s\n", optarg, optind,
 						   argv[optind] ? argv[optind] : "(null)");
 				/*
-				 * 文件名本身就是升级件时直接用 optarg（YN400GA7B041C 镜像不含 "MD"，
+				 * 文件名本身就是升级件时直接用 optarg（YN400GA7B027A / YN400GA7B041C 镜像不含 "MD"，
 				 * 旧代码在这里会把 optarg 丢掉、拿 argv[optind] 顶替，而 -p 的参数已经
 				 * 被 optarg 吃掉，argv[optind] 可能是 NULL）。
 				 * "1 xxx.bin" / "MD..." 开头的旧用法（100G 多镜像）保持原样。
@@ -3133,7 +3134,7 @@ int main(int argc, char *argv[])
 					addr = ALTERA_HW_JUMPTABLE_ADDR;
 					addr1 = ALTERA_IMG_SECTOR_ADDR;
 				} else {
-					printf("card model error,should be YN400GA7B041C or 100G/25G model\n");
+					printf("card model error,should be YN400GA7B027A, YN400GA7B041C or 100G/25G model\n");
 					ret = XST_FAILURE;
 					goto quit_pro;
 				}
@@ -3166,7 +3167,7 @@ int main(int argc, char *argv[])
 				} else if(flag == MODEL_400G) {
 					addr = ALTERA_IMG_SECTOR_ADDR;
 				} else {
-					printf("card model error,should be YN400GA7B041C or 100G/25G model\n");
+					printf("card model error,should be YN400GA7B027A, YN400GA7B041C or 100G/25G model\n");
 					ret = XST_FAILURE;
 					goto quit_pro;
 				}

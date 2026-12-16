@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * yuanrdma_hw.h - YuanNIC-NH400-C RoCEv2 引擎的硬件接口（CSR、WQE、CQE、表项格式）
+ * yuanrdma_hw.h - YuanNIC-NH400（A / C） RoCEv2 引擎的硬件接口（CSR、WQE、CQE、表项格式）
  *
  * 内核驱动、rdma-core provider 共用；RTL 侧对应 code/release/src/roce/roce_pkg.sv，
  * 两边改动必须同步。所有多字节字段为小端（host 序），除非注明 "网络序"。
