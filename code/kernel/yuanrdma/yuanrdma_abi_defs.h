@@ -8,9 +8,12 @@
 
 #include <linux/types.h>
 
-#define YUANRDMA_ABI_VERSION 1
+/* 2：CQE dw1 qp_idx 16 位、qp_table 按 max_qp 动态分配、只配 CAPS2[8] QP16 / [9] MTT40 的镜像。
+ * 内核与 provider 必须配套：版本号不同时 libibverbs 不会把 provider 绑到设备上，不会按旧格式静默工作。 */
+#define YUANRDMA_ABI_VERSION 2
 
-/* alloc_ucontext 返回：doorbell 页（4 KB，非缓存映射） */
+/* alloc_ucontext 返回：doorbell 页（4 KB，非缓存映射）。
+ * max_qp：镜像的 QP 数（REG_CAPS[7:0]），provider 按它开 qp_table、判 CQE 里的 qp_idx。 */
 struct yuanrdma_alloc_ucontext_resp {
 	__aligned_u64 doorbell_mmap_key;
 	__u32 max_qp;

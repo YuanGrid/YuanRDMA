@@ -148,7 +148,7 @@ static int yuanrdma_query_device(struct ib_device *ibdev, struct ib_device_attr 
 	attributes->vendor_id = YNRDMA_PCI_VENDOR_ID;
 	attributes->vendor_part_id = dev->pdev->device;
 	attributes->hw_ver = dev->pdev->revision;
-	attributes->max_qp = YNRDMA_MAX_QP;
+	attributes->max_qp = dev->max_qp;	/* 镜像的 QP 数（REG_CAPS[7:0]） */
 	attributes->max_qp_wr = min(YUANRDMA_MAX_SQ_DEPTH, YUANRDMA_MAX_RQ_DEPTH) - 1;
 	attributes->max_send_sge = YUANRDMA_GSI_MAX_SGE;	/* 用户态 QP 只给 1，内核 QP1 要 2（见 create_qp） */
 	attributes->max_recv_sge = YUANRDMA_GSI_MAX_SGE;
@@ -159,7 +159,7 @@ static int yuanrdma_query_device(struct ib_device *ibdev, struct ib_device_attr 
 	attributes->max_pd = 65535;
 	attributes->max_qp_rd_atom = 16;	/* 请求方最多 16 个在途 READ（QPC max_rd 4 bit） */
 	attributes->max_qp_init_rd_atom = 16;
-	attributes->max_res_rd_atom = 16 * YNRDMA_MAX_QP;
+	attributes->max_res_rd_atom = 16 * dev->max_qp;
 	attributes->atomic_cap = IB_ATOMIC_NONE;
 	attributes->local_ca_ack_delay = 16;
 	attributes->max_pkeys = 1;
@@ -282,6 +282,7 @@ static struct rdma_user_mmap_entry *yuanrdma_insert_mmap(struct yuanrdma_ucontex
 
 static int yuanrdma_alloc_ucontext(struct ib_ucontext *ibcontext, struct ib_udata *udata)
 {
+	struct yuanrdma_dev *dev = to_yuanrdma_dev(ibcontext->device);
 	struct yuanrdma_ucontext *context = to_yuanrdma_ucontext(ibcontext);
 	struct yuanrdma_alloc_ucontext_resp response = {};
 	int ret;
@@ -292,7 +293,7 @@ static int yuanrdma_alloc_ucontext(struct ib_ucontext *ibcontext, struct ib_udat
 	if (!context->doorbell_entry)
 		return -ENOMEM;
 	response.doorbell_mmap_key = rdma_user_mmap_get_offset(context->doorbell_entry);
-	response.max_qp = YNRDMA_MAX_QP;
+	response.max_qp = dev->max_qp;
 	response.max_cq = YNRDMA_MAX_CQ;
 	ret = ib_copy_to_udata(udata, &response, min(udata->outlen, sizeof(response)));
 	if (ret)
@@ -464,6 +465,8 @@ static bool yuanrdma_access_supported(int access_flags)
  *     或 dma-buf 没 pin/map 成功时的典型表现。MTT 里写 0 不会在注册期报错，
  *     数据面会把读写静默发到物理地址 0，事后极难定位。
  *   - 低 12 位非 0：硬件 MTT 项只存 4 KB 页首地址，非对齐会指向错误的页。
+ *   - 不小于 2^52：硬件 MTT 项只存 PA[51:12]（CAPS2[9] MTT40），写进去会被整组拒绝。probe 已把 DMA mask
+ *     设成 52 位，正常走不到这里；GPU 显存（peermem / dma-buf）的 P2P 地址同样受 mask 约束。
  *
  * 纯函数、无副作用、不依赖 umem，按下面的标记可整段抽出来单独测试。
  */
@@ -474,6 +477,8 @@ static int yuanrdma_check_dma_addr(u64 dma)
 		return -EFAULT;
 	if (dma & (SZ_4K - 1))
 		return -EINVAL;
+	if (dma >> YNRDMA_MTT_PA_BITS)		/* MTT40：硬件只存 PA[51:12]（probe 已把 DMA mask 设成 52 位，这里兜底） */
+		return -ERANGE;
 	return 0;
 }
 /* YNRDMA_DMA_CHECK_END */
@@ -512,6 +517,8 @@ static int yuanrdma_check_dma_blocks(struct yuanrdma_dev *dev, struct ib_umem *u
 					    dma, src, virtual_address, umem->length,
 					    ret == -EFAULT ?
 					    "地址为 0，nvidia-peermem 未加载或 BAR/peer 窗口未打通？" :
+					    ret == -ERANGE ?
+					    "不小于 2^52，硬件 MTT 只存 PA[51:12]" :
 					    "不是 4 KB 页首地址，硬件 MTT 表达不了");
 			return ret;
 		}
@@ -833,7 +840,7 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	/* 环里留一个空槽区分满/空，所以深度要 > 请求的 WR 数（perftest 一次挂满 tx_depth 个） */
 	qp->sq_log2_depth = max(order_base_2(init->cap.max_send_wr + 1), 2);
 	qp->rq_log2_depth = max(order_base_2(init->cap.max_recv_wr + 1), 2);
-	index = yuanrdma_alloc_index(dev, dev->qp_used, YNRDMA_MAX_QP);
+	index = yuanrdma_alloc_index(dev, dev->qp_used, dev->max_qp);
 	if (index < 0)
 		return index;
 	qp->qp_index = index;
@@ -862,17 +869,17 @@ static int yuanrdma_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, 
 	}
 	memset(&qp->context, 0, sizeof(qp->context));
 	qp->qp_type = init->qp_type;
-	/* QPC dw0 的 CQ 位段：send_cq [11:6]、recv_cq [17:12]，各 6 bit。
+	/* QPC dw0 的 CQ 位段：send_cq [15:6]、recv_cq [25:16]，各 10 bit。
 	 * yuanrdma_alloc_index(..., YNRDMA_MAX_CQ) 分配出的 cq_index 天然落在
-	 * 0..YNRDMA_MAX_CQ-1，与 CQ_W=6 一致。位段宽度是 RTL 定的契约，改 CQ 数量必须
+	 * 0..YNRDMA_MAX_CQ-1，稳稳落在 10 bit 位段内。位段宽度是 RTL 定的契约，改 CQ 数量必须
 	 * 同时改 roce_pkg.sv 的 qpc_scq/qpc_rcq 与 ynrdma_qpc.dw0 注释。 */
-	BUILD_BUG_ON(YNRDMA_MAX_CQ > 64);	/* QPC dw0 的 scq/rcq 各 6 bit，超出即静默截断 */
+	BUILD_BUG_ON(YNRDMA_MAX_CQ > 1024);	/* QPC dw0 的 scq/rcq 各 10 bit，超出即静默截断 */
 	BUILD_BUG_ON(YNRDMA_MAX_CQ & (YNRDMA_MAX_CQ - 1));	/* 必须是 2 的幂（alloc 位图 + 位段） */
-	/* dw0[21] = qp_type（1 = UD）。RTL 的 roce_req 用它校验「WQE opcode 是 UD」与
+	/* dw0[29] = qp_type（1 = UD）。RTL 的 roce_req 用它校验「WQE opcode 是 UD」与
 	 * 「QP 本身是 UD」是否一致；不写这一位时 RC QP 里混进 UD WQE 会直接发出 0x64。 */
 	qp->context.dw0 = YNRDMA_QPS_RESET | (to_yuanrdma_cq(init->send_cq)->cq_index << 6) |
-			  (to_yuanrdma_cq(init->recv_cq)->cq_index << 12) |
-			  ((init->qp_type == IB_QPT_UD) ? (1u << 21) : 0u);
+			  (to_yuanrdma_cq(init->recv_cq)->cq_index << 16) |
+			  ((init->qp_type == IB_QPT_UD) ? (1u << 29) : 0u);
 	qp->context.sq_base_lo = lower_32_bits(qp->sq_ring->dma_address);
 	qp->context.sq_base_hi = upper_32_bits(qp->sq_ring->dma_address);
 	qp->context.rq_base_lo = lower_32_bits(qp->rq_ring->dma_address);
@@ -1051,20 +1058,26 @@ static int yuanrdma_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int m
 	}
 
 	if (mask & IB_QP_ACCESS_FLAGS) {
-		/* CQ 位段扩宽后，remote_write/read/atomic 从 [16]/[17]/[18] 挪到 [18]/[19]/[20]
-		 * （recv_cq 需要 [17:12] 这 6 位）。RTL 不读这三位——访问权限由 MPT 的
+		/* CQ 位段扩到 10 bit 后，remote_write/read/atomic 从 [18]/[19]/[20] 挪到 [26]/[27]/[28]
+		 * （recv_cq 需要 [25:16] 这 10 位）。RTL 不读这三位——访问权限由 MPT 的
 		 * YNRDMA_ACC_* 决定——但它们仍要与 ynrdma_qpc.dw0 的注释一致，
 		 * 否则将来谁按位读 QPC 就会读到别人的字段。 */
-		context->dw0 &= ~(7u << 18);
+		context->dw0 &= ~(7u << 26);
 		if (attr->qp_access_flags & IB_ACCESS_REMOTE_WRITE)
-			context->dw0 |= 1u << 18;
+			context->dw0 |= 1u << 26;
 		if (attr->qp_access_flags & IB_ACCESS_REMOTE_READ)
-			context->dw0 |= 1u << 19;
+			context->dw0 |= 1u << 27;
 		if (attr->qp_access_flags & IB_ACCESS_REMOTE_ATOMIC)
-			context->dw0 |= 1u << 20;
+			context->dw0 |= 1u << 28;
 	}
 	if (mask & IB_QP_PATH_MTU)
 		context->dw0 = (context->dw0 & ~(7u << 3)) | ((attr->path_mtu & 7) << 3);
+	/*
+	 * dest_qpn 是**对端**的 QPN，只取 24 位，不按本卡的 QP 窗口判界：对端 QPN 由对端
+	 * 自己分配（ConnectX-7 常见 0x100 以上的任意值），本卡窗口 [YNRDMA_QPN_BASE,
+	 * YNRDMA_QPN_BASE + max_qp) 只约束本卡自己发出的 QPN。本机环回时目的 QP 由本驱动
+	 * 分配，天然落在窗口内；与 mlx5 一致，modify_qp 不对 dest_qpn 做范围检查。
+	 */
 	if (mask & IB_QP_DEST_QPN)
 		context->dest_qpn = attr->dest_qp_num & 0xffffff;
 	/*

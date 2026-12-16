@@ -5,6 +5,7 @@
  */
 #include <linux/module.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
 #include <net/addrconf.h>
@@ -183,7 +184,7 @@ static int __init yuanrdma_init(void)
 	struct yuanrdma_dev *dev;
 	struct pci_dev *pdev;
 	resource_size_t bar_start, bar_length;
-	u32 magic;
+	u32 magic, caps;
 	int ret;
 
 	pdev = pci_get_device(YNRDMA_PCI_VENDOR_ID, pci_device_id, NULL);
@@ -232,8 +233,34 @@ static int __init yuanrdma_init(void)
 	dev->caps2 = yuanrdma_read(dev, YNRDMA_REG_CAPS2);
 	if (dev->caps2 == YNRDMA_CAPS2_ABSENT)		/* 老镜像没有这个寄存器 */
 		dev->caps2 = 0;
-	pci_info(pdev, "yuanrdma: engine version %08x caps %08x caps2 %08x, netdev %s\n",
-		 yuanrdma_read(dev, YNRDMA_REG_VERSION), yuanrdma_read(dev, YNRDMA_REG_CAPS), dev->caps2,
+	/* 镜像、内核、provider 必须配套升级：缺 YNRDMA_CAPS2_REQUIRED 任何一位的镜像（QPN 低位映射、CQE qp_idx 16 位、
+	 * MTT 存 52 位）本驱动不支持，拒绝加载，而不是按新格式静默跑错。 */
+	if ((dev->caps2 & YNRDMA_CAPS2_REQUIRED) != YNRDMA_CAPS2_REQUIRED) {
+		pci_err(pdev, "yuanrdma: FPGA image too old for this driver (CAPS2 %08x, need bits %08x: QP16 / MTT40), "
+			"upgrade the image together with the driver and provider\n",
+			dev->caps2, YNRDMA_CAPS2_REQUIRED);
+		ret = -ENODEV;
+		goto unmap;
+	}
+	/* MTT40：硬件 MTT 只存 PA[51:12]。DMA mask 设成 52 位，从源头保证 DMA 地址（开 IOMMU 时是 IOVA，5 级页表下
+	 * 本可分到 57 位）都在 2^52 以内；注册时 yuanrdma_check_dma_addr 再逐块兜底。mask 是设备级的，与 yuanmcdma
+	 * 共用同一个 pci_dev（它设的是 64 位），只会变窄，对网卡数据通路无影响。 */
+	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(YNRDMA_MTT_PA_BITS));
+	if (ret) {
+		pci_err(pdev, "yuanrdma: cannot set %u-bit DMA mask (%d)\n", YNRDMA_MTT_PA_BITS, ret);
+		goto unmap;
+	}
+	/* QP 数按 REG_CAPS[7:0]（log2 QP） */
+	caps = yuanrdma_read(dev, YNRDMA_REG_CAPS);
+	if ((caps & 0xff) < 1 || (caps & 0xff) > ilog2(YNRDMA_QP_LIMIT)) {
+		pci_err(pdev, "yuanrdma: REG_CAPS %08x: log2 QP %u out of range 1..%u\n",
+			caps, caps & 0xff, ilog2(YNRDMA_QP_LIMIT));
+		ret = -ENODEV;
+		goto unmap;
+	}
+	dev->max_qp = 1u << (caps & 0xff);
+	pci_info(pdev, "yuanrdma: engine version %08x caps %08x caps2 %08x max_qp %u, netdev %s\n",
+		 yuanrdma_read(dev, YNRDMA_REG_VERSION), caps, dev->caps2, dev->max_qp,
 		 dev->netdev->name);
 	yuanrdma_set_mac(dev);
 	yuanrdma_write(dev, YNRDMA_REG_CTRL, YNRDMA_CTRL_ENABLE);

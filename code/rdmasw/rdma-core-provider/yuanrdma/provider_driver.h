@@ -23,9 +23,10 @@ struct yuanrdma_context {
 	struct verbs_context ibv_context;
 	uint32_t *doorbell_page;		/* 4 KB，DB_SQ/DB_RQ/DB_CQ 在页内 0x00/0x08/0x10（PCIe5 <<1，见 yuanrdma_hw.h） */
 	pthread_mutex_t qp_table_lock;
-	/* 编译期定长，随 YNRDMA_MAX_QP 自动变大（现为 128）。qp_index 由内核 create_qp 分配
-	 * （< max_qp），provider 按它直接下标，别引入任何固定 16 的下标/掩码。 */
-	struct yuanrdma_qp *qp_table[YNRDMA_MAX_QP];
+	/* qp_table 按 alloc_context 响应的 max_qp（镜像的 QP 数）动态分配。
+	 * qp_index 由内核 create_qp 分配（< max_qp），provider 按它直接下标，别引入任何固定位宽的下标/掩码。 */
+	uint32_t max_qp;
+	struct yuanrdma_qp **qp_table;
 };
 
 struct yuanrdma_cq {

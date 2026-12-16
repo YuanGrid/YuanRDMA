@@ -122,10 +122,10 @@ struct ibv_cq *yuanrdma_create_cq(struct ibv_context *ibv_context, int cqe, stru
 		return NULL;
 	}
 	cq->cq_index = response.cq_index;
-	/* CQ 编号来自 QPC dw0 的 6 位位段（上限 YNRDMA_MAX_CQ = 64）。内核按
+	/* CQ 编号来自 QPC dw0 的 10 位位段（位段上限 1024，当前镜像 YNRDMA_MAX_CQ = 64）。内核按
 	 * yuanrdma_alloc_index(..., YNRDMA_MAX_CQ) 分配，正常不会越界；这一层防的是
 	 * 内核 .ko 与 provider .so 版本错配。越界拒绝而不是继续——截断后的 cq_index
-	 * 会把 doorbell 敲到别的 CQ 上（CQ40 → CQ8，40 & 15 == 8），且完全不报错。 */
+	 * 会把 doorbell 敲到别的 CQ 上，且完全不报错。 */
 	if (cq->cq_index >= YNRDMA_MAX_CQ) {
 		ibv_cmd_destroy_cq(&cq->ibv_cq);
 		free(cq);
@@ -200,6 +200,11 @@ struct ibv_qp *yuanrdma_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *at
 			      &response.ibv_resp, resp_size))
 		goto free_qp;
 	qp->qp_index = response.qp_index;
+	/* qp_table 只开了 max_qp 项（镜像的 QP 数）；内核按同一上限分配，越界说明内核与 provider 不配套 */
+	if (qp->qp_index >= context->max_qp) {
+		errno = EOVERFLOW;
+		goto destroy;
+	}
 	qp->signal_all = attributes->sq_sig_all;
 	qp->is_ud = attributes->qp_type == IBV_QPT_UD;
 	qp->path_mtu = 0;		/* 未知：modify_qp(IBV_QP_PATH_MTU) 才填 */
@@ -834,9 +839,10 @@ int yuanrdma_poll_cq(struct ibv_cq *ibv_cq, int entries, struct ibv_wc *wc)
 			break;
 		udma_from_device_barrier();		/* 先看到 owner 再读其余字段 */
 		wqe_index = le32toh(cqe->dw1) & 0xffff;
-		qp_index = (le32toh(cqe->dw1) >> 16) & 0xff;
+		/* qp_idx 16 位（[31:16]，CAPS2[8] QP16） */
+		qp_index = (le32toh(cqe->dw1) >> 16) & 0xffff;
 		cq->consumer++;
-		qp = qp_index < YNRDMA_MAX_QP ? context->qp_table[qp_index] : NULL;
+		qp = (uint32_t)qp_index < context->max_qp ? context->qp_table[qp_index] : NULL;
 		if (!qp)
 			continue;
 		memset(&wc[count], 0, sizeof(wc[count]));
@@ -890,7 +896,7 @@ int yuanrdma_poll_cq(struct ibv_cq *ibv_cq, int entries, struct ibv_wc *wc)
 	/* 没取满说明 CQ 已经轮询空：出错的 QP 其余 WQE 冲刷；以本 CQ 为 recv_cq 的 QP 攒着的 RQ 门铃
 	 * 全部补敲（取满时只补了本批出现过的 QP，其余的等 CQ 轮询空这一次）。 */
 	if (count < entries) {
-		for (qp_index = 0; qp_index < YNRDMA_MAX_QP; qp_index++) {
+		for (qp_index = 0; (uint32_t)qp_index < context->max_qp; qp_index++) {
 			struct yuanrdma_qp *qp = context->qp_table[qp_index];
 
 			if (!qp)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
 /* yuanrdma provider：设备匹配、context（映射 doorbell 页）。 */
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -45,6 +46,7 @@ static void yuanrdma_free_context(struct ibv_context *ibv_context)
 	struct yuanrdma_context *context = to_yuanrdma_context(ibv_context);
 
 	munmap(context->doorbell_page, 4096);
+	free(context->qp_table);
 	verbs_uninit_context(&context->ibv_context);
 	free(context);
 }
@@ -67,6 +69,15 @@ static struct verbs_context *yuanrdma_alloc_context(struct ibv_device *device, i
 	if (ibv_cmd_get_context(&context->ibv_context, &command, sizeof(command), NULL,
 				&response.ibv_resp, sizeof(response)))
 		goto fail;
+	/* qp_table 按镜像的 QP 数开（内核读 REG_CAPS[7:0] 给出）。读数离谱说明内核与 provider 不配套，直接失败 */
+	context->max_qp = response.max_qp;
+	if (!context->max_qp || context->max_qp > YNRDMA_QP_LIMIT) {
+		errno = EPROTO;
+		goto fail;
+	}
+	context->qp_table = calloc(context->max_qp, sizeof(*context->qp_table));
+	if (!context->qp_table)
+		goto fail;
 	doorbell = mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, command_fd, response.doorbell_mmap_key);
 	if (doorbell == MAP_FAILED)
 		goto fail;
@@ -76,6 +87,7 @@ static struct verbs_context *yuanrdma_alloc_context(struct ibv_device *device, i
 	return &context->ibv_context;
 
 fail:
+	free(context->qp_table);
 	verbs_uninit_context(&context->ibv_context);
 	free(context);
 	return NULL;

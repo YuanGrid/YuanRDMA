@@ -102,7 +102,8 @@ struct yuanrdma_dev {
 	u32 caps2;				/* YNRDMA_REG_CAPS2（老镜像读回 0xdeadbeef，记为 0） */
 	phys_addr_t doorbell_phys;		/* doorbell 页物理地址 */
 	struct mutex table_lock;		/* CMD_DATA/CMD 寄存器组 */
-	DECLARE_BITMAP(qp_used, YNRDMA_MAX_QP);
+	u32 max_qp;				/* 镜像的 QP 数 = 1 << REG_CAPS[7:0]（probe 时读，超出 2..YNRDMA_QP_LIMIT 拒绝加载） */
+	DECLARE_BITMAP(qp_used, YNRDMA_QP_LIMIT);
 	DECLARE_BITMAP(cq_used, YNRDMA_MAX_CQ);
 	DECLARE_BITMAP(mr_used, YNRDMA_MAX_MR);
 	DECLARE_BITMAP(mtt_used, YNRDMA_MAX_MTT / YUANRDMA_MTT_GROUP);
