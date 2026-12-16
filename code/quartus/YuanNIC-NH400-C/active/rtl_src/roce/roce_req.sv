@@ -823,8 +823,9 @@ module roce_req
     wire        timer_tick = (tick_divider == 12'd0);
     // 定时器阵列与两个触发向量全部降到 lane 局部域（LANE_QPS=32 项）。
     // 全局 QP 号只在遍历 qp_timeout_i（每 lane 一份、按**全局**下标展开的总线）时用常量拼出来。
-    // qp_timer 计数器阵列已删（改为 deadline）；装载 / 进展触发改走 dl_mem 写口。
-    reg  [LANE_QPS-1:0] timer_restart;             // 脉冲线保留（供循环写 dl_mem 用），每拍初始化为 0
+    // qp_timer 递增计数器已删（改为 deadline）；装载/进展触发改走 deadline 写口。
+    // deadline 写口每拍只接一个 QP，脉冲线保留（多路请求在定时器块里排队）。
+    reg  [LANE_QPS-1:0] timer_restart;             // 每拍初始化为 0
     // B6460：RTO 起点改为「重传包交给 TX」，不再是「状态机进 REQ_RESTART」。
     //   REQ_RESTART 只把 next_psn 拨回重发起点，此刻一个重传包都还没产生；如果这里就 restart
     //   定时器（NAK 触发的 recovery 里 next_psn=retire_psn > unacked_psn，自动保持条件
@@ -838,7 +839,7 @@ module roce_req
     // 在途响应两两相差 < 2^12，13 位有符号差就是精确的先后。不复位：recovering 置起之前一定已有一个响应写过它
     // （READ 的 recovering 由响应缺口或超时起；超时起的那轮，第一个到的旧响应先写它，之后才可能「回落」）。
     // 已进 qp_rsp_ram（原实现也不复位），见上面的每 QP 上下文存储器。
-    reg  [LANE_QPS-1:0] rnr_load;               // RNR 装载脉冲（原语义保留，驱动 rnr_dl_mem）
+    reg  [LANE_QPS-1:0] rnr_load;               // RNR 装载脉冲（驱动 rnr 装载队列）
     reg  [17:0] rnr_load_value;                 // RNR 拍数（装载拍算 rnr_deadline）
     wire [LANE_QPS-1:0] timer_expired, rnr_expired;
     // ADP：每 QP 一个超时档 qp_adp_lvl（主状态机 REQ_LOAD 读、REQ_WRITE_BACK 写，复位 / 改状态置初值 adp_init_q）。
@@ -924,30 +925,118 @@ module roce_req
             qp_rto_exp[lq] <= (adp_en_q && !(LB_NO_ADP && adp_lbna_q && qp_lb_q[lq]) && (qp_adp_lvl[lq] < qp_q_eff[lq])) ? qp_adp_lvl[lq] : qp_q_eff[lq];
         end
     end
-    // 定时器 always 块——free_counter 自由运行 + deadline 维护。
+    // ---- deadline 写入者（每拍最多一个 QP）+ 扫描器（每拍一项），free_counter 自由运行
     // armed 语义（与原 qp_timer 逐拍等价）：
-    //   按住（rto_hold_q / unacked==next，原定时器恒 0）→ armed=0 且 deadline 跟随 now+exp，
-    //     这样按住释放的那一拍 deadline 已经是「释放时刻 + 超时值」，等价于原定时器从 0 起数。
+    //   按住（rto_hold_q / unacked==next，原定时器恒 0）→ armed=0，deadline 不写（按住期间值无意义）。
     //   timer_restart（进展 / 首包上线）→ 写新 deadline（armed=1）。
-    //   自持（在途且未按住但 armed=0，只出现在按住刚释放的拍）→ 补 armed，deadline 同式。
+    //   自持（在途且未按住但 armed=0）→ 补 armed，deadline 同式。这一条必须有：QP 从空闲进入在途
+    //   那一刻的 timer_restart 会被同拍的 psn_eq_q 挡掉（写回还没落地，影子仍「两项相等」），
+    //   此后没有任何事件再 arm 它 —— 该 QP 的重传定时器永久失效
+    //   （req_err_flush S1/S2、retx_recover 场景 3）。
+    // 单写口：一拍的多个 arm 请求最低下标优先，写不进的进 dl_rst_pend 排队。deadline 从「真正写入的
+    //   那一拍」起算，所以排队只会让到期更晚、不会更早 —— RTO 方向上安全，上界 LANE_QPS 拍 = 128 ns。
+    wire [LANE_QPS-1:0] dl_hold_lane = rto_hold_q | psn_eq_q;
+    wire [LANE_QPS-1:0] dl_rst_act   = (timer_restart | dl_rst_pend) & ~dl_hold_lane;
+    wire [LANE_QPS-1:0] dl_self_act  = ~dl_armed & ~dl_hold_lane;
+    wire [QP_LW:0]      dl_pick_rst  = lowest_set(dl_rst_act);
+    wire [QP_LW:0]      dl_pick_self = lowest_set(dl_self_act);
+    wire                dl_arm_go    = dl_pick_rst[QP_LW] | dl_pick_self[QP_LW];
+    wire [QP_LW-1:0]    dl_arm_qp    = dl_pick_rst[QP_LW] ? dl_pick_rst[QP_LW-1:0] : dl_pick_self[QP_LW-1:0];
+    wire [LANE_QPS-1:0] dl_arm_one   = dl_arm_go ? (LANE_QPS'(1) << dl_arm_qp) : LANE_QPS'(0);
+
+    // RNR 装载：值随请求一起排队（rnr_load_value 是共享寄存器，同一拍只能表示一次装载）。
+    //   RNR 装载由主状态机一处发出、每拍最多一次，深度 4 足够。
+    (* ramstyle = "mlab" *) reg [22:0] rnr_q_fifo [4];    // {QP_LW 位 QP 下标, 18 位拍数}
+    reg [1:0]  rnr_q_wp, rnr_q_rp;
+    wire        rnr_q_empty = (rnr_q_wp == rnr_q_rp);
+    wire        rnr_q_full  = ((rnr_q_wp - rnr_q_rp) == 2'd3);
+    wire [22:0] rnr_q_head  = rnr_q_fifo[rnr_q_rp];
+    wire [QP_LW-1:0]    rnr_wr_qp  = rnr_q_head[22:18];
+    wire [LANE_QPS-1:0] rnr_wr_one = rnr_q_empty ? LANE_QPS'(0) : (LANE_QPS'(1) << rnr_wr_qp);
+
+    // 扫描器：下标 0..LANE_QPS-1 逐拍循环，LANE_QPS 拍扫完一遍。读口寄存一拍，比较用上一拍下标的数据。
+    wire [LANE_QPS-1:0] scan_one_d   = LANE_QPS'(1) << tmr_scan_idx_d;
+    // 陈旧读抑制：上一拍写口正好写的是这里正在比较的地址，dl_rd_q 里是旧值 -> 本拍不判。
+    wire                scan_stale   = dl_wr_v && (dl_wr_qp == tmr_scan_idx_d);
+    wire                scan_tmo_hit = dl_armed [tmr_scan_idx_d] && !scan_stale &&
+                                       ($unsigned(free_counter - dl_rd_q)  < 22'h200000);
+    wire                scan_rnr_hit = rnr_armed[tmr_scan_idx_d] &&
+                                       ($unsigned(free_counter - rnr_rd_q) < 22'h200000);
+
     always @(posedge clk) begin
         tick_divider <= (rst || tick_divider == 12'(TICK_CYCLES - 1)) ? 12'd0 : tick_divider + 12'd1;
         if (rst)             free_counter <= 22'd0;
         else if (timer_tick) free_counter <= free_counter + 22'd1;
-        for (int lq = 0; lq < LANE_QPS; lq++) begin
-            if (rst) begin
-                dl_mem[lq]     <= 23'd0;
-                rnr_dl_mem[lq] <= 23'd0;
-            end else begin
-                if (rto_hold_q[lq] || psn_eq_q[lq])
-                    dl_mem[lq] <= {1'b0, free_counter + (22'd1 << qp_rto_exp[lq])};
-                else if (timer_restart[lq])
-                    dl_mem[lq] <= {1'b1, free_counter + (22'd1 << qp_rto_exp[lq])};
-                if (rnr_load[lq])
-                    rnr_dl_mem[lq] <= {1'b1, free_counter + 22'(rnr_load_value)};
+    end
+
+    always @(posedge clk) begin
+        if (rst) begin
+            rnr_q_wp <= 2'd0; rnr_q_rp <= 2'd0;
+        end else begin
+            if (|rnr_load && !rnr_q_full) begin
+                rnr_q_fifo[rnr_q_wp] <= {lowest_set(rnr_load)[QP_LW-1:0], rnr_load_value};
+                rnr_q_wp <= rnr_q_wp + 2'd1;
             end
+            if (!rnr_q_empty) rnr_q_rp <= rnr_q_rp + 2'd1;
+            if (rst) rnr_ld_v <= '0;
+            else rnr_ld_v <= (rnr_ld_v |
+                         ((|rnr_load && !rnr_q_full) ? (LANE_QPS'(1) << lowest_set(rnr_load)[QP_LW-1:0]) : LANE_QPS'(0)))
+                        & ~rnr_wr_one;
         end
     end
+
+    always @(posedge clk) begin
+        if (rst) begin
+            dl_armed    <= '0;
+            rnr_armed   <= '0;
+            dl_rst_pend <= '0;
+            tmo_pend    <= '0;
+            rnr_pend    <= '0;
+            tmr_scan_idx   <= '0;
+            tmr_scan_idx_d <= '0;
+            dl_wr_qp  <= '0;
+            dl_wr_v   <= 1'b0;
+            dl_rd_q   <= '0;
+            rnr_rd_q  <= '0;
+        end else begin
+            // ---- RTO 写入者（单写口）
+            if (dl_arm_go) dl_dead[dl_arm_qp] <= free_counter + (22'd1 << qp_rto_exp[dl_arm_qp]);
+            dl_wr_qp    <= dl_arm_qp;
+            dl_wr_v     <= dl_arm_go;
+            dl_armed    <= (dl_armed | dl_arm_one) & ~dl_hold_lane;
+            dl_rst_pend <= dl_rst_act & ~dl_arm_one;
+            // ---- RNR 写入者（单写口）
+            if (!rnr_q_empty) rnr_dead[rnr_wr_qp] <= free_counter + 22'(rnr_q_head[17:0]);
+            rnr_armed   <= rnr_armed | rnr_wr_one;
+            // ---- 扫描器（两个单读口，下标延一拍对齐寄存读）
+            tmr_scan_idx   <= tmr_scan_idx + QP_LW'(1);
+            tmr_scan_idx_d <= tmr_scan_idx;
+            dl_rd_q        <= dl_dead [tmr_scan_idx];
+            rnr_rd_q       <= rnr_dead[tmr_scan_idx];
+            // 结果位图：每扫到一项就重写该位（过期 -> 置位、否则清位），扫完一遍即全表刷新。
+            //   「按住 / 待 arm / 出错 / 等 RNR」同时立刻清该位：这些都是当前拍的寄存器位，
+            //   重启定时器那一拍位图就干净了，不会拿旧结论去派发。
+            //   dl_arm_one：刚写了新 deadline 的那一项同样清（新 deadline 不可能已到期）。
+            tmo_pend <= ((tmo_pend & ~scan_one_d) | (scan_tmo_hit ? scan_one_d : LANE_QPS'(0)))
+                        & ~dl_hold_lane & ~dl_rst_act & ~dl_arm_one;
+            //   rnr_ld_v：装载还在队列里（deadline 表里还是上一轮的旧值）时，位图恒 0，
+            //   避免拿上一轮已过期的 deadline 提前判到期、白扣一次 rnr_retry。
+            rnr_pend <= ((rnr_pend & ~scan_one_d) | (scan_rnr_hit ? scan_one_d : LANE_QPS'(0)))
+                        & ~rnr_ld_v;
+        end
+    end
+    // 到期向量：位图 & 使能位，1 级 LUT（与 QP 数无关）。已出错 / 等 RNR 的 QP 不跑重传定时器。
+    //   qp_local_error / qp_rnr_waiting 是 unpacked 数组，这里只做位到位的连线（无逻辑），供位运算用。
+    wire [LANE_QPS-1:0] local_err_v, rnr_wait_v;
+    genvar pk_g;
+    generate
+        for (pk_g = 0; pk_g < LANE_QPS; pk_g = pk_g + 1) begin : gen_flags_pack
+            assign local_err_v[pk_g] = qp_local_error[pk_g];
+            assign rnr_wait_v [pk_g] = qp_rnr_waiting[pk_g];
+        end
+    endgenerate
+    assign timer_expired = tmo_pend & tmo_en_q & ~dl_hold_lane & ~local_err_v & ~rnr_wait_v;
+    assign rnr_expired   = rnr_pend & rnr_wait_v;
 
     // ---- 就绪队列入队 always 块（sqd 事件入队也在这里）
     // 三路入队来源（优先级依次判断，每拍最多入队一项；rq_in_queue 拦截重复）：
@@ -962,42 +1051,30 @@ module roce_req
     //   按来源 1 > 2 > 3 选一个真正写入；没写进去的源下一拍自动重新评估——三个源的条件都是电平式的
     //   （门铃 hit 由 sqd_state 保持到消费、ACK 退休每拍按 wb 状态重算、sqd_go 是寄存的事件脉冲），
     //   所以不会丢，只是晚一拍。
-    reg  [LANE_QPS-1:0] rq_hit_db, rq_hit_wb, rq_hit_go;
-    reg  [4:0]          rq_qp_db,  rq_qp_wb,  rq_qp_go;
     // 状态变化清在队位：必须先判本 lane（qsc_here），否则别的 lane 的 QP 变化会错清本 lane 同号位
     wire [LANE_QPS-1:0] rq_qsc_clr = (qp_state_change_valid &&
                                       (qp_state_change_qp[LANE_BITS-1:0] == LANE_IDX))
                                      ? (LANE_QPS'(1) << qp_state_change_qp[QP_W-1:LANE_BITS])
                                      : LANE_QPS'(0);
-    integer rq_scan;
-    always_comb begin
-        rq_hit_db = '0;  rq_qp_db = 5'd0;
-        for (rq_scan = LANE_QPS - 1; rq_scan >= 0; rq_scan--) begin
-            if (sqd_hit_db[rq_scan] && qp_is_rts[rq_scan] && !rq_in_queue[rq_scan]) begin
-                rq_hit_db[rq_scan] = 1'b1;
-                rq_qp_db = 5'(rq_scan);
-            end
-        end
-        rq_hit_wb = '0;  rq_qp_wb = 5'd0;
-        if (wb_now && (state == REQ_WRITE_BACK) && (fetch_done_current != tx_index) &&
-            qp_is_rts[qp_lidx] && !rq_in_queue[qp_lidx]) begin
-            rq_hit_wb[qp_lidx] = 1'b1;
-            rq_qp_wb = 5'(qp_lidx);
-        end
-        rq_hit_go = '0;  rq_qp_go = 5'd0;
-        for (rq_scan = LANE_QPS - 1; rq_scan >= 0; rq_scan--) begin
-            if (sqd_go[rq_scan] && qp_is_rts[rq_scan] && !rq_in_queue[rq_scan]) begin
-                rq_hit_go[rq_scan] = 1'b1;
-                rq_qp_go = 5'(rq_scan);
-            end
-        end
-    end
+    // 三个入队来源不再各扫一遍 32 项。
+    //   原来 rq_hit_db / rq_hit_go 是 32 路循环「命中就记下标、后写覆盖」，而 sqd_hit_db / sqd_go
+    //   本身是**单热**矢量（sqd_db_v && (sqd_db_qp == i) 与 sqd_go_q && (sqd_go_qp_q == i)），
+    //   所以逐位扫描等价于「直接取那个 QP 号，再判资格」。rq_hit_wb 本来就只有一项（qp_lidx）。
+    //   改完每个来源只是一个「QP 号 + 有效位」，不再有 32 位优先编码与 32 路选路。
+    //   资格判据与原扫描里的谓词逐字相同（RTS 且不在队），所以入队结果逐拍相同。
+    wire        rq_db_ok = sqd_db_v && qp_is_rts[sqd_db_qp] && !rq_in_queue[sqd_db_qp];
+    wire [4:0]  rq_qp_db = 5'(sqd_db_qp);
+    wire        rq_go_ok = sqd_go_q && qp_is_rts[sqd_go_qp_q] && !rq_in_queue[sqd_go_qp_q];
+    wire [4:0]  rq_qp_go = 5'(sqd_go_qp_q);
+    wire        rq_wb_ok = wb_now && (state == REQ_WRITE_BACK) && (fetch_done_current != tx_index) &&
+                           qp_is_rts[qp_lidx] && !rq_in_queue[qp_lidx];
+    wire [4:0]  rq_qp_wb = 5'(qp_lidx);
 
     // 排队写口仲裁（rq_fifo 是一块 MLAB，每拍只有一个写口，三个来源必须互斥——
     //   同拍都"成立"时只能有一个真正执行，其余推迟到下一拍重新评估，三个条件都是电平式的）。
     //   优先级：停放 > 入队 > 并回。停放排第一是因为它让出主队列头，直接决定后面 QP 能不能入队。
-    wire        rq_enq_raw    = !rq_full && (|rq_hit_db || |rq_hit_wb || |rq_hit_go);
-    wire [4:0]  rq_enq_qp     = |rq_hit_db ? rq_qp_db : (|rq_hit_wb ? rq_qp_wb : rq_qp_go);
+    wire        rq_enq_raw    = !rq_full && (rq_db_ok || rq_wb_ok || rq_go_ok);
+    wire [4:0]  rq_enq_qp     = rq_db_ok ? rq_qp_db : (rq_wb_ok ? rq_qp_wb : rq_qp_go);
     wire        rq_unpark_raw = !pk_empty && qp_is_rts[pk_head_qp] && !tx_pfc_blocked_q[pk_head_qp] && !rq_full;
 
     // 停放判据：队头**只差** PFC / 环回这一道闸。其余资格（WQE 未发完 / RTS / 不在 RNR 等待或出错 /
@@ -1065,33 +1142,19 @@ module roce_req
             end
         end
     end
-    genvar qp_gen;
-    generate
-        for (qp_gen = 0; qp_gen < LANE_QPS; qp_gen = qp_gen + 1) begin : gen_timer
-            // 局部下标 qp_gen ↔ 全局 QP 号 (qp_gen << LANE_BITS) | LANE_ID，编译期常量
-            wire [4:0] timeout_exponent = qp_timeout_l[qp_gen*5 +: 5];   // 本 lane 向量
-            assign tmo_raw_v[qp_gen*5 +: 5] = timeout_exponent;     // 钳位与下限在 qp_q_eff 里做（寄存）
-            // 已出错（local_error）的 QP 不再跑重传定时器。改前重试耗尽那条分支只写错误 CQE、置
-            //   local_error，unacked_psn != next_psn 与 qp_timer 都不动，timer_expired 一直为 1：IDLE 每 9 拍
-            //   派发一次超时 → WALK → retry_left == 0 → 再写一条 status 12 的 CQE 并置错，无流量时以
-            //   250 MHz / 9 ≈ 2780 万条/s 写 CQE（板上 CQ_OVERFLOW 约 2860 万/s），同 lane 的发送与其它 QP
-            //   的超时全被它饿住（IDLE 里超时优先于发送）。定向台子 test/sim/req_err_flush 场景 S1/S2。
-            //   这里只是最后那个与门多一个寄存器输入，不加级。
-            // 到期门限改用寄存的有效指数 qp_rto_exp（ADP 关时恒等于有效 Q；有效 Q 含下限）。
-            // (timeout_exponent != 0) 仍看 QP 原值——0 = 定时器关（IBTA C9-140），下限不抬它。
-            // deadline 比较（armed && free_counter >= deadline）替换原计数器阈值比较，逐 QP 语义等价。
-            // unacked==next / rto_hold_q 时 dl_mem[q][22] 已被循环清零 -> timer_expired = 0（原 qp_timer 按在 0）。
-            assign timer_expired[qp_gen] = (timeout_exponent != 5'd0) &&
-                              dl_mem[qp_gen][22] &&
-                              !psn_eq_q[qp_gen] &&
-                              ($unsigned(free_counter - dl_mem[qp_gen][21:0]) < 22'h200000) &&
-                              !qp_rnr_waiting[qp_gen] && !qp_local_error[qp_gen];
-            // rnr_expired：armed && now >= deadline，装载拍 rnr_load[qp_gen] 时 armed 在下一拍被设（不会立即过期）。
-            assign rnr_expired[qp_gen] = qp_rnr_waiting[qp_gen] && rnr_dl_mem[qp_gen][22] &&
-                              ($unsigned(free_counter - rnr_dl_mem[qp_gen][21:0]) < 22'h200000) &&
-                              !rnr_load[qp_gen];
-        end
-    endgenerate
+    // 原来这里是对 32 个 QP 的 32 路并行比较锥（每 QP 一个 22 位移位器 + 22 位加法器 +
+    //   22 位比较器，全部每拍都算）。改成「armed 位图 + deadline 表 + 每拍扫一项」：
+    //   移位 / 加法每拍一次（写入者），比较每拍一次（扫描器），都不随 QP 数增长。
+    //   到期精度 = 扫完一遍 = LANE_QPS 拍 = 128 ns（RTO 最小 4.096 µs，余量 32 倍）。
+    //   tmo_raw_v 只是 qp_timeout_l 的别名（原来逐位切片展开），直接整体连。
+    assign tmo_raw_v = qp_timeout_l;
+    // 「定时器是否开着」（IBTA C9-140：QP ack_timeout == 0 即关）寄存成每 QP 1 位。
+    //   超时下限不抬它：仍看 QP 原值。
+    reg [LANE_QPS-1:0] tmo_en_q;
+    always @(posedge clk)
+        for (int lq = 0; lq < LANE_QPS; lq++)
+            tmo_en_q[lq] <= (qp_timeout_l[lq*5 +: 5] != 5'd0);
+    // （原来这里的 32 项展开 generate 已整块收进定时器段的扫描器。）
 
     // RNR NAK 定时器编码 -> 4.096 us 拍数（IBTA 表 45，向上取整）
     function automatic [17:0] rnr_timer_ticks(input [4:0] rnr_code);
@@ -1233,15 +1296,20 @@ module roce_req
     wire        pk_full  = ((pk_wp - pk_rp) == 5'd31);
     wire [4:0]  pk_head_qp = rq_fifo[{1'b1, pk_rp}][4:0];
 
-    // ---- deadline 定时器：替换 qp_timer 递增计数器 / qp_rnr_countdown 倒计时
-    // dl_mem[q]  : [22]=armed  [21:0]=rto_deadline (free_counter 时刻)
-    // rnr_dl_mem[q]: [22]=armed  [21:0]=rnr_deadline
-    // timer_restart / rnr_load 信号保留（作为写 deadline 的触发脉冲），语义不变。
-    // deadline 存的是寄存器阵列（ramstyle logic），因为 gen_timer 的 assign 每拍组合读全部 32 项；
-    //   MLAB/M20K 的寄存读口会加一拍、破坏 32 路并行到期扫描的原时序。这里先保时序，
-    //   等改成每拍一项的到期扫描器时再搬进 M20K。
-    (* ramstyle = "logic" *) reg [22:0] dl_mem     [LANE_QPS];   // [22]=armed [21:0]=rto_deadline
-    (* ramstyle = "logic" *) reg [22:0] rnr_dl_mem [LANE_QPS];  // [22]=armed [21:0]=rnr_deadline
+    // ---- deadline 定时器：「armed 位图 + deadline 表 + 每拍扫一项」
+    //   armed 每 QP 1 位，留寄存器位图：判定 timer_expired / rnr_expired 只需每拍并行读它（32 位与门）。
+    //   deadline 值只有「写入者」与「扫描器」两处按索引访问 -> 进 M20K（32 深 × 22 位，单写口 + 单读口）。
+    //   读口寄存一拍，扫描下标延一拍对齐。
+    (* ramstyle = "no_rw_check,m20k" *) reg [21:0] dl_dead  [LANE_QPS];
+    (* ramstyle = "no_rw_check,m20k" *) reg [21:0] rnr_dead [LANE_QPS];
+    reg  [LANE_QPS-1:0] dl_armed, rnr_armed;
+    reg  [LANE_QPS-1:0] tmo_pend, rnr_pend;      // 扫描结果位图（超时 FIFO 的位图形式）
+    reg  [LANE_QPS-1:0] dl_rst_pend;             // 没能当拍写入的 timer_restart 请求
+    reg  [LANE_QPS-1:0] rnr_ld_v;                // RNR 装载在队列里还没写成（抑制旧结论）
+    reg  [QP_LW-1:0]    tmr_scan_idx, tmr_scan_idx_d;
+    reg  [QP_LW-1:0]    dl_wr_qp;                // 上一拍写口地址（陈旧读抑制）
+    reg                 dl_wr_v;                 // 上一拍写口真的写了（脉冲，只抑制那一拍）
+    reg  [21:0]         dl_rd_q, rnr_rd_q;
     reg [21:0] free_counter;   // 自由运行 22 位，每 timer_tick 加 1
 
     // ------------------------------------------------------------ 主状态机
@@ -1653,6 +1721,20 @@ module roce_req
         end else if (rty_wr) begin
             qp_next_psn[wr_qp]    <= wr_rty.next_psn;
             qp_unacked_psn[wr_qp] <= wr_rty.unacked_psn;
+        end
+    end
+    // synthesis translate_off
+    // 仿真镜像：deadline 表已进 M20K（armed 拆成 dl_armed 位图），台子 req_retx_recover 直接层次
+    //   引用 dut.dl_mem[q][22] 判「本 QP 的重传定时器已 armed」。这里按原布局留一份只给仿真看的镜像，
+    //   与写口同沿更新。不参与综合。
+    reg [22:0] dl_mem [LANE_QPS];
+    always @(posedge clk) begin
+        if (rst) begin
+            for (int lq = 0; lq < LANE_QPS; lq++) dl_mem[lq] <= 23'd0;
+        end else begin
+            for (int lq = 0; lq < LANE_QPS; lq++)
+                dl_mem[lq][22] <= dl_armed[lq] & ~dl_hold_lane[lq];
+            if (dl_arm_go) dl_mem[dl_arm_qp][21:0] <= dl_dead[dl_arm_qp];
         end
     end
     // synthesis translate_on
@@ -2099,7 +2181,7 @@ module roce_req
                 rto_hold_q[lq]         <= 1'b0;
                 qp_rtx_epoch[lq]       <= '0;      // B6461：软复位要等效于一次 JTAG 重烧
                 qp_adp_lvl[lq]         <= adp_init_q;  // 初值（CSR 不随数据通路软复位，adp_init_q 有效；同 lane 同一拍取同一值）
-                // dl_mem / rnr_dl_mem 只在定时器块里驱动（含 rst 清零），这里不写（多驱动）。
+                // dl_armed / rnr_armed / dl_dead / rnr_dead 只在定时器块里驱动（含 rst），这里不写。
                 // qp_tx_offset / qp_tx_started / qp_retry_left / qp_rnr_retry_left / qp_ack_counter /
                 //   qp_recover_psn / qp_rsp_last 已进 M20K：这里不扫内容，改清「有效位」qpr_ctx_init /
                 //   qpr_rty_init（在那边的时钟块里做），有效的项仍读 0 / {7,7}，与原复位值逐位相同。
