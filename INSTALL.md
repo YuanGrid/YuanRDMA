@@ -24,7 +24,7 @@ sudo ./tools/yuanrdma_install.sh           # 安装缺的系统软件包，并�
 
 在包内运行时，脚本默认只做第 2 节（系统软件包）、第 5 节（Quartus，用 `tools/flash_and_init.sh --flash` 经 JTAG 烧写时需要）、第 6 节（CUDA）；
 第 3、4 节的仿真依赖只在源码仓库里用得上，默认跳过（需要时用 `--only python` / `--only verilator` 指定）。本文其余命令里的 `./deploy/yuanrdma_install.sh` 在包内换成 `./tools/yuanrdma_install.sh`，
-`docs/manual/` 下的手册在包内 `doc/` 目录。
+`docs/manual/` 下的手册在包内 `doc/` 目录：使用手册 [《YuanNIC-NH400 网卡使用手册》](docs/manual/YuanNIC-NH400网卡使用手册.pdf)，板卡资源和引脚手册 [NH400-A](docs/manual/YuanNIC-400G-A板卡资源和引脚手册.xlsx) / [NH400-C](docs/manual/YuanNIC-400G-C板卡资源和引脚手册.xlsx)。
 
 ---
 

@@ -10,7 +10,7 @@
 #   YuanNIC_User_Package/include/   头文件（编译依赖本栈的其他程序时用）
 #   YuanNIC_User_Package/ko/        内核模块：yuanrdma.ko / yuanmcdma.ko / yuannic.ko
 #   YuanNIC_User_Package/doc/       用户手册：user-guide.md / perftest-guide.md + 《YuanNIC-NH400网卡使用手册》.pdf/.docx
-#                                   + 《YuanNIC-400G-C板卡资源和引脚手册》.xlsx（都取自 docs/manual/）
+#                                   + 《YuanNIC-400G-A板卡资源和引脚手册》《YuanNIC-400G-C板卡资源和引脚手册》.xlsx（都取自 docs/manual/）
 #   YuanNIC_User_Package/tools/     运维脚本（flash_and_init.sh / roce_perf_test.sh / roce_func_test.sh / yuanrdma_install.sh）
 #   YuanNIC_User_Package/INSTALL.md 环境安装指南（取自仓库根 INSTALL.md，配合 tools/yuanrdma_install.sh 用）
 #   YuanNIC_User_Package/firmware/  每块板最新一版烧写镜像（.jic + .rpd + .sof），取自 firmware/
@@ -638,7 +638,8 @@ YuanNIC_User_Package/
     ├── perftest-guide.md  perftest 测试指南
     ├── YuanNIC-NH400网卡使用手册.pdf   使用手册（固件烧写、在线升级、perftest 基线测试）
     ├── YuanNIC-NH400网卡使用手册.docx  同上，可编辑版
-    └── YuanNIC-400G-C板卡资源和引脚手册.xlsx  板卡概览、FPGA 资源、全部引脚、JTAG 接线
+    ├── YuanNIC-400G-A板卡资源和引脚手册.xlsx  NH400-A：FPGA 资源、全部引脚、配置 flash
+    └── YuanNIC-400G-C板卡资源和引脚手册.xlsx  NH400-C：板卡概览、FPGA 资源、全部引脚、JTAG 接线
 ```
 
 ## 三步跑起来
