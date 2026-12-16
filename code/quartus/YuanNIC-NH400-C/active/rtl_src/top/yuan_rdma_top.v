@@ -219,6 +219,10 @@ module YuanRDMA (
    // pcie_app_clk 域复位的各使用方副本，赋值与说明见 mac_rstn_u 之后
    (* dont_merge *) reg pcie_rstn_keep, pcie_rstn_h2d, pcie_rstn_rxf, pcie_rstn_mark,
                         pcie_rstn_regl, pcie_rstn_qdma, pcie_rstn_d2h, pcie_rstn_roce;
+   // u9_qdma_top 第二级复位寄存器。pcie_rstn_qdma 扇出大，
+   // 加一拍后 fitter 可把 pcie_rstn_qdma_d 摆进 qdma_top 负载区，源→它是寄存器到寄存器，
+   // 它→各端点是本地短线。qdma 域复位比其余 pcie 副本晚 1 拍释放，复位保持期内无流量无影响。
+   (* dont_merge *) reg pcie_rstn_qdma_d;
 
    function [6:0] tkeep2empty;
     input [127:0] tkeep;
@@ -746,6 +750,7 @@ axis_keep_pack #(
         pcie_rstn_qdma <= pcie_clk_rstn[1];
         pcie_rstn_d2h  <= pcie_clk_rstn[1];
         pcie_rstn_roce <= pcie_clk_rstn[1];
+        pcie_rstn_qdma_d <= pcie_rstn_qdma;  // 第二级，扇出 qdma_top
     end
 
     // ---------------------------------------------------------------
@@ -1086,7 +1091,7 @@ axis_keep_pack #(
         .axil_aclk                          (clk250m                    ),
         .axil_rst                           (~axil_clk_rstn[1]           ),
         .dma_clk                            (pcie_app_clk               ),
-        .dma_rst                            (~pcie_rstn_qdma          ),
+        .dma_rst                            (~pcie_rstn_qdma_d        ),  // 第二级复位
         .mac_clk                            (eth_mac_clk                ),
         .mac_rst                            (~mac_clk_rstn[1]           )
     );

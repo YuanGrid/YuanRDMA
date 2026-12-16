@@ -423,7 +423,16 @@ module roce_dma #(
                                   (bresp_count_fifo_depth < ($clog2(WRITE_B_FIFO_DEPTH)+1)'(WRITE_B_FIFO_DEPTH - 8));
     end
     // 受理：上游有请求、计划空、对齐模块与 B 计数 FIFO 能收（AW FIFO 有没有空只卡 AW 入队，不卡受理）。
-    wire        write_request_start   = dma_write_request_valid && !wb_busy && write_align_ready && bresp_space_q;
+    // u_write_request_skid 的请求字段到 u_wr_align 的
+    // request_end_offset 加法 / beat_count / LessThan 链中间隔着 u_dma 的组合派生
+    // （write_end_offset、write_last_multi、write_dw_split、first_burst_beats），两端相距很远，
+    // 数据延迟接近整个周期。在 u_wr_align 前再插一级全寄存器 skid，只搬请求字段：
+    // u_wr_align 的 D 端从此只看本地寄存器，派生逻辑与它同区域摆放。
+    // 代价：写请求受理到首次出拍多 1 拍（skid 一级），吞吐不变；u_wr_align 本来就要「装载 1 拍 + 每输出拍 1 拍」。
+    wire        wr_req_s_valid = dma_write_request_valid && !wb_busy && bresp_space_q;
+    wire        wr_req_valid, wr_req_ready;
+    wire [28:0] wr_req_data;
+    wire        write_request_start   = wr_req_s_valid && wr_req_ready;
     assign dma_write_request_ready    = write_request_start;
     wire        write_aw_push         = wb_busy && aw_space_q;
     always @(posedge clk) begin
@@ -483,12 +492,21 @@ module roce_dma #(
     wire [WR_DW-1:0]   aligned_write_data;
     wire [WR_DW/8-1:0] aligned_write_strobe;
     wire [WR_H-1:0]    aligned_write_last, aligned_write_half_valid;
+    roce_skid #(.WIDTH(29), .RING(1'b1)) u_wr_req_skid (
+        .clk(clk), .rst(rst),
+        .s_valid(write_request_start), .s_ready(wr_req_ready),
+        .s_data({dma_write_request_address[6:0], dma_write_request_length,
+                 write_crosses_page ? write_first_burst_beats : 6'd0,
+                 write_head_split, write_tail_split, write_dw_split}),
+        .m_valid(wr_req_valid), .m_ready(write_align_ready), .m_data(wr_req_data)
+    );
     roce_dma_wr_align #(.DW(WR_DW)) u_wr_align (
         .clk(clk), .rst(rst),
-        .request_valid(write_request_start), .request_ready(write_align_ready), .request_address_low(dma_write_request_address[6:0]), .request_length(dma_write_request_length),
-        .request_first_burst_beats(write_crosses_page ? write_first_burst_beats : 6'd0),
-        .request_head_split(write_head_split),
-        .request_tail_split(write_tail_split), .request_dw_split(write_dw_split),
+        .request_valid(wr_req_valid), .request_ready(write_align_ready),
+        .request_address_low(wr_req_data[28:22]), .request_length(wr_req_data[21:9]),
+        .request_first_burst_beats(wr_req_data[8:3]),
+        .request_head_split(wr_req_data[2]),
+        .request_tail_split(wr_req_data[1]), .request_dw_split(wr_req_data[0]),
         .write_data_in_valid(dma_write_valid), .write_data_in_ready(dma_write_ready), .write_data_in(dma_write_data),
         .write_valid(aligned_write_valid), .write_ready(aligned_write_ready), .write_data(aligned_write_data), .write_strobe(aligned_write_strobe), .write_last(aligned_write_last),
         .write_half_valid(aligned_write_half_valid)

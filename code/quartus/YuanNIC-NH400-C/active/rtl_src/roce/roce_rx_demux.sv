@@ -256,13 +256,28 @@ module roce_rx_demux
             reg  [OUT_DW-1:0]   st_data;
             reg  [OUT_DW/8-1:0] st_keep;
             reg                 st_last;
-            assign st_ready[lane] = !st_valid || fifo_ready;
+            // st_data 等写入级寄存器的装载使能是本 lane 的
+            // st_ready，约 2300 位（OUT_DW=2048 时 st_data + st_keep + st_last）。一处 LUT 驱动
+            // 这么多端点时 fitter 只能把它摆在中间（st_ready 一处扇出近千），
+            // 于是 u_fifo|s_ready_reg → st_ready → st_data 使能
+            // 三段走线加起来接近 mac_clk 整个周期。
+            // maxfanout 让综合按 128 的扇出上限把这级 OR 复制若干份，每份贴着自己那一批端点摆放；
+            // 逻辑不变（只是同一表达式的复制），端口行为逐拍相同。h_ready / 计数那一路改用原来
+            // 共享的 st_ready（扇出小得多，且那条路不是本组违例）。
+            // 但 maxfanout 属性对 Fitter 没有约束力。
+            // 根因：st_ready_l 是一处 LUT（扇出约 2300），Fitter 摆在中间，三段走线都很长。
+            // 修：把「控制路径」（st_valid 次态）与「数据路径」（st_data/keep/last 装载使能）
+            // 显式切成两份独立 wire，各自只驱动自己那批端点，Fitter 可以独立复制/摆放。
+            // 逻辑等价：两份表达式值恒同，只是被综合成独立网络，不共享同一个 LUT 节点。
+            wire st_ready_ctrl = !st_valid || fifo_ready;   // 控制路径：扇出仅到 st_valid、st_load、h_ready
+            (* keep *) wire st_ready_data = !st_valid || fifo_ready;   // 数据路径：扇出仅到 st_data/keep/last
+            assign st_ready[lane] = st_ready_ctrl;
             always @(posedge mac_clk) begin
-                if (lane_rst)             st_valid <= 1'b0;
-                else if (st_ready[lane])  st_valid <= st_load[lane];
+                if (lane_rst)              st_valid <= 1'b0;
+                else if (st_ready_ctrl)    st_valid <= st_load[lane];
             end
             always @(posedge mac_clk) begin
-                if (st_ready[lane]) begin
+                if (st_ready_data) begin
                     st_data <= fifo_wdata;
                     st_keep <= fifo_wkeep;
                     st_last <= h_last;
