@@ -521,10 +521,26 @@ module roce_top
     wire          rxm_valid, rxm_ready, rxm_last;
     wire [1023:0] rxm_data;
     wire [127:0]  rxm_keep;
+    // u_loopback → u_rx_demux 之间加一级 roce_skid（RING=1），建立寄存器屏障。
+    // mac 域大批时序违例的根因是 u_loopback 侧 RING 读口（g_ring.rd_ptr /
+    // u_skb2）与 u_rx_demux 侧 FIFO 的 s_ready_reg 相互影响，两块被 Fitter 摆在一起，
+    // 任何修改 st_ready 扇出的方案都只是移动问题而非解决。加 1 拍寄存器屏障后两块独立布局，
+    // 环回路径多 1 拍延迟（功能不变：demux 是帧级流式、无时序语义）。
+    wire          rxm_sk_valid, rxm_sk_ready, rxm_sk_last;
+    wire [1023:0] rxm_sk_data;
+    wire [127:0]  rxm_sk_keep;
+    localparam int RXM_W = 1024 + 128 + 1;  // data + keep + last
+    roce_skid #(.WIDTH(RXM_W), .RING(1'b1)) u_rxm_skid (
+        .clk(mac_clk), .rst(dp_mac_rst_demux),
+        .s_valid(rxm_valid), .s_ready(rxm_ready),
+        .s_data({rxm_last, rxm_keep, rxm_data}),
+        .m_valid(rxm_sk_valid), .m_ready(rxm_sk_ready),
+        .m_data({rxm_sk_last, rxm_sk_keep, rxm_sk_data})
+    );
     roce_rx_demux #(.LANES(LANES), .DEPTH(64), .OUT_DW(RX_DW)) u_rx_demux (
         .mac_clk(mac_clk), .mac_rst(dp_mac_rst_demux), .mac_rst_lane(dp_mac_rst_dmx_lane),
-        .in_valid(rxm_valid), .in_ready(rxm_ready),
-        .in_data(rxm_data), .in_keep(rxm_keep), .in_last(rxm_last),
+        .in_valid(rxm_sk_valid), .in_ready(rxm_sk_ready),
+        .in_data(rxm_sk_data), .in_keep(rxm_sk_keep), .in_last(rxm_sk_last),
         .clk(core_clk), .rst(dp_rst_front),
         .lane_valid(lane_frame_valid), .lane_ready(lane_frame_ready),
         .lane_data(lane_frame_data), .lane_keep(lane_frame_keep), .lane_last(lane_frame_last),
