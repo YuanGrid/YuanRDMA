@@ -800,8 +800,8 @@ module roce_req
     wire        timer_tick = (tick_divider == 12'd0);
     // 定时器阵列与两个触发向量全部降到 lane 局部域（LANE_QPS=32 项）。
     // 全局 QP 号只在遍历 qp_timeout_i（每 lane 一份、按**全局**下标展开的总线）时用常量拼出来。
-    reg  [20:0] qp_timer [LANE_QPS];
-    reg  [LANE_QPS-1:0] timer_restart;             // 主状态机发出：有进展/重传（lane 局部）
+    // qp_timer 计数器阵列已删（改为 deadline）；装载 / 进展触发改走 dl_mem 写口。
+    reg  [LANE_QPS-1:0] timer_restart;             // 脉冲线保留（供循环写 dl_mem 用），每拍初始化为 0
     // B6460：RTO 起点改为「重传包交给 TX」，不再是「状态机进 REQ_RESTART」。
     //   REQ_RESTART 只把 next_psn 拨回重发起点，此刻一个重传包都还没产生；如果这里就 restart
     //   定时器（NAK 触发的 recovery 里 next_psn=retire_psn > unacked_psn，自动保持条件
@@ -815,9 +815,8 @@ module roce_req
     // 在途响应两两相差 < 2^12，13 位有符号差就是精确的先后。不复位：recovering 置起之前一定已有一个响应写过它
     // （READ 的 recovering 由响应缺口或超时起；超时起的那轮，第一个到的旧响应先写它，之后才可能「回落」）。
     // 已进 qp_rsp_ram（原实现也不复位），见上面的每 QP 上下文存储器。
-    reg  [17:0] qp_rnr_countdown [LANE_QPS];
-    reg  [LANE_QPS-1:0] rnr_load;
-    reg  [17:0] rnr_load_value;
+    reg  [LANE_QPS-1:0] rnr_load;               // RNR 装载脉冲（原语义保留，驱动 rnr_dl_mem）
+    reg  [17:0] rnr_load_value;                 // RNR 拍数（装载拍算 rnr_deadline）
     wire [LANE_QPS-1:0] timer_expired, rnr_expired;
     // ADP：每 QP 一个超时档 qp_adp_lvl（主状态机 REQ_LOAD 读、REQ_WRITE_BACK 写，复位 / 改状态置初值 adp_init_q）。
     //   定时器比较用的有效指数 qp_rto_exp = (EN && lvl < Q) ? lvl : Q 每拍寄存一次：比较路径是「寄存器 → 移位比较」；
@@ -902,19 +901,77 @@ module roce_req
             qp_rto_exp[lq] <= (adp_en_q && !(LB_NO_ADP && adp_lbna_q && qp_lb_q[lq]) && (qp_adp_lvl[lq] < qp_q_eff[lq])) ? qp_adp_lvl[lq] : qp_q_eff[lq];
         end
     end
+    // 定时器 always 块——free_counter 自由运行 + deadline 维护。
+    // armed 语义（与原 qp_timer 逐拍等价）：
+    //   按住（rto_hold_q / unacked==next，原定时器恒 0）→ armed=0 且 deadline 跟随 now+exp，
+    //     这样按住释放的那一拍 deadline 已经是「释放时刻 + 超时值」，等价于原定时器从 0 起数。
+    //   timer_restart（进展 / 首包上线）→ 写新 deadline（armed=1）。
+    //   自持（在途且未按住但 armed=0，只出现在按住刚释放的拍）→ 补 armed，deadline 同式。
     always @(posedge clk) begin
         tick_divider <= (rst || tick_divider == 12'(TICK_CYCLES - 1)) ? 12'd0 : tick_divider + 12'd1;
+        if (rst)             free_counter <= 22'd0;
+        else if (timer_tick) free_counter <= free_counter + 22'd1;
         for (int lq = 0; lq < LANE_QPS; lq++) begin
-            if (timer_restart[lq] || rto_hold_q[lq] || qp_unacked_psn[lq] == qp_next_psn[lq])
-                qp_timer[lq] <= 21'd0;
-            else if (timer_tick && !qp_timer[lq][20])
-                qp_timer[lq] <= qp_timer[lq] + 21'd1;
-            if (rnr_load[lq])
-                qp_rnr_countdown[lq] <= rnr_load_value;
-            else if (timer_tick && qp_rnr_countdown[lq] != 18'd0)
-                qp_rnr_countdown[lq] <= qp_rnr_countdown[lq] - 18'd1;
+            if (rst) begin
+                dl_mem[lq]     <= 23'd0;
+                rnr_dl_mem[lq] <= 23'd0;
+            end else begin
+                if (rto_hold_q[lq] || qp_unacked_psn[lq] == qp_next_psn[lq])
+                    dl_mem[lq] <= {1'b0, free_counter + (22'd1 << qp_rto_exp[lq])};
+                else if (timer_restart[lq])
+                    dl_mem[lq] <= {1'b1, free_counter + (22'd1 << qp_rto_exp[lq])};
+                if (rnr_load[lq])
+                    rnr_dl_mem[lq] <= {1'b1, free_counter + 22'(rnr_load_value)};
+            end
         end
     end
+
+    // ---- 就绪队列入队 always 块（sqd 事件入队也在这里）
+    // 三路入队来源（优先级依次判断，每拍最多入队一项；rq_in_queue 拦截重复）：
+    //   来源 1  门铃事件（sqd_hit_db：producer 更新，QP 有待取 WQE）
+    //   来源 2  ACK 退休（wb_go 写回时 fetch_done_current != tx_index，即写回后仍有待发包）
+    //   来源 3  sqd_go 事件（ARM_REQ 触发，record 读完后决定重新参与调度）
+    // 超时 / RNR 到期保留原 timer_expired / rnr_expired 扫描路径（主状态机 IDLE 检查），
+    //   不入 rq（先保语义等价，以后改成每拍一项的扫描器时再把超时也纳入 rq）。
+    always @(posedge clk) begin
+        if (rst) begin
+            rq_wp       <= 6'd0;
+            rq_rp       <= 6'd0;
+            rq_in_queue <= '0;
+        end else begin
+            // 来源 1：门铃入队（sqd_hit_db：producer 更新脉冲，已寄存一拍）
+            // sqd_hit_db 是每 QP one-hot wire（gen_sqd 展开），这里用 for 扫最低有效位
+            if (|sqd_hit_db) begin
+                // 找第一个有门铃事件的 QP
+                for (int lq = LANE_QPS - 1; lq >= 0; lq--) begin
+                    if (sqd_hit_db[lq] && qp_is_rts[lq] && !rq_in_queue[lq] && !rq_full) begin
+                        rq_fifo[rq_wp[5:0]] <= {3'd0, QP_LW'(lq)};
+                        rq_wp               <= rq_wp + 6'd1;
+                        rq_in_queue[lq]     <= 1'b1;
+                    end
+                end
+            end
+            // 来源 2：ACK 退休写回后 QP 仍有待发包 -> 重新入队（wb_go 是阻塞变量，每拍在 always 头清零 / REQ_WRITE_BACK 置起）
+            // 条件：wb_go && fetch_done_current != tx_index（下一包等待被调度）
+            if (wb_now && (state == REQ_WRITE_BACK) && (fetch_done_current != tx_index) &&
+                !rq_in_queue[qp_lidx] && !rq_full && qp_is_rts[qp_lidx]) begin
+                rq_fifo[rq_wp[5:0]] <= {3'd0, qp_lidx};
+                rq_wp               <= rq_wp + 6'd1;
+                rq_in_queue[qp_lidx] <= 1'b1;
+            end
+            // 来源 3：sqd_go 事件（ARM_REQ 完成后 QP 重入队）
+            if (|sqd_go) begin
+                for (int lq = LANE_QPS - 1; lq >= 0; lq--) begin
+                    if (sqd_go[lq] && qp_is_rts[lq] && !rq_in_queue[lq] && !rq_full) begin
+                        rq_fifo[rq_wp[5:0]] <= {3'd0, QP_LW'(lq)};
+                        rq_wp               <= rq_wp + 6'd1;
+                        rq_in_queue[lq]     <= 1'b1;
+                    end
+                end
+            end
+        end
+    end
+
     genvar qp_gen;
     generate
         for (qp_gen = 0; qp_gen < LANE_QPS; qp_gen = qp_gen + 1) begin : gen_timer
@@ -929,10 +986,17 @@ module roce_req
             //   这里只是最后那个与门多一个寄存器输入，不加级。
             // 到期门限改用寄存的有效指数 qp_rto_exp（ADP 关时恒等于有效 Q；有效 Q 含下限）。
             // (timeout_exponent != 0) 仍看 QP 原值——0 = 定时器关（IBTA C9-140），下限不抬它。
-            assign timer_expired[qp_gen] = (timeout_exponent != 5'd0) && (qp_unacked_psn[qp_gen] != qp_next_psn[qp_gen]) &&
-                              (qp_timer[qp_gen] >= (21'd1 << qp_rto_exp[qp_gen])) && !qp_rnr_waiting[qp_gen] &&
-                              !qp_local_error[qp_gen];
-            assign rnr_expired[qp_gen] = qp_rnr_waiting[qp_gen] && (qp_rnr_countdown[qp_gen] == 18'd0) && !rnr_load[qp_gen];
+            // deadline 比较（armed && free_counter >= deadline）替换原计数器阈值比较，逐 QP 语义等价。
+            // unacked==next / rto_hold_q 时 dl_mem[q][22] 已被循环清零 -> timer_expired = 0（原 qp_timer 按在 0）。
+            assign timer_expired[qp_gen] = (timeout_exponent != 5'd0) &&
+                              dl_mem[qp_gen][22] &&
+                              (qp_unacked_psn[qp_gen] != qp_next_psn[qp_gen]) &&
+                              ($unsigned(free_counter - dl_mem[qp_gen][21:0]) < 22'h200000) &&
+                              !qp_rnr_waiting[qp_gen] && !qp_local_error[qp_gen];
+            // rnr_expired：armed && now >= deadline，装载拍 rnr_load[qp_gen] 时 armed 在下一拍被设（不会立即过期）。
+            assign rnr_expired[qp_gen] = qp_rnr_waiting[qp_gen] && rnr_dl_mem[qp_gen][22] &&
+                              ($unsigned(free_counter - rnr_dl_mem[qp_gen][21:0]) < 22'h200000) &&
+                              !rnr_load[qp_gen];
         end
     endgenerate
 
@@ -1049,6 +1113,30 @@ module roce_req
     reg         tx_writeback_d;            // 上一拍在 REQ_WRITE_BACK（qp_index 的每 QP 状态刚写回）
     wire        tx_any;
     wire [QP_LW-1:0] tx_pick;
+
+    // ---- 就绪队列：64 深 x 8 位 MLAB FIFO，[7:5]=reason [4:0]=lane 局部 QP 下标
+    // reason 0=门铃/ACK退休/sqd事件  1=超时(reserved，超时仍走原 timer_expired 扫描)
+    // rq_in_queue：在队位图（防重复入队）
+    // 出队前检查 tx_candidates[rq_head_qp]：rq 只是优先顺序，不放宽资格检查。
+    // 若队头 QP 还没资格（fetch_done==tx_index / QP 不在 RTS / PFC 挡住），
+    //   清出队位、fallback 用 rr_pick（该 QP 资格恢复后会重新入队）。
+    (* ramstyle = "mlab" *) reg [7:0] rq_fifo [64];
+    reg [5:0]  rq_wp, rq_rp;
+    reg [LANE_QPS-1:0] rq_in_queue;
+    wire        rq_empty = (rq_wp == rq_rp);
+    wire        rq_full  = ((rq_wp - rq_rp) >= 6'd62);
+    wire [4:0]  rq_head_qp = rq_fifo[rq_rp[5:0]][4:0];
+
+    // ---- deadline 定时器：替换 qp_timer 递增计数器 / qp_rnr_countdown 倒计时
+    // dl_mem[q]  : [22]=armed  [21:0]=rto_deadline (free_counter 时刻)
+    // rnr_dl_mem[q]: [22]=armed  [21:0]=rnr_deadline
+    // timer_restart / rnr_load 信号保留（作为写 deadline 的触发脉冲），语义不变。
+    // deadline 存的是寄存器阵列（ramstyle logic），因为 gen_timer 的 assign 每拍组合读全部 32 项；
+    //   MLAB/M20K 的寄存读口会加一拍、破坏 32 路并行到期扫描的原时序。这里先保时序，
+    //   等改成每拍一项的到期扫描器时再搬进 M20K。
+    (* ramstyle = "logic" *) reg [22:0] dl_mem     [LANE_QPS];   // [22]=armed [21:0]=rto_deadline
+    (* ramstyle = "logic" *) reg [22:0] rnr_dl_mem [LANE_QPS];  // [22]=armed [21:0]=rnr_deadline
+    reg [21:0] free_counter;   // 自由运行 22 位，每 timer_tick 加 1
 
     // ------------------------------------------------------------ 主状态机
     localparam [4:0] REQ_IDLE = 5'd0, REQ_LOAD = 5'd1, REQ_TX_ADDRESS = 5'd2, REQ_TX_WAIT = 5'd3, REQ_TX_COMPUTE = 5'd4,
@@ -1222,6 +1310,8 @@ module roce_req
     wire [LANE_QPS-1:0] tx_candidates = ((tx_eligible_q & ~tx_writeback_mask) |
                                        (tx_self_eligible_q ? tx_writeback_mask : LANE_QPS'(0))) & qp_is_rts;
     assign {tx_any, tx_pick} = rr_pick(tx_candidates, tx_round_robin);
+    // 队头 QP 是否已满足 tx_candidates（资格检查，出队条件）
+    wire rq_head_eligible = !rq_empty && tx_candidates[rq_head_qp];
     // ------------------------------------------------------------ 每 QP 上下文存储器
     // QP_NUM 128 → 1024（之后 8192）后每 QP 状态不能再全用寄存器组，这里把七个「只在上下文切换时
     //   整块进出」的字段搬进 M20K，合计 82 位 × LANE_QPS。按「主机改 QP 状态（qsc）时整字数不同」
@@ -1276,8 +1366,9 @@ module roce_req
     //   （收包 > 超时 > RNR 到期 > 发送轮转；超时 / RNR 的遍历向下计数、后写的赢 = 最低的置位下标）。
     wire idle_rx_v = rx_header_valid && !rx_header_ready && !(tx_any && prefer_tx);
     reg  [QP_LW-1:0] idle_sel;
+    // idle_sel 加入 rq_head_qp 路径（优先级：收包 > 超时 > RNR > 发送；发送分支先看 rq 再看 rr_pick）
     always_comb begin
-        idle_sel = tx_any ? tx_pick : QP_LW'(0);
+        idle_sel = rq_head_eligible ? rq_head_qp : (tx_any ? tx_pick : QP_LW'(0));
         if (|rnr_expired)
             for (int lq = LANE_QPS - 1; lq >= 0; lq--) if (rnr_expired[lq]) idle_sel = QP_LW'(lq);
         if (|timer_expired)
@@ -1784,6 +1875,7 @@ module roce_req
         qp_set_error_v          <= 1'b0;     // 原 qp_set_error_l <= '0（_li 保持，只在 _v 时有意义）
         timer_restart         <= '0;
         rnr_load          <= '0;
+        // rq 状态在 rq 专用 always 块里复位（该块独立处理 rst）
         meta_write_enable         <= 1'b0;
         event_rx_ack       <= 1'b0;
         event_rx_nak       <= 1'b0;
@@ -1837,6 +1929,7 @@ module roce_req
                 rto_hold_q[lq]         <= 1'b0;
                 qp_rtx_epoch[lq]       <= '0;      // B6461：软复位要等效于一次 JTAG 重烧
                 qp_adp_lvl[lq]         <= adp_init_q;  // 初值（CSR 不随数据通路软复位，adp_init_q 有效；同 lane 同一拍取同一值）
+                // dl_mem / rnr_dl_mem 只在定时器块里驱动（含 rst 清零），这里不写（多驱动）。
                 // qp_tx_offset / qp_tx_started / qp_retry_left / qp_rnr_retry_left / qp_ack_counter /
                 //   qp_recover_psn / qp_rsp_last 已进 M20K：这里不扫内容，改清「有效位」qpr_ctx_init /
                 //   qpr_rty_init（在那边的时钟块里做），有效的项仍读 0 / {7,7}，与原复位值逐位相同。
@@ -1868,10 +1961,20 @@ module roce_req
                         if (rnr_expired[lq]) qp_lidx <= QP_LW'(lq);
                     dispatch_reason <= 2'd3;
                     state  <= REQ_LOAD;
-                end else if (tx_any) begin
+                end else if (rq_head_eligible || tx_any) begin
                     // tx_pick 就是 lane 局部下标，直接寄存；全局号由 {qp_lidx, LANE_IDX} 现拼
-                    qp_lidx  <= tx_pick;
-                    tx_round_robin <= tx_pick + QP_LW'(1);
+                    // 就绪队列队头优先（事件驱动派发）。队头必须已满足 tx_candidates——
+                    //   rq 只改变选取顺序、不放宽资格（取指未完成 / PFC / RNR 等待时队头挂起，
+                    //   其它 QP 仍由 tx_any 兜底，不会头阻塞发送）。rq 空或队头未就绪时退化用原
+                    //   rr_pick 路径（行为等价）。出队只在真从队头派发的那拍推进。
+                    if (rq_head_eligible) begin
+                        qp_lidx                 <= rq_head_qp;
+                        rq_rp                   <= rq_rp + 6'd1;
+                        rq_in_queue[rq_head_qp] <= 1'b0;
+                    end else begin
+                        qp_lidx        <= tx_pick;
+                        tx_round_robin <= tx_pick + QP_LW'(1);
+                    end
                     dispatch_reason <= 2'd0;
                     prefer_tx <= 1'b0;
                     state  <= REQ_LOAD;
