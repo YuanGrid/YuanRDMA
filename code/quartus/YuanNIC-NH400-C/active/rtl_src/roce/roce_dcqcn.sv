@@ -67,8 +67,9 @@
 // 时序（四级流水：ram_out 解包结果寄一级再进 DSP）
 //   cycle0：scan 发地址；B 口同步读；cnp/bc/索引快照寄存（对应改前 S0 组合读）
 //   cycle1：ram_out 有效；解包 r_* 组合；r_*_q / sq_s_q / cnp/bc snap_q 寄存
-//   cycle2：从 cycle1 末寄存值计算 r_alpha（stale mux）、alpha_mul/dec、red_mul（DSP）；p_* 寄存
-//   cycle3：S2 组合（do_red_hit 等），合并整字，A 口写回（或 CSR 读）
+//   cycle2：从 cycle1 末寄存值计算 alpha_mul/dec、red_mul（DSP）；p_* 寄存（r_alpha 的 stale 选择在 cycle1 末寄存）
+//   cycle3：S2 组合（do_red_hit 等），合并整字，寄存到 wq_*
+//   cycle4：wq_* 经 A 口写回（或 CSR 读）
 //   修复前 M20K uTco → reduce_or（r_gen_stale）→ r_alpha mux → DSP ay
 //   路径合计超过 4 ns 周期；插入一级流水后各段均 ≤ 4 ns。
 //
@@ -189,7 +190,22 @@ module roce_dcqcn #(
     end
 
     // HAI 有效步长的乘积。拆两拍（选择器 + DSP + 夹位不串在同一拍里）。
-    wire [27:0] hai_eff_prod = {8'd0, cfg_hai} * {20'd0, cfg_max_hai_f};
+    // core_clk 时序：重算拍 cfg_hai → DSP（输入输出都不寄存）→ 夹位 → cfg_hai_eff 是关键路径，没有余量。
+    //   改成写入拍就开乘：wr_v 那一拍 wr_dat 就是要写进 cfg_hai / cfg_max_hai_f 的新值，另一个乘数那一拍已是写后的值
+    //   （同一拍只写一个寄存器），所以
+    //     hai_prod_a_q = wr_dat[19:0] × cfg_max_hai_f   （本拍写 A_HAI 时，下一拍 = 写后的 cfg_hai × cfg_max_hai_f）
+    //     hai_prod_b_q = cfg_hai × wr_dat[7:0]          （本拍写 A_MAX_HAI_F 时，同上）
+    //   两个乘积每拍无条件寄存（无使能无复位，进 DSP 输出寄存器），重算拍按 hai_sel_a 二选一 → 夹位 → cfg_hai_eff。
+    //   只在 hai_eff_pending 那拍用：它为 1 ⇔ 上一拍 !rst && wr_v 且写的是这两个地址之一，此时选中的乘积正是原式的值，
+    //   cfg_hai_eff 在同一拍装入同一个数（逐拍等价，test/sim/dcqcn_hai_equiv）。代价：每 lane 多一个 20×8 DSP。
+    reg  [27:0] hai_prod_a_q, hai_prod_b_q;
+    reg         hai_sel_a;                          // 上一拍写的地址是 A_HAI（否则按 A_MAX_HAI_F 取）
+    always @(posedge clk) begin
+        hai_prod_a_q <= {8'd0, wr_dat[19:0]} * {20'd0, cfg_max_hai_f};
+        hai_prod_b_q <= {8'd0, cfg_hai} * {20'd0, wr_dat[7:0]};
+        hai_sel_a    <= (wr_off == A_HAI);
+    end
+    wire [27:0] hai_eff_prod = hai_sel_a ? hai_prod_a_q : hai_prod_b_q;
     wire [19:0] hai_eff_next = (hai_eff_prod > 28'hFFFFF) ? 20'hFFFFF : hai_eff_prod[19:0];
     wire        hai_eff_req  = wr_v && (wr_off == A_HAI || wr_off == A_MAX_HAI_F);
 
@@ -244,7 +260,7 @@ module roce_dcqcn #(
         end else begin
             hai_eff_pending <= 1'b0;
         end
-        // 重算拍：操作数全为模块内寄存器，D 口 = DSP 乘法 → 一级夹位 → 寄存器
+        // 重算拍：D 口 = 寄存好的乘积二选一 → 一级夹位 → 寄存器
         if (!rst && hai_eff_pending) cfg_hai_eff <= hai_eff_next;
     end
     wire clear_pulse = wr_v && (wr_off == A_CLEAR);
@@ -391,6 +407,8 @@ module roce_dcqcn #(
     wire [3:0]  r_gen_st   = ram_out[RF_GEN+:4];
     wire        r_gen_stale = (r_gen_st != alpha_gen);
     wire [9:0]  r_alpha_raw = ram_out[RF_ALPHA+:10];   // cycle1 原始值，未经 stale mux
+    // cfg_init_alpha 下一拍的值（复位那拍 r_alpha_q 自己清零，这里不用管复位）
+    wire [9:0]  cfg_init_alpha_nx = (wr_v && wr_off == A_INIT_ALPHA) ? wr_dat[9:0] : cfg_init_alpha;
     wire [4:0]  r_it        = ram_out[RF_IT+:5];
     wire [4:0]  r_ib        = ram_out[RF_IB+:5];
     wire [31:0] r_alpha_ts  = ram_out[RF_ALPHA_TS+:32];
@@ -402,7 +420,10 @@ module roce_dcqcn #(
     reg  [QP_LW-1:0] sq_s_q;
     reg              r_gen_stale_q;
     reg  [19:0]      r_rc_q, r_rt_q;
-    reg  [9:0]       r_alpha_raw_q;
+    // r_alpha 的 stale 二选一在 cycle1 末做完、直接寄存（原 core_clk 关键路径：r_gen_stale_q / cfg_init_alpha → 二选一 → DSP mult_0 输入）。
+    //   改前 cycle2 用的是 cycle2 当拍的 cfg_init_alpha，这里在 cycle1 用它的「下一拍值」cfg_init_alpha_nx
+    //   （本拍 CSR 写 A_INIT_ALPHA 就取写入值），所以 r_alpha 与改前逐拍逐位相同；DSP 输入只剩寄存器。
+    reg  [9:0]       r_alpha_q;
     reg  [4:0]       r_it_q, r_ib_q;
     reg  [31:0]      r_alpha_ts_q, r_red_ts_q, r_inc_ts_q;
     reg              cnp_snap_q;
@@ -413,7 +434,7 @@ module roce_dcqcn #(
             r_gen_stale_q <= 1'b0;
             r_rc_q        <= 20'd0;
             r_rt_q        <= 20'd0;
-            r_alpha_raw_q <= 10'd0;
+            r_alpha_q     <= 10'd0;
             r_it_q        <= 5'd0;
             r_ib_q        <= 5'd0;
             r_alpha_ts_q  <= 32'd0;
@@ -426,7 +447,7 @@ module roce_dcqcn #(
             r_gen_stale_q <= r_gen_stale;
             r_rc_q        <= r_rc;
             r_rt_q        <= r_rt;
-            r_alpha_raw_q <= r_alpha_raw;
+            r_alpha_q     <= r_gen_stale ? cfg_init_alpha_nx : r_alpha_raw;
             r_it_q        <= r_it;
             r_ib_q        <= r_ib;
             r_alpha_ts_q  <= r_alpha_ts;
@@ -437,9 +458,8 @@ module roce_dcqcn #(
         end
     end
 
-    // cycle2：从 cycle1 末寄存值计算 r_alpha（stale mux）和乘法（DSP）
-    // 路径：寄存器 → mux（r_alpha）→ DSP，不再跨 M20K uTco + reduce_or。
-    wire [9:0]  r_alpha   = r_gen_stale_q ? cfg_init_alpha : r_alpha_raw_q;
+    // cycle2：乘法（DSP）；r_alpha 在 cycle1 末已按 stale 选好（见上）
+    wire [9:0]  r_alpha   = r_alpha_q;
     wire [19:0] alpha_mul = r_alpha * cfg_g;
     wire [9:0]  alpha_dec = r_alpha - alpha_mul[19:10];
     wire [29:0] red_mul   = r_rc_q * r_alpha;
@@ -453,6 +473,11 @@ module roce_dcqcn #(
     // 这里存的是 min(RC*alpha>>11, RC>>1)——即 S2 里 red_delta 的夹紧值提前一拍算完。
     //   red_delta = min(red_full, p_rc>>1)，而 p_rc 就是同拍的 r_rc，
     //   所以在本拍夹紧与在 S2 夹紧逐位等价，只是把 20 位比较器从组合链上挪走。
+    // 夹紧去掉，直接存 RC*alpha>>11。r_alpha 是 10 位（≤ 1023 < 1024），
+    //   floor(rc*α/2048) ≤ floor(rc*1023/2048) ≤ floor(rc/2)，夹紧条件 red_mul[29:11] > rc[19:1] 永远不成立
+    //   （rc 20 位 × α 10 位穷举 2^30 组，0 次成立），p_red_delta 逐位不变。
+    //   原 core_clk 最差一组（cfg_init_alpha / r_gen_stale_q / r_rc_q → add_8）：red_mul DSP（组合乘）→ 这个比较 → 2 选 1 → p_red_delta，
+    //   重定时又把 p_red_delta 推到 S2 的 red_gap 减法后面；去掉比较与选择后 DSP 输出直接进寄存器。
     reg  [19:0] p_red_delta;
     reg         p_do_alpha, p_do_red, p_do_inc, p_do_fr, p_do_hai;
     reg         p_cnp_seen;
@@ -486,8 +511,7 @@ module roce_dcqcn #(
             p_alpha_dec <= alpha_dec;
             p_it        <= r_it_q;
             p_ib        <= r_ib_q;
-            p_red_delta <= ({1'b0, red_mul[29:11]} > {1'b0, r_rc_q[19:1]}) ?
-                           {1'b0, r_rc_q[19:1]} : {1'b0, red_mul[29:11]};
+            p_red_delta <= {1'b0, red_mul[29:11]};
             // α 衰减受 EN 门控（EN=0 期间不衰减）
             p_do_alpha  <= dcqcn_en && (cfg_alpha_us != 16'd0) && (now_us - r_alpha_ts_q >= {16'd0, cfg_alpha_us});
             // 窗口到期即一次降速判定：有 CNP 就降，没有就只推进窗口
@@ -513,7 +537,7 @@ module roce_dcqcn #(
     wire        do_red_hit = p_valid && p_do_red && cnp_eff;           // 本次执行降速
     wire        do_inc_eff = p_valid && p_do_inc && !do_red_hit;       // 降速优先
 
-    // red_delta 已在 cycle1 末夹好（p_red_delta）；这里一次减法 + 饱和判定。
+    // red_delta 已在 cycle1 末算好（p_red_delta，≤ p_rc>>1，见上）；这里一次减法 + 饱和判定。
     wire [19:0] red_delta  = p_red_delta;
     wire [20:0] red_gap    = {1'b0, p_rc} - {1'b0, red_delta};
     wire [19:0] red_next   = (red_gap > {5'd0, cfg_min_rate}) ? red_gap[19:0] : cfg_min_rate;
@@ -561,12 +585,32 @@ module roce_dcqcn #(
 
     // ================================================================ 端口 A：init 写 / S2 写回 / CSR 读 复用
     // CSR 调试读用的是全局 QP 号 → 取本 lane 的局部号；不归本 lane 的项读 0（顶层或起来）。
+    // S2 写回字 / 地址 / 写使能先寄存一拍（wq_*），下一拍再写 M20K。
+    //   原路径 cfg_hai_eff / p_rt → S2 的加法 / 夹线速 / 合并 → M20K 写数据，M20K 的 tSU 大、余量不足；
+    //   打拍后 M20K 写口只剩「寄存器 → init 二选一」。
+    //   同一 QP 的下一次 B 口读在 LANE_QPS 拍后（扫描逐拍推进、不停），写晚一拍落地要求 LANE_QPS ≥ 5
+    //   （原来 ≥ 4），下面的 generate 检查；寄存器镜像（qp_rc_cache / qp_bc_clr / qp_cnp_seen）仍在 S2 那拍更新，不变。
+    //   A 口的 CSR 调试读跟着后移：A 口空闲（不写）的那拍才读 qsel，写回晚一拍 → 「读不到」的那拍也晚一拍。
+    //   init 写不经 wq_*（init 期间 ram_wr 恒 0，wq_we 跟着为 0）。
     wire [QP_LW-1:0] qsel = QP_LW'(cfg_qp_sel >> LANE_BITS);
-    wire [QP_LW-1:0] pa_addr = !init_done ? init_idx : (ram_wr ? sq_q : qsel);
-    wire            pa_we   = !init_done || ram_wr;
-    wire [RAM_W-1:0] pa_din = !init_done ? init_word :
-                              {wb_gen, wb_rc, wb_rt, wb_alpha_f, wb_it, wb_ib,
-                               wb_alpha_ts, wb_red_ts, wb_inc_ts};
+    reg              wq_we;
+    reg  [QP_LW-1:0] wq_addr;
+    reg  [RAM_W-1:0] wq_din;
+    always @(posedge clk) begin
+        if (rst) wq_we <= 1'b0;
+        else     wq_we <= ram_wr;
+        wq_addr <= sq_q;
+        wq_din  <= {wb_gen, wb_rc, wb_rt, wb_alpha_f, wb_it, wb_ib,
+                    wb_alpha_ts, wb_red_ts, wb_inc_ts};
+    end
+    generate
+        if (LANE_QPS < 5) begin : g_wq_too_shallow
+            $error("roce_dcqcn: LANE_QPS=%0d < 5，S2 写回打拍后同一 QP 的下一次扫描读会读到旧值", LANE_QPS);
+        end
+    endgenerate
+    wire [QP_LW-1:0] pa_addr = !init_done ? init_idx : (wq_we ? wq_addr : qsel);
+    wire            pa_we   = !init_done || wq_we;
+    wire [RAM_W-1:0] pa_din = !init_done ? init_word : wq_din;
     reg  [RAM_W-1:0] qsel_a_q;              // A 口寄存读出（CSR 调试读用）
     always @(posedge clk) begin
         if (pa_we) ctx_ram[pa_addr] <= pa_din;
