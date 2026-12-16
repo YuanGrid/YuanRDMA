@@ -1013,7 +1013,9 @@ perftest 单 QP 六项之外的基线项目用 `roce_func_test.sh` 一次跑完�
   - 合计包率 ≥ `UD_MULTI_MIN`，默认 3.75 Mpps × N；对端主机发得慢时调低。
 
   本机服务端默认绑在不接网卡中断的核上（编号大的优先），并加 `--rx-depth=$SRV_RX_DEPTH`（默认 2048）。
-  服务端所在的核被别的进程占着时 RQ 补不及，`RX_BAD_QP` 会大涨；主机上有别的重负载时用 `UD_MULTI_LCPU` 指定空闲核。
+  服务端所在的核被别的进程占着时 RQ 补不及，`RX_BAD_QP` 会大涨，所以自动选核时先采 1 秒各核忙碌占比，
+  跳过 ≥ `UD_MULTI_BUSY`（默认 20%）的核；空闲核不够时按忙碌度从低到高补齐，结果行注明哪几个服务端核测前就忙。
+  也可以用 `UD_MULTI_LCPU` 直接指定核。
 
 NCCL 两组需要两端都有 GPU、NCCL 与 nccl-tests（路径用 `NCCL_HOME` / `NCCL_TESTS` 指定）和同版本 OpenMPI；
 GPUDirect 两组需要 NVIDIA 开源内核模块（dma-buf）。缺前提的组标 SKIP 并给出原因，不影响其他组。

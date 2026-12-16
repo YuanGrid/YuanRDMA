@@ -80,7 +80,10 @@
 #               本脚本用在多对 UD 的本机服务端上（perftest 默认 512，5 Mpps 时只够约 100 µs，主机一抖 RQ 就空）
 #   UD_MULTI_LCPU / UD_MULTI_PCPU  多对 UD 时本机服务端 / 对端客户端各绑哪些核（如 "1 2 3 5" 或 "1-3,5"，按对依次取）。
 #               默认本机取与网卡同 NUMA 节点、非 CPU 0、不接 ifc_mcdma 重中断的核，对端取网卡 NUMA 节点上非 CPU 0 的核，
-#               都从编号大的取起；本机服务端所在的核被别的进程占着时 RQ 补不及，RX_BAD_QP 会大涨
+#               都从编号大的取起，并跳过测前 1 秒忙碌占比 ≥ UD_MULTI_BUSY 的核；本机服务端所在的核被别的进程占着时
+#               RQ 补不及，RX_BAD_QP 会大涨（nice 19 的仿真也一样，调度让不出足够的时间片）
+#   UD_MULTI_BUSY  本机自动选核时，测前 1 秒忙碌占比达到多少（%）算忙核、不选，默认 20；空闲核不够时按忙碌度从低到高补齐，
+#               结果行注明哪几个服务端核测前就忙。指定了 UD_MULTI_LCPU 时不跳过，只注明
 
 set -uo pipefail
 # 判断模块是否已加载：读 /proc/modules，不用 `lsmod | grep -q`（pipefail 下会被 SIGPIPE 误判）
@@ -132,6 +135,8 @@ UD_PAUSE_MAX=${UD_PAUSE_MAX:-0}
 SRV_RX_DEPTH=${SRV_RX_DEPTH:-2048}
 UD_MULTI_LCPU=${UD_MULTI_LCPU:-}
 UD_MULTI_PCPU=${UD_MULTI_PCPU:-}
+UD_MULTI_BUSY=${UD_MULTI_BUSY:-20}
+UD_BUSY=""
 LABEL=${LABEL:-}
 
 ALL_GROUPS="q4 ud cm loop nccl gdr ncclgdr"
@@ -606,8 +611,23 @@ ud_mtu()
     echo "${m:-1024}"
 }
 
+# 各核 1 秒内的忙碌占比：输出「核号:百分比」，空格分隔。nice 进程的时间也算忙（它照样和服务端抢核）。
+cpu_busy_sample()
+{
+    local a b
+    a=$(grep -E '^cpu[0-9]+ ' /proc/stat); sleep 1; b=$(grep -E '^cpu[0-9]+ ' /proc/stat)
+    awk 'NR == FNR { for (i = 2; i <= 9; i++) t0[$1] += $i; i0[$1] = $5 + $6; next }
+         { t = 0; for (i = 2; i <= 9; i++) t += $i; dt = t - t0[$1]; di = $5 + $6 - i0[$1]
+           c = $1; sub(/^cpu/, "", c); printf "%s:%d ", c, (dt > 0 ? (dt - di) * 100 / dt : 0) }' \
+        <(echo "$a") <(echo "$b")
+}
+
+# UD_BUSY 里某个核的忙碌占比（没有记录按 0）
+cpu_busy_of() { local x; for x in $UD_BUSY; do [ "${x%%:*}" = "$1" ] && { echo "${x#*:}"; return; }; done; echo 0; }
+
 # 多对 UD 的本机核：UD_MULTI_LCPU 给了就用；否则候选 = 与网卡同 NUMA 节点的核 − CPU 0 − 接 ifc_mcdma 重中断的核，
-# 从编号大的取 n 个。重中断的判法同 roce_perf_test.sh 的绑核：累计次数 ≥ max(1000, 最重那个的 5%)，
+# 从编号大的取 n 个，测前忙碌占比 ≥ UD_MULTI_BUSY 的核（UD_BUSY，由调用方先采）先跳过，空闲核不够再按忙碌度从低到高补。
+# 重中断的判法同 roce_perf_test.sh 的绑核：累计次数 ≥ max(1000, 最重那个的 5%)，
 # 排除它现在指向的核（effective_affinity_list）和它历史上在其上累计过门限的核。
 ud_local_cpus() # <n>
 {
@@ -628,7 +648,16 @@ ud_local_cpus() # <n>
                  if [ "$a" = IRQ ]; then cpulist_expand "$(cat "/proc/irq/$b/effective_affinity_list" 2>/dev/null)"; else echo "$a"; fi
              done | tr '\n' ' ') "
     cpulist_expand "$list" | sort -rn \
-        | awk -v irq="$irq" -v n="$1" '$1 != 0 && index(irq, " " $1 " ") == 0 && k < n { print; k++ }' | tr '\n' ' '
+        | awk -v irq="$irq" -v n="$1" -v busy="$UD_BUSY" -v th="$UD_MULTI_BUSY" '
+              BEGIN { m = split(busy, a, " "); for (i = 1; i <= m; i++) { split(a[i], p, ":"); b[p[1]] = p[2] + 0 } }
+              $1 != 0 && index(irq, " " $1 " ") == 0 { c[++k] = $1 }
+              END { for (i = 1; i <= k && got < n; i++) if (b[c[i]] < th) { print c[i]; used[c[i]] = 1; got++ }
+                    while (got < n) {
+                        best = ""
+                        for (i = 1; i <= k; i++) if (!(c[i] in used) && (best == "" || b[c[i]] < b[best])) best = c[i]
+                        if (best == "") break
+                        print best; used[best] = 1; got++
+                    } }' | tr '\n' ' '
 }
 
 # 多对 UD 的对端核：UD_MULTI_PCPU 给了就用；否则取对端网卡 NUMA 节点上非 CPU 0 的核，从编号大的取 n 个
@@ -647,17 +676,23 @@ ud_peer_cpus() # <n>
 run_ud_multi() # <n>
 {
     local n=$1 size base min tol i port lc pc pcmd="" up alive pid prc="" got sum_m sum_g per sent sent_n bad="" info ratio why rxd=""
+    local b lbusy="" hot=""
     local L="$OUT/ud/multi" st=OK
     local -a LC PC BG=() SRV=()
     step_begin "ud-server-ud_multi"
     size=$(ud_mtu)
+    UD_BUSY=$(cpu_busy_sample)
     read -ra LC <<< "$(ud_local_cpus "$n")"
+    for lc in "${LC[@]}"; do
+        b=$(cpu_busy_of "$lc"); lbusy="${lbusy:+$lbusy、}$lc ${b}%"
+        [ "$b" -ge "$UD_MULTI_BUSY" ] && hot="${hot:+$hot }$lc"
+    done
     read -ra PC <<< "$(ud_peer_cpus "$n")"
     min=${UD_MULTI_MIN:-$(awk -v n="$n" 'BEGIN { printf "%.2f", n * 3.75 }')}
     tol=$((n * UD_PKT_TOL))
     base=$(( 24000 + (RANDOM % 500) * 8 ))
     [ "$SRV_RX_DEPTH" -gt 0 ] && rxd="--rx-depth=$SRV_RX_DEPTH"
-    desc "ud_multi_x$n" "对端 CX7 起 $n 个 UD 发送进程（各 1 个 QP、各绑一核、各用一个端口）并发发给本机的 $n 个服务端，消息为 1 个 MTU（$size B），跑 ${DURATION}s；单对的数字受对端主机单线程发包能力限制，这一项量本卡 UD 接收能力。判据：两边包数差 ≤ $tol、RX_DROP 为 0、RX_BAD_QP ≤ 0.01%、合计 ≥ $min Mpps"
+    desc "ud_multi_x$n" "对端 CX7 起 $n 个 UD 发送进程（各 1 个 QP、各绑一核、各用一个端口）并发发给本机的 $n 个服务端，消息为 1 个 MTU（$size B），跑 ${DURATION}s；单对的数字受对端主机单线程发包能力限制，这一项量本卡 UD 接收能力。判据：两边包数差 ≤ $tol、RX_DROP 为 0、RX_BAD_QP ≤ 0.01%、合计 ≥ $min Mpps。本机服务端核测前 1 秒忙碌：$lbusy${hot:+（核 $hot 测前已忙，RX_BAD_QP 偏高时先查这几个核上的别的进程）}"
     # 清场：两端按名字清掉残留的 ib_send_bw 和对端上次的日志
     pkill -x ib_send_bw 2>/dev/null
     timeout 15 $SSH "pkill -x ib_send_bw; rm -f /tmp/yn_udm_*.log" > /dev/null 2>&1
@@ -720,6 +755,7 @@ run_ud_multi() # <n>
     fi
     awk -v m="${sum_m:-0}" -v t="$min" 'BEGIN { exit !(m + 0 < t + 0) }' && bad="${bad:+$bad、}合计 ${sum_m:-0} Mpps < $min"
     [ -n "$bad" ] && { st=FAIL; info="$info  不满足：$bad"; }
+    [ -n "$hot" ] && info="$info  注意：本机服务端核 $hot 测前已忙（≥ ${UD_MULTI_BUSY}%），RQ 可能补不及"
     step_end ud "ud_multi_x$n" server "$st" "$info"
 }
 
