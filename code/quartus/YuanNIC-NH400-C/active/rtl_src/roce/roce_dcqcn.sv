@@ -17,32 +17,60 @@
 //   （另有 0x0B28 LINE 线速，NVIDIA 没有对应项，它从链路速率来）
 // 全部做成 CSR（0xB00 窗口），默认值就是上表；CTRL.EN 默认 0 = 完全不限速。
 //
-// **QP_NUM 是本模块的独立参数，可以小于引擎的 QP_NUM；未覆盖的 QP 恒放行。**
-//   本模块只维护 QP 0 .. QP_NUM-1 的速率上下文。范围之外的 QP 既不产生 CNP/准入事件，
-//   也不占 tx_rate_ready 的有效位；顶层把 tx_rate_ready 的高位硬接 1'b1，这些 QP 不受限。
-//   目前 DCQCN_QP_NUM = QP_NUM = 128，全部 QP 都受限速。
-//
 // 每 QP 速率上下文进 M20K、α 重载惰性化（与改前逐拍等价）
-//   每 QP 速率上下文（rc/rt/α/it/ib/三个时间戳 + 2 位 gen，共 158 位）从寄存器阵列
+//   每 QP 速率上下文（rc/rt/α/it/ib/三个时间戳 + 4 位 gen，共 160 位）从寄存器阵列
 //   搬进 M20K（TDP：A 口 = S2 整字写 / CSR 调试读复用，B 口 = 扫描同步读）。
 //   写回改为整字合并：p 阶段寄存整字快照，S2 拍按事件覆盖字段后一次写回
 //   （同 QP 在读出与写回之间不会被别的写点碰，读-改-写安全）。
 //   reload_alpha 改 generation：写 INIT_ALPHA 时 alpha_gen（4 位）自增，扫描读到
 //   旧 gen 的项 α 用 cfg_init_alpha 替代，写回时刷新 gen；等价于改前的一拍全表刷写。
-//   credit/bc/cnp_seen/cnp_cnt 保留寄存器阵列（它们每拍被任意 QP 的事件并行更新，
-//   tx_rate_ready 仍是 QP_NUM 位并行输出——直到 roce_req 改用就绪队列、取消该总线，才能把
-//   信用也搬进 M20K；本项先消掉每 QP 156 位的扫描上下文）。
 //   rc 的信用用镜像 qp_rc_cache（20 位寄存器）：S2 写回 rc 时同拍更新，
 //   A_LINE 写入拍全表并行夹紧（等价改前的每拍全并行夹紧，见写回块）。
 //
-// 复位后 init 扫描：QP_NUM 拍把初值整字写入 RAM（A 口），期间扫描停住、写回关断。
-//   M20K 无复位，只能这样初始化；上电后 512 ns 内 CSR 读 QP 上下文是旧值，软件读不到。
+// 按 lane 拆分（LANE_BITS > 0）
+//   QP 本来就按 qp_index 低位绑定 lane（qp_index[LANE_BITS-1:0] == LANE_ID），
+//   跨 lane 不共享 QP，所以本模块可以只维护**本 lane 的 LANE_QPS 个** QP：
+//   ctx_ram 深 LANE_QPS、寄存器阵列同样，事件输入/输出也只在 lane 内编号。
+//   顶层实例化 LANES 份（roce_top 的 gen_dcqcn），每份一个 M20K 组。
 //
-// 时序（三级流水，与改前逐拍对齐）
+//   为什么要拆（端口账）：全局一份时 4 个 lane 每拍各读一次上下文、各写回一次，
+//   即每拍 8 次 160 位访问，而 M20K 的 TDP 只有 2 个口（A 写/读、B 同步读），
+//   差 4 倍；此外扫描 B 口读和 CSR 调试读（A 口）还要挤进来。拆开之后每份每拍
+//   最多 1 读（B）+ 1 写（A），正好一个 TDP 口的容量，扫描周期也从
+//   QP_NUM 拍降到 LANE_QPS 拍（8192 QP 时 8192 → 2048 拍 = 8.2 µs）。
+//
+//   CSR 编号仍是全局的：A_QP 写的是 QP_NUM 空间里的全局号，每份按低位判断归属
+//   （cfg_qp_sel[LANE_BITS-1:0] == LANE_ID 的那份才回真值，其余回 0，顶层按位或）；
+//   A_STATUS 的 32 位窗口在每份里是「步长 2^LANE_BITS 的位」，顶层或起来正好拼满。
+//   A_CNT 的 8 个全局计数器每份各自统计本 lane 的事件，顶层相加（cnt_o）。
+//   配置寄存器（CTRL/AI/…/LINE）每份各存一份，读值相同，顶层或起来不变。
+//
+//   参数默认 LANE_BITS = 0 = 单份管全部 QP，行为与拆分前完全一致（定向台子即用此形态）。
+//
+// 时序：读出侧不再夹线速
+//   拆分前 u_dcqcn 的最差时序路径是
+//     M20K 寄存输出 → rc 线速比较/选择（LessThan_2，MLAB 实现）
+//     → DSP 的 ax[] 输入（red_mul = r_rc × r_alpha）。
+//   该比较器是冗余的：存储值恒 ≤ cfg_line，可由三条写路径共同保证——
+//     1) init 扫描写入的初值 min(400000, cfg_line)；
+//     2) 每次写回都夹紧（降速值 ≤ 读出的 p_rc ≤ 线速；升速/快速恢复值 ≤ (rt+rc)/2 ≤ 线速）；
+//     3) A_LINE 被改小的那个时刻表内可能残留旧值：扫描到该项时 p_rc > cfg_line
+//        触发一次夹紧写回（line_low），一轮 LANE_QPS 拍内自愈。
+//   读出的 r_rc/r_rt 直接进乘法器，CSR 调试读（qsel_rc/qsel_rt）仍夹一次，
+//   软件读到的 A_QP_RC/A_QP_RT 与改前逐位相同。A_LINE 改小的那一轮里若有降速/升速
+//   判定落在残留项上，结果会与改前不同（改前用夹紧后的 rc 判定）；窗口 ≤ 一轮扫描，
+//   且 A_LINE 只在配置期写（EN=0），台子里对该场景另有对照用例。
+//
+// 复位后 init 扫描：LANE_QPS 拍把初值整字写入 RAM（A 口），期间扫描停住、写回关断。
+//   M20K 无复位，只能这样初始化；上电后 LANE_QPS 拍内 CSR 读 QP 上下文是旧值，软件读不到。
+//
+// 时序（四级流水：ram_out 解包结果寄一级再进 DSP）
 //   cycle0：scan 发地址；B 口同步读；cnp/bc/索引快照寄存（对应改前 S0 组合读）
-//   cycle1：ram_out 有效，解包 r_*，乘法（DSP），p_* / p_word 寄存
-//   cycle2：S2 组合（do_red_hit 等），合并整字，A 口写回（或 CSR 读）
-//   与改前完全同相：同拍读事件、同拍判定、同拍写回。
+//   cycle1：ram_out 有效；解包 r_* 组合；r_*_q / sq_s_q / cnp/bc snap_q 寄存
+//   cycle2：从 cycle1 末寄存值计算 r_alpha（stale mux）、alpha_mul/dec、red_mul（DSP）；p_* 寄存
+//   cycle3：S2 组合（do_red_hit 等），合并整字，A 口写回（或 CSR 读）
+//   修复前 M20K uTco → reduce_or（r_gen_stale）→ r_alpha mux → DSP ay
+//   路径合计超过 4 ns 周期；插入一级流水后各段均 ≤ 4 ns。
 //
 // 速率与信用的定点
 //   rc / rt 单位 Mb/s（20 bit，够到 1,048,575，线速 400G = 400,000）。
@@ -55,7 +83,12 @@ module roce_dcqcn #(
     /* 默认值必须与 roce_pkg 的 QP_NUM 一致：本模块的上下文阵列按它展开，
      * 而不传参的例化（新台子等）若静默得到 16，会与 yuanrdma_hw.h 宣称的 128 不符。 */
     parameter int QP_NUM         = 128,
-    parameter int QP_W           = (QP_NUM > 1) ? $clog2(QP_NUM) : 1
+    // 按 lane 拆分：本份只管 QP 低位 == LANE_ID 的 LANE_QPS 个 QP；LANE_BITS = 0 = 不拆。
+    parameter int LANE_BITS      = 0,
+    parameter int LANE_ID        = 0,
+    parameter int QP_W           = (QP_NUM > 1) ? $clog2(QP_NUM) : 1,
+    parameter int LANE_QPS       = QP_NUM >> LANE_BITS,
+    parameter int QP_LW          = (LANE_QPS > 1) ? $clog2(LANE_QPS) : 1
 )(
     input  wire                     clk,
     input  wire                     rst,
@@ -65,14 +98,16 @@ module roce_dcqcn #(
     input  wire                     reg_write,
     input  wire  [31:0]             reg_write_data,
     output reg   [31:0]             reg_read_data,
-    // ---------------------------------------------------------------- 每 QP 事件
-    input  wire  [QP_NUM-1:0]       event_cnp,        // 收到并接受的 CNP（one-hot，单拍）
-    input  wire  [QP_W-1:0]         cnp_qp_index,     // 同一拍该 CNP 的 QP 索引（本模块内部不用）
+    // ---------------------------------------------------------------- 每 QP 事件（lane 局部编号）
+    input  wire  [LANE_QPS-1:0]     event_cnp,        // 收到并接受的 CNP（one-hot，单拍）
+    input  wire  [QP_LW-1:0]        cnp_qp_index,     // 同一拍该 CNP 的局部索引（本模块内部不用）
     input  wire                     event_tx_valid,   // 发包事件（单拍）
-    input  wire  [QP_W-1:0]         event_tx_qp,
+    input  wire  [QP_LW-1:0]        event_tx_qp,
     input  wire  [12:0]             event_tx_length,  // payload 字节
-    // ---------------------------------------------------------------- 派发准入
-    output reg   [QP_NUM-1:0]       tx_rate_ready     // credit > 0；CTRL.EN=0 时全 1
+    // ---------------------------------------------------------------- 派发准入（lane 局部编号）
+    output reg   [LANE_QPS-1:0]     tx_rate_ready,    // credit > 0；CTRL.EN=0 时全 1
+    // ---------------------------------------------------------------- 全局计数器（顶层按 lane 相加）
+    output wire  [8*32-1:0]         cnt_o
 );
     // ================================================================ 地址表
     localparam logic [19:0] A_ID       = 20'h00B00;   // RO 0x4443_5101（"DCQ" v1）
@@ -86,15 +121,15 @@ module roce_dcqcn #(
     localparam logic [19:0] A_INC_BYTES= 20'h00B20;   // RW rpg_byte_reset × 64 B（默认 32767 → 2 MB）
     localparam logic [19:0] A_MIN_RATE = 20'h00B24;   // RW rpg_min_rate Mb/s（默认 1）
     localparam logic [19:0] A_LINE     = 20'h00B28;   // RW 线速 Mb/s（默认 400000）
-    localparam logic [19:0] A_STATUS   = 20'h00B2C;   // RO 被限速（credit=0）的 QP，A_STATUS_GRP 选中的 32 个一组（QP_NUM < 32 时高位 0）
-    localparam logic [19:0] A_QP       = 20'h00B30;   // RW 选择要读的 QP（0..QP_NUM-1）
+    localparam logic [19:0] A_STATUS   = 20'h00B2C;   // RO 被限速（credit=0）的 QP，A_STATUS_GRP 选中的 32 个一组
+    localparam logic [19:0] A_QP       = 20'h00B30;   // RW 选择要读的 QP（全局 0..QP_NUM-1）
     localparam logic [19:0] A_QP_RC    = 20'h00B34;   // RO 选中 QP 的 RC（Mb/s）
     localparam logic [19:0] A_QP_RT    = 20'h00B38;   // RO 选中 QP 的 RT
     localparam logic [19:0] A_QP_ALPHA = 20'h00B3C;   // RO 选中 QP 的 α（10 bit 小数）
     localparam logic [19:0] A_QP_CRED  = 20'h00B40;   // RO 选中 QP 的信用（1/2048 字节）
     localparam logic [19:0] A_QP_STATE = 20'h00B44;   // RO [4:0]iT [5]cnp_seen [13:8]iB
     localparam logic [19:0] A_QP_CNT   = 20'h00B48;   // RO 选中 QP 收到 CNP 的次数
-    localparam logic [19:0] A_INIT_ALPHA  = 20'h00B4C; // RW α 初值（默认 1023）；写入即重载全部 QP_NUM 个 QP
+    localparam logic [19:0] A_INIT_ALPHA  = 20'h00B4C; // RW α 初值（默认 1023）；写入即重载全部 QP
     localparam logic [19:0] A_G           = 20'h00B50; // RW g ×1024（默认 5，即 g=5/1024）
     localparam logic [19:0] A_MAX_HAI_F   = 20'h00B54; // RW HAI 步长上限倍数（默认 1）
     localparam logic [19:0] A_STATUS_GRP  = 20'h00B58; // RW A_STATUS 的组号
@@ -115,13 +150,18 @@ module roce_dcqcn #(
     localparam int CNT_STALL_TICK = 5;   // 有 QP 因 credit<0 不能发的拍数
     localparam int CNT_COUNT      = 8;
 
+    // ================================================================ 本 lane 的归属与局部索引
+    // LANE_BITS = 0 时掩码为 0，全部 QP 都归本份，索引即全局号。
+    localparam logic [QP_W-1:0] LANE_MASK_G = QP_W'((32'd1 << LANE_BITS) - 32'd1);
+    localparam logic [QP_W-1:0] LANE_ID_G   = QP_W'(LANE_ID);
+
     // ================================================================ 配置
     reg  [3:0]  cfg_ctrl;
     reg  [19:0] cfg_ai, cfg_hai, cfg_line, cfg_min_rate;
     reg  [4:0]  cfg_thresh;
     reg  [15:0] cfg_alpha_us, cfg_red_us, cfg_inc_us;
     reg  [23:0] cfg_inc_bytes;        // 字节
-    reg  [QP_W-1:0] cfg_qp_sel;
+    reg  [QP_W-1:0] cfg_qp_sel;       // 全局 QP 号
     reg  [9:0]  cfg_init_alpha;       // α 初值（1023 = 1.0）
     reg  [9:0]  cfg_g;                // g ×1024，默认 5
     reg  [7:0]  cfg_max_hai_f;        // HAI 步长倍数上限，默认 1
@@ -131,9 +171,11 @@ module roce_dcqcn #(
     // 写 INIT_ALPHA 时自增；RAM 每项存 gen_stored，扫描读到 gen_stored != alpha_gen
     // 就用 cfg_init_alpha 代替 α（= 改前 reload_alpha 的一拍全表刷写，惰性化）。
     reg  [3:0]  alpha_gen;
-    // A_STATUS 窗口（32 个 QP 一组）
+    // A_STATUS 窗口（32 个全局 QP 一组）
     localparam int STATUS_GRPS = (QP_NUM + 31) / 32;
     localparam int STATUS_GW   = (STATUS_GRPS > 1) ? $clog2(STATUS_GRPS) : 1;
+    // 每个 32 位窗口里属本 lane 的 QP 数（拆分后是 32 >> LANE_BITS）
+    localparam int WIN_QPS     = 32 >> LANE_BITS;
     reg  [STATUS_GW-1:0] cfg_status_grp;
 
     // CSR 写口先在本模块打一拍：reg_din 扇出到全部 CSR 子窗口，落一级本地寄存器后长线变成寄存器到寄存器。
@@ -228,7 +270,7 @@ module roce_dcqcn #(
     localparam logic [31:0] CREDIT_CAP = 32'd268_435_456;  // 128 KB（1/2048 字节单位）
 
     // ---------------------------------------------------------------- M20K（TDP）
-    // 字布局（158 位，MSB 在前）：
+    // 字布局（160 位，MSB 在前）：
     //   [159:156] gen_stored  4 位（α generation，全 4 位，16 次回绕前不重合）
     //   [155:136] rc         20 位
     //   [135:116] rt         20 位
@@ -238,7 +280,7 @@ module roce_dcqcn #(
     //   [95:64]   alpha_ts   32 位
     //   [63:32]   red_ts     32 位
     //   [31:0]    inc_ts     32 位
-    // 8192 QP 时约 160×8192/20480 ≈ 64 块 M20K。
+    // 每份深度 LANE_QPS：8192 QP 拆 4 份时每份 2048×160 ≈ 16 块 M20K。
     localparam int RAM_W     = 160;
     localparam int RF_INC_TS = 0;
     localparam int RF_RED_TS = 32;
@@ -251,32 +293,34 @@ module roce_dcqcn #(
     localparam int RF_GEN    = 156;
 
     (* ramstyle = "no_rw_check, M20K" *)
-    reg [RAM_W-1:0] ctx_ram [0:QP_NUM-1];
+    reg [RAM_W-1:0] ctx_ram [0:LANE_QPS-1];
 
-    // init 扫描：复位后 QP_NUM 拍写初值（A 口），期间扫描停住、写回关断
+    // init 扫描：复位后 LANE_QPS 拍写初值（A 口），期间扫描停住、写回关断
     reg               init_done;
-    reg  [QP_W-1:0]   init_idx;
-    wire [RAM_W-1:0] init_word = {alpha_gen, 20'd400_000, 20'd400_000, cfg_init_alpha,
+    reg  [QP_LW-1:0]  init_idx;
+    // 初值也按线速夹一次（A_LINE 在复位前被改小的情形；读出侧已不夹）
+    wire [19:0] init_rc = (20'd400_000 > cfg_line) ? cfg_line : 20'd400_000;
+    wire [RAM_W-1:0] init_word = {alpha_gen, init_rc, init_rc, cfg_init_alpha,
                                    5'd0, 5'd0, now_us, now_us, now_us};
 
-    // ================================================================ 保留寄存器（每拍被任意 QP 并行更新）
-    reg  [31:0] qp_credit   [0:QP_NUM-1];
-    reg  [23:0] qp_bc       [0:QP_NUM-1];        // 自上次升速以来发出的字节
-    reg         qp_cnp_seen [0:QP_NUM-1];
-    reg  [31:0] qp_cnp_cnt  [0:QP_NUM-1];
-    reg  [19:0] qp_rc_cache [0:QP_NUM-1];        // rc 镜像：信用补充并行读；S2 写回同拍更新
+    // ================================================================ 保留寄存器（每拍被本 lane 的 QP 并行更新）
+    reg  [31:0] qp_credit   [0:LANE_QPS-1];
+    reg  [23:0] qp_bc       [0:LANE_QPS-1];        // 自上次升速以来发出的字节
+    reg         qp_cnp_seen [0:LANE_QPS-1];
+    reg  [31:0] qp_cnp_cnt  [0:LANE_QPS-1];
+    reg  [19:0] qp_rc_cache [0:LANE_QPS-1];        // rc 镜像：信用补充并行读；S2 写回同拍更新
 
     // ================================================================ 输入事件打一拍
-    reg  [QP_NUM-1:0] ev_cnp_vec;
+    reg  [LANE_QPS-1:0] ev_cnp_vec;
     reg               ev_tx_v;
-    reg  [QP_W-1:0]   ev_tx_qp;
+    reg  [QP_LW-1:0]  ev_tx_qp;
     reg  [31:0]       ev_tx_cost;                // (len + 100) × 2048
     reg  [12:0]       ev_tx_len;
     always @(posedge clk) begin
         if (rst) begin
             ev_cnp_vec <= '0;
             ev_tx_v    <= 1'b0;
-            ev_tx_qp   <= {QP_W{1'b0}};
+            ev_tx_qp   <= {QP_LW{1'b0}};
             ev_tx_cost <= 32'd0;
             ev_tx_len  <= 13'd0;
         end else begin
@@ -292,10 +336,16 @@ module roce_dcqcn #(
     // ================================================================ 全局计数
     reg  [31:0] cnt_g [0:CNT_COUNT-1];
     integer gi;
+    genvar gc;
+    generate
+        for (gc = 0; gc < CNT_COUNT; gc = gc + 1) begin : gen_cnt_o
+            assign cnt_o[gc*32 +: 32] = cnt_g[gc];
+        end
+    endgenerate
 
     // ================================================================ 扫描流水（三级，与改前同相）
-    reg  [QP_W-1:0] scan;                  // cycle0 正在读的 QP
-    wire [QP_W-1:0] sq = scan;
+    reg  [QP_LW-1:0] scan;                 // cycle0 正在读的 QP（本 lane 局部号）
+    wire [QP_LW-1:0] sq = scan;
 
     // B 口：同步读（ram_out 在 cycle1 有效）
     reg  [RAM_W-1:0] ram_out;
@@ -304,7 +354,7 @@ module roce_dcqcn #(
     end
 
     // cycle0 末的快照（对应改前 S0 组合读 + s_* 寄存）
-    reg  [QP_W-1:0] sq_s;
+    reg  [QP_LW-1:0] sq_s;
     reg             cnp_snap;               // qp_cnp_seen[scan]（cycle0 值）
     reg  [23:0]     bc_snap;                // qp_bc[scan]（cycle0 值）
     always @(posedge clk) begin
@@ -313,46 +363,93 @@ module roce_dcqcn #(
         bc_snap  <= qp_bc[sq];
     end
 
-    // cycle1：解包 ram_out（rc/rt 读出即夹线速，等价改前存储值恒 ≤ 线速）
-    wire [19:0] r_rc_raw  = ram_out[RF_RC+:20];
-    wire [19:0] r_rt_raw  = ram_out[RF_RT+:20];
-    wire [19:0] r_rc      = (r_rc_raw > cfg_line) ? cfg_line : r_rc_raw;
-    wire [19:0] r_rt      = (r_rt_raw > cfg_line) ? cfg_line : r_rt_raw;
-    wire [3:0]  r_gen_st  = ram_out[RF_GEN+:4];
+    // cycle1：解包 ram_out（组合）。
+    // rc/rt 读出**不夹线速**：存储值由 init 夹紧、写回夹紧、A_LINE 改小后的
+    // 扫描重写（见 S2 的 line_low）三处共同保证 ≤ cfg_line，这个比较器原在 D 口
+    // M20K 输出 → DSP 输入的最差路径上，是冗余的。
+    // r_alpha_raw / r_gen_stale 是 cycle1 组合，cycle1 末寄存后 cycle2 才进 DSP。
+    wire [19:0] r_rc       = ram_out[RF_RC+:20];
+    wire [19:0] r_rt       = ram_out[RF_RT+:20];
+    wire [3:0]  r_gen_st   = ram_out[RF_GEN+:4];
     wire        r_gen_stale = (r_gen_st != alpha_gen);
-    wire [9:0]  r_alpha    = r_gen_stale ? cfg_init_alpha : ram_out[RF_ALPHA+:10];
-    wire [4:0]  r_it       = ram_out[RF_IT+:5];
-    wire [4:0]  r_ib       = ram_out[RF_IB+:5];
-    wire [31:0] r_alpha_ts = ram_out[RF_ALPHA_TS+:32];
-    wire [31:0] r_red_ts   = ram_out[RF_RED_TS+:32];
-    wire [31:0] r_inc_ts   = ram_out[RF_INC_TS+:32];
+    wire [9:0]  r_alpha_raw = ram_out[RF_ALPHA+:10];   // cycle1 原始值，未经 stale mux
+    wire [4:0]  r_it        = ram_out[RF_IT+:5];
+    wire [4:0]  r_ib        = ram_out[RF_IB+:5];
+    wire [31:0] r_alpha_ts  = ram_out[RF_ALPHA_TS+:32];
+    wire [31:0] r_red_ts    = ram_out[RF_RED_TS+:32];
+    wire [31:0] r_inc_ts    = ram_out[RF_INC_TS+:32];
 
-    // cycle1 乘法（DSP；操作数是 RAM 输出寄存器直出）
-    wire [19:0] alpha_mul  = r_alpha * cfg_g;
-    wire [9:0]  alpha_dec  = r_alpha - alpha_mul[19:10];
-    wire [29:0] red_mul     = r_rc * r_alpha;
+    // cycle1 末：寄存 ram_out 解包结果（消除 M20K uTco → reduce_or → r_alpha mux → DSP 长链）
+    // 此级为新增，使流水从 3 级变 4 级。
+    reg  [QP_LW-1:0] sq_s_q;
+    reg              r_gen_stale_q;
+    reg  [19:0]      r_rc_q, r_rt_q;
+    reg  [9:0]       r_alpha_raw_q;
+    reg  [4:0]       r_it_q, r_ib_q;
+    reg  [31:0]      r_alpha_ts_q, r_red_ts_q, r_inc_ts_q;
+    reg              cnp_snap_q;
+    reg  [23:0]      bc_snap_q;
+    always @(posedge clk) begin
+        if (rst) begin
+            sq_s_q        <= {QP_LW{1'b0}};
+            r_gen_stale_q <= 1'b0;
+            r_rc_q        <= 20'd0;
+            r_rt_q        <= 20'd0;
+            r_alpha_raw_q <= 10'd0;
+            r_it_q        <= 5'd0;
+            r_ib_q        <= 5'd0;
+            r_alpha_ts_q  <= 32'd0;
+            r_red_ts_q    <= 32'd0;
+            r_inc_ts_q    <= 32'd0;
+            cnp_snap_q    <= 1'b0;
+            bc_snap_q     <= 24'd0;
+        end else begin
+            sq_s_q        <= sq_s;
+            r_gen_stale_q <= r_gen_stale;
+            r_rc_q        <= r_rc;
+            r_rt_q        <= r_rt;
+            r_alpha_raw_q <= r_alpha_raw;
+            r_it_q        <= r_it;
+            r_ib_q        <= r_ib;
+            r_alpha_ts_q  <= r_alpha_ts;
+            r_red_ts_q    <= r_red_ts;
+            r_inc_ts_q    <= r_inc_ts;
+            cnp_snap_q    <= cnp_snap;
+            bc_snap_q     <= bc_snap;
+        end
+    end
 
-    // cycle1 末：p 阶段寄存
-    reg  [QP_W-1:0] sq_q;
+    // cycle2：从 cycle1 末寄存值计算 r_alpha（stale mux）和乘法（DSP）
+    // 路径：寄存器 → mux（r_alpha）→ DSP，不再跨 M20K uTco + reduce_or。
+    wire [9:0]  r_alpha   = r_gen_stale_q ? cfg_init_alpha : r_alpha_raw_q;
+    wire [19:0] alpha_mul = r_alpha * cfg_g;
+    wire [9:0]  alpha_dec = r_alpha - alpha_mul[19:10];
+    wire [29:0] red_mul   = r_rc_q * r_alpha;
+
+    // cycle2 末：p 阶段寄存（操作数全部来自 cycle1 末的 r_*_q / sq_s_q 寄存器）
+    reg  [QP_LW-1:0] sq_q;
     reg         p_valid;
     reg  [19:0] p_rc, p_rt;
     reg  [9:0]  p_alpha_dec;
     reg  [4:0]  p_it, p_ib;
-    reg  [19:0] p_red_full;               // RC×α >> 11
+    // 这里存的是 min(RC*alpha>>11, RC>>1)——即 S2 里 red_delta 的夹紧值提前一拍算完。
+    //   red_delta = min(red_full, p_rc>>1)，而 p_rc 就是同拍的 r_rc，
+    //   所以在本拍夹紧与在 S2 夹紧逐位等价，只是把 20 位比较器从组合链上挪走。
+    reg  [19:0] p_red_delta;
     reg         p_do_alpha, p_do_red, p_do_inc, p_do_fr, p_do_hai;
     reg         p_cnp_seen;
     reg         p_gen_stale;
     reg  [31:0] p_alpha_ts, p_red_ts, p_inc_ts;
     always @(posedge clk) begin
         if (rst) begin
-            sq_q        <= {QP_W{1'b0}};
+            sq_q        <= {QP_LW{1'b0}};
             p_valid     <= 1'b0;
             p_rc        <= 20'd0;
             p_rt        <= 20'd0;
             p_alpha_dec <= 10'd0;
             p_it        <= 5'd0;
             p_ib        <= 5'd0;
-            p_red_full  <= 20'd0;
+            p_red_delta <= 20'd0;
             p_do_alpha  <= 1'b0;
             p_do_red    <= 1'b0;
             p_do_inc    <= 1'b0;
@@ -364,31 +461,32 @@ module roce_dcqcn #(
             p_red_ts    <= 32'd0;
             p_inc_ts    <= 32'd0;
         end else begin
-            sq_q        <= sq_s;
+            sq_q        <= sq_s_q;
             p_valid     <= 1'b1;
-            p_rc        <= r_rc;
-            p_rt        <= r_rt;
+            p_rc        <= r_rc_q;
+            p_rt        <= r_rt_q;
             p_alpha_dec <= alpha_dec;
-            p_it        <= r_it;
-            p_ib        <= r_ib;
-            p_red_full  <= {1'b0, red_mul[29:11]};
+            p_it        <= r_it_q;
+            p_ib        <= r_ib_q;
+            p_red_delta <= ({1'b0, red_mul[29:11]} > {1'b0, r_rc_q[19:1]}) ?
+                           {1'b0, r_rc_q[19:1]} : {1'b0, red_mul[29:11]};
             // α 衰减受 EN 门控（EN=0 期间不衰减）
-            p_do_alpha  <= dcqcn_en && (cfg_alpha_us != 16'd0) && (now_us - r_alpha_ts >= {16'd0, cfg_alpha_us});
+            p_do_alpha  <= dcqcn_en && (cfg_alpha_us != 16'd0) && (now_us - r_alpha_ts_q >= {16'd0, cfg_alpha_us});
             // 窗口到期即一次降速判定：有 CNP 就降，没有就只推进窗口
-            p_do_red    <= dcqcn_en && (cfg_red_us != 16'd0) && (now_us - r_red_ts >= {16'd0, cfg_red_us});
+            p_do_red    <= dcqcn_en && (cfg_red_us != 16'd0) && (now_us - r_red_ts_q >= {16'd0, cfg_red_us});
             // 字节触发与时间触发
-            p_do_inc    <= dcqcn_en && (((cfg_inc_us != 16'd0) && (now_us - r_inc_ts >= {16'd0, cfg_inc_us})) ||
-                                        (bc_snap >= cfg_inc_bytes));
+            p_do_inc    <= dcqcn_en && (((cfg_inc_us != 16'd0) && (now_us - r_inc_ts_q >= {16'd0, cfg_inc_us})) ||
+                                        (bc_snap_q >= cfg_inc_bytes));
             // 论文：max(iT,iB) < F → FR；min(iT,iB) >= F → HAI；否则 AI
-            p_do_fr     <= (r_it < cfg_thresh) && (r_ib < cfg_thresh);
-            p_do_hai    <= cfg_ctrl[C_HAI_EN] && !((r_it < cfg_thresh) && (r_ib < cfg_thresh)) &&
-                           (r_ib >= cfg_thresh) && (r_it >= cfg_thresh);
+            p_do_fr     <= (r_it_q < cfg_thresh) && (r_ib_q < cfg_thresh);
+            p_do_hai    <= cfg_ctrl[C_HAI_EN] && !((r_it_q < cfg_thresh) && (r_ib_q < cfg_thresh)) &&
+                           (r_ib_q >= cfg_thresh) && (r_it_q >= cfg_thresh);
             // 三拍 CNP 覆盖：cycle0 快照 | cycle1 实时；S2 再用实时的
-            p_cnp_seen  <= cnp_snap | qp_cnp_seen[sq_s];
-            p_gen_stale <= r_gen_stale;
-            p_alpha_ts  <= r_alpha_ts;
-            p_red_ts    <= r_red_ts;
-            p_inc_ts    <= r_inc_ts;
+            p_cnp_seen  <= cnp_snap_q | qp_cnp_seen[sq_s_q];
+            p_gen_stale <= r_gen_stale_q;
+            p_alpha_ts  <= r_alpha_ts_q;
+            p_red_ts    <= r_red_ts_q;
+            p_inc_ts    <= r_inc_ts_q;
         end
     end
 
@@ -397,9 +495,10 @@ module roce_dcqcn #(
     wire        do_red_hit = p_valid && p_do_red && cnp_eff;           // 本次执行降速
     wire        do_inc_eff = p_valid && p_do_inc && !do_red_hit;       // 降速优先
 
-    wire [19:0] red_half   = {1'b0, p_rc[19:1]};
-    wire [19:0] red_delta  = (p_red_full > red_half) ? red_half : p_red_full;
-    wire [19:0] red_next   = (p_rc > (red_delta + cfg_min_rate)) ? (p_rc - red_delta) : cfg_min_rate;
+    // red_delta 已在 cycle1 末夹好（p_red_delta）；这里一次减法 + 饱和判定。
+    wire [19:0] red_delta  = p_red_delta;
+    wire [20:0] red_gap    = {1'b0, p_rc} - {1'b0, red_delta};
+    wire [19:0] red_next   = (red_gap > {5'd0, cfg_min_rate}) ? red_gap[19:0] : cfg_min_rate;
     // α = (1-g)·α + g·[收到 CNP]
     wire [10:0] alpha_sum  = {1'b0, p_alpha_dec} + (cnp_eff ? {1'b0, cfg_g} : 11'd0);
     wire [9:0]  alpha_next = (alpha_sum > 11'd1023) ? 10'd1023 : alpha_sum[9:0];
@@ -414,10 +513,16 @@ module roce_dcqcn #(
     wire [19:0] fr_rc      = fr_sum[20:1];
 
     // ---- 整字合并（读-改-写：p_* 即读出值，覆盖后一次写回）
-    wire [19:0] wb_rc  = do_red_hit ? red_next
+    wire [19:0] wb_rc_v = do_red_hit ? red_next
                        : (do_inc_eff ? (p_do_fr ? fr_rc : inc_rc) : p_rc);
-    wire [19:0] wb_rt  = do_red_hit ? (cfg_ctrl[C_CLAMP_RT] ? red_next : p_rt)
+    wire [19:0] wb_rt_v = do_red_hit ? (cfg_ctrl[C_CLAMP_RT] ? red_next : p_rt)
                        : ((do_inc_eff && !p_do_fr) ? inc_rt_used : p_rt);
+    // 写回总是夹到线速（正常路径下恒等：p_rc/p_rt 与各分支结果本就 ≤ cfg_line）。
+    // A_LINE 被改小后表内残留的旧值在本次扫描到时一起改小（line_low 触发写回），
+    // 一轮 LANE_QPS 拍自愈；读出侧因此不需要再夹。
+    wire [19:0] wb_rc  = (wb_rc_v > cfg_line) ? cfg_line : wb_rc_v;
+    wire [19:0] wb_rt  = (wb_rt_v > cfg_line) ? cfg_line : wb_rt_v;
+    wire        line_low = (p_valid && !init_done && ((p_rc > cfg_line) || (p_rt > cfg_line)));
     wire [4:0]  wb_it  = do_red_hit ? 5'd0
                        : (do_inc_eff ? (p_do_fr ? ((p_it < 5'd31) ? (p_it + 5'd1) : p_it) : 5'd0) : p_it);
     wire [4:0]  wb_ib  = do_red_hit ? 5'd0
@@ -434,10 +539,12 @@ module roce_dcqcn #(
 
     // 写回使能
     wire ram_wr = init_done && p_valid &&
-                  (p_do_alpha || p_gen_stale || do_red_hit || p_do_red || do_inc_eff);
+                  (p_do_alpha || p_gen_stale || do_red_hit || p_do_red || do_inc_eff || line_low);
 
     // ================================================================ 端口 A：init 写 / S2 写回 / CSR 读 复用
-    wire [QP_W-1:0] pa_addr = !init_done ? init_idx : (ram_wr ? sq_q : cfg_qp_sel);
+    // CSR 调试读用的是全局 QP 号 → 取本 lane 的局部号；不归本 lane 的项读 0（顶层或起来）。
+    wire [QP_LW-1:0] qsel = QP_LW'(cfg_qp_sel >> LANE_BITS);
+    wire [QP_LW-1:0] pa_addr = !init_done ? init_idx : (ram_wr ? sq_q : qsel);
     wire            pa_we   = !init_done || ram_wr;
     wire [RAM_W-1:0] pa_din = !init_done ? init_word :
                               {wb_gen, wb_rc, wb_rt, wb_alpha_f, wb_it, wb_ib,
@@ -448,18 +555,21 @@ module roce_dcqcn #(
         qsel_a_q   <= ctx_ram[pa_addr];
     end
 
-    // p_alpha_val：cycle1 的 r_alpha 值需要寄存到 p 阶段（wb_alpha 的「保持」路径）
+    // p_alpha_val：cycle2 的 r_alpha 值需要寄存到 p 阶段（wb_alpha 的「保持」路径）
+    // r_alpha 现在是 cycle2 wire，直接寄存到 p 阶段（cycle2 末 → cycle3）
     reg  [9:0] p_alpha_val;
     always @(posedge clk) begin
         if (rst) p_alpha_val <= 10'd0;
         else     p_alpha_val <= r_alpha;
     end
-    // wb_alpha_f：S2 写回 alpha 值（保持路径用 p_alpha_val 寄存值，避免引用 cycle1 组合）
+    // wb_alpha_f：S2（cycle3）写回 alpha 值（保持路径用 p_alpha_val 寄存值，避免引用组合）
     wire [9:0]  wb_alpha_f = p_do_alpha ? alpha_next : (p_gen_stale ? cfg_init_alpha : p_alpha_val);
 
     // ================================================================ 写回块（唯一写驱动）
     integer qi;
     reg  [31:0] leaked;   // 信用补充中间变量
+    reg  [28:0] credit_sum;  // credit + rc<<8 的和（含第 28 位，用于饱和判定）
+    reg  [32:0] credit_dif;  // leaked - cost（含借位位）
 
     always @(posedge clk) begin
         if (rst || clear_pulse) begin
@@ -467,40 +577,45 @@ module roce_dcqcn #(
         end
         if (rst) begin
             // 复位值：credit = CAP，bc = 0，cnp 清，计数清，rc 镜像 = 线速
-            for (qi = 0; qi < QP_NUM; qi = qi + 1) begin
+            for (qi = 0; qi < LANE_QPS; qi = qi + 1) begin
                 qp_credit[qi]   <= CREDIT_CAP;
                 qp_bc[qi]       <= 24'd0;
                 qp_cnp_seen[qi] <= 1'b0;
                 qp_cnp_cnt[qi]  <= 32'd0;
                 qp_rc_cache[qi] <= 20'd400_000;
             end
-            scan     <= {QP_W{1'b0}};
+            scan     <= {QP_LW{1'b0}};
             init_done <= 1'b0;
-            init_idx  <= {QP_W{1'b0}};
+            init_idx  <= {QP_LW{1'b0}};
         end else begin
             // ---- init 扫描推进（A 口写初值在上面端口 A 块）
             if (!init_done) begin
-                init_idx <= init_idx + QP_W'(1);
-                if (init_idx == QP_W'(QP_NUM - 1)) init_done <= 1'b1;
+                init_idx <= init_idx + QP_LW'(1);
+                if (init_idx == QP_LW'(LANE_QPS - 1)) init_done <= 1'b1;
                 // 扫描停住，写回关断（ram_wr 已含 init_done 门控）
             end else begin
-                // ---- 扫描指针推进（0..QP_NUM-1 回绕，不自然溢出）
-                scan <= (scan == QP_W'(QP_NUM - 1)) ? {QP_W{1'b0}} : (scan + QP_W'(1));
+                // ---- 扫描指针推进（0..LANE_QPS-1 回绕，不自然溢出）
+                scan <= (scan == QP_LW'(LANE_QPS - 1)) ? {QP_LW{1'b0}} : (scan + QP_LW'(1));
             end
 
             // ---- credit：每拍每 QP 并行更新（同改前；rc 用镜像 qp_rc_cache）
-            for (qi = 0; qi < QP_NUM; qi = qi + 1) begin
+            for (qi = 0; qi < LANE_QPS; qi = qi + 1) begin
                 if (cfg_ctrl[C_CRED_CLR]) begin
                     qp_credit[qi] <= 32'd0;      // 调试：强制空桶
                 end else if (!dcqcn_en) begin
                     qp_credit[qi] <= CREDIT_CAP;
                 end else begin
-                    leaked = us_tick ? ((qp_credit[qi] + ({12'd0, qp_rc_cache[qi]} << 8) > CREDIT_CAP) ?
-                                        CREDIT_CAP : (qp_credit[qi] + ({12'd0, qp_rc_cache[qi]} << 8)))
-                                     : qp_credit[qi];
-                    if (ev_tx_v && (ev_tx_qp == qi[QP_W-1:0]))
-                        qp_credit[qi] <= (leaked > ev_tx_cost) ? (leaked - ev_tx_cost) : 32'd0;
-                    else
+                    // 先算和（21 位够：credit ≤ 2^28、rc<<8 ≤ 2^28 - 2^8），
+                    //   饱和用最高位判（CAP = 2^28 时和 ≥ 2^28 ⇔ 第 28 位为 1），
+                    //   不再让 32 位加法与比较器串联。
+                    credit_sum = us_tick ? (qp_credit[qi][28:0] + ({12'd0, qp_rc_cache[qi]} << 8))
+                                         : {3'd0, qp_credit[qi][28:0]};
+                    leaked = credit_sum[28] ? CREDIT_CAP : {3'd0, credit_sum[27:0]};
+                    if (ev_tx_v && (ev_tx_qp == qi[QP_LW-1:0])) begin
+                        // leaked > cost ? leaked - cost : 0 等价于「相减看借位」。
+                        credit_dif = {1'b0, leaked} - {1'b0, ev_tx_cost};
+                        qp_credit[qi] <= credit_dif[32] ? 32'd0 : credit_dif[31:0];
+                    end else
                         qp_credit[qi] <= leaked;
                 end
             end
@@ -508,8 +623,8 @@ module roce_dcqcn #(
             // ---- bc：每发包对目标 QP 累加（S2 清零覆盖不到时才加；
             //      与改前同：清零的那拍同 QP 的累加跳过，后写者胜的语义不变）
             if (ev_tx_v) begin
-                for (qi = 0; qi < QP_NUM; qi = qi + 1)
-                    if ((ev_tx_qp == qi[QP_W-1:0]) && !((do_inc_eff || do_red_hit) && (sq_q == qi[QP_W-1:0])))
+                for (qi = 0; qi < LANE_QPS; qi = qi + 1)
+                    if ((ev_tx_qp == qi[QP_LW-1:0]) && !((do_inc_eff || do_red_hit) && (sq_q == qi[QP_LW-1:0])))
                         qp_bc[qi] <= ((qp_bc[qi] + {11'd0, ev_tx_len}) > cfg_inc_bytes) ?
                                      cfg_inc_bytes : (qp_bc[qi] + {11'd0, ev_tx_len});
             end
@@ -526,9 +641,9 @@ module roce_dcqcn #(
 
             // ---- CNP 事件：置 cnp_seen + 计数（EN=0 只计数并清 seen）
             if (!dcqcn_en)
-                for (qi = 0; qi < QP_NUM; qi = qi + 1) qp_cnp_seen[qi] <= 1'b0;
+                for (qi = 0; qi < LANE_QPS; qi = qi + 1) qp_cnp_seen[qi] <= 1'b0;
             if (ev_cnp_any) begin
-                for (qi = 0; qi < QP_NUM; qi = qi + 1)
+                for (qi = 0; qi < LANE_QPS; qi = qi + 1)
                     if (ev_cnp_vec[qi]) begin
                         if (dcqcn_en) qp_cnp_seen[qi] <= 1'b1;
                         qp_cnp_cnt[qi]  <= qp_cnp_cnt[qi] + 32'd1;
@@ -552,12 +667,13 @@ module roce_dcqcn #(
                 else if (do_inc_eff)
                     qp_rc_cache[sq_q] <= (p_do_fr ? fr_rc : inc_rc) > cfg_line ? cfg_line :
                                          (p_do_fr ? fr_rc : inc_rc);
+                else if (line_low)
+                    qp_rc_cache[sq_q] <= wb_rc;   // A_LINE 改小后的自愈：镜像一并夹紧
             end
 
-            // ---- A_LINE 写入拍：qp_rc_cache 全表并行夹紧（等价改前每拍全并行夹紧——
-            //      改前夹的是存储值本身，这里存储值由读出夹紧 + 写回夹紧共同保证）
+            // ---- A_LINE 写入拍：qp_rc_cache 全表并行夹紧
             if (line_wr_pulse)
-                for (qi = 0; qi < QP_NUM; qi = qi + 1)
+                for (qi = 0; qi < LANE_QPS; qi = qi + 1)
                     if (qp_rc_cache[qi] > wr_dat[19:0]) qp_rc_cache[qi] <= wr_dat[19:0];
         end
     end
@@ -567,16 +683,27 @@ module roce_dcqcn #(
     always @(posedge clk) begin
         if (rst) tx_rate_ready <= '1;
         else
-            for (tq = 0; tq < QP_NUM; tq = tq + 1)
+            for (tq = 0; tq < LANE_QPS; tq = tq + 1)
                 tx_rate_ready[tq] <= !dcqcn_en || (qp_credit[tq] != 32'd0);
     end
 
     // ================================================================ 读口
     wire [19:0] cnt_rel = reg_offset - A_CNT;
-    wire [STATUS_GRPS*32-1:0] status_pad = {{(STATUS_GRPS*32-QP_NUM){1'b0}}, ~tx_rate_ready};
-    wire [31:0] status_word = status_pad[cfg_status_grp*32 +: 32];
-    wire [QP_W-1:0] qsel = cfg_qp_sel;
-    // CSR 调试读：A 口寄存读出（写 A_QP 后 1 拍刷新；AVMM 访问几十拍，软件读不到旧值）
+    // A_STATUS：全局 32 个 QP 一个窗口；本份只给出属本 lane 的那些位（步长 2^LANE_BITS），
+    // 其余位 0，顶层把四份或起来正好拼满一个窗口。
+    wire [LANE_QPS-1:0] status_all = ~tx_rate_ready;
+    wire [WIN_QPS-1:0]  status_win = status_all[(cfg_status_grp * WIN_QPS) +: WIN_QPS];
+    reg  [31:0] status_own;
+    integer si;
+    always @* begin
+        status_own = 32'd0;
+        for (si = 0; si < WIN_QPS; si = si + 1)
+            status_own[(si << LANE_BITS) | LANE_ID] = status_win[si];
+    end
+    // 本份是否持有 A_QP 选中的 QP：不持有则每 QP 寄存器读 0（顶层或）
+    wire qp_owned = ((cfg_qp_sel & LANE_MASK_G) == LANE_ID_G);
+    // CSR 调试读：A 口寄存读出（写 A_QP 后 1 拍刷新；AVMM 访问几十拍，软件读不到旧值）。
+    // 这里仍夹一次线速，软件看到的 A_QP_RC/RT 与读路径不夹之前逐位相同。
     wire [19:0] qsel_rc  = (qsel_a_q[RF_RC+:20] > cfg_line) ? cfg_line : qsel_a_q[RF_RC+:20];
     wire [19:0] qsel_rt  = (qsel_a_q[RF_RT+:20] > cfg_line) ? cfg_line : qsel_a_q[RF_RT+:20];
     wire [9:0]  qsel_alpha = (qsel_a_q[RF_GEN+:4] != alpha_gen) ? cfg_init_alpha
@@ -600,15 +727,16 @@ module roce_dcqcn #(
             A_INC_BYTES:reg_read_data = {8'd0, cfg_inc_bytes};
             A_MIN_RATE: reg_read_data = {12'd0, cfg_min_rate};
             A_LINE:     reg_read_data = {12'd0, cfg_line};
-            A_STATUS:   reg_read_data = status_word;
+            A_STATUS:   reg_read_data = status_own;
             A_STATUS_GRP: reg_read_data = 32'(cfg_status_grp);
             A_QP:       reg_read_data = {{(32-QP_W){1'b0}}, cfg_qp_sel};
-            A_QP_RC:    reg_read_data = {12'd0, qsel_rc};
-            A_QP_RT:    reg_read_data = {12'd0, qsel_rt};
-            A_QP_ALPHA: reg_read_data = {22'd0, qsel_alpha};
-            A_QP_CRED:  reg_read_data = qp_credit[qsel];
-            A_QP_STATE: reg_read_data = {19'd0, qsel_ib, 2'd0, qp_cnp_seen[qsel], qsel_it};
-            A_QP_CNT:   reg_read_data = qp_cnp_cnt[qsel];
+            A_QP_RC:    reg_read_data = qp_owned ? {12'd0, qsel_rc} : 32'd0;
+            A_QP_RT:    reg_read_data = qp_owned ? {12'd0, qsel_rt} : 32'd0;
+            A_QP_ALPHA: reg_read_data = qp_owned ? {22'd0, qsel_alpha} : 32'd0;
+            A_QP_CRED:  reg_read_data = qp_owned ? qp_credit[qsel] : 32'd0;
+            A_QP_STATE: reg_read_data = qp_owned ? {19'd0, qsel_ib, 2'd0, qp_cnp_seen[qsel], qsel_it}
+                                                 : 32'd0;
+            A_QP_CNT:   reg_read_data = qp_owned ? qp_cnp_cnt[qsel] : 32'd0;
             A_INIT_ALPHA:  reg_read_data = {22'd0, cfg_init_alpha};
             A_G:           reg_read_data = {22'd0, cfg_g};
             A_MAX_HAI_F:   reg_read_data = {24'd0, cfg_max_hai_f};

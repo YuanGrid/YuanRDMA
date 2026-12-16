@@ -725,9 +725,8 @@ module roce_top
     wire [LANES-1:0]          lane_tx_admit_valid;
     wire [LANES*QP_W-1:0]     lane_tx_admit_qp;     // 每个 lane 准入发包的 QP
     wire [LANES*13-1:0]       lane_tx_admit_len;    // 准入事件的 payload 字节
-    // DCQCN 的每 QP 速率闸门：由下面的 u_dcqcn 驱动，broadcast 给每个 lane 的 roce_req。
-    // 声明放在 generate 之前，避免依赖「模块内声明可后置」这一点。
-    wire [QP_NUM-1:0]         tx_rate_ready;
+    // DCQCN 的每 QP 速率闸门：由下面的 gen_dcqcn 按 lane 拆成 4 份各自驱动，
+    // 每 lane 只接本 lane 的 LANE_QPS 位（声明见下面 lane_tx_rate_ready）。
     // 每个 lane 只拿自己持有的 LANE_QPS 位（局部下标 lq ↔ 全局 (lq << LANE_W) | lane，常量切片、纯连线）。
     //   原来整条 QP_NUM 位广播给每个 lane，lane 内也只按常量取本 lane 的位。以后改成出队时读 DCQCN 信用，届时整条去掉。
     wire [LANES*LANE_QPS-1:0] lane_tx_rate_ready;
@@ -1235,93 +1234,88 @@ module roce_top
     );
 
     // ------------------------------------------------------------ DCQCN（0x0B00 窗口，RP 侧）
-    // 每 QP 一个速率上下文（RC/RT/α/阶段计数/信用），放在这里而不是每 lane 一份：
-    // QP → lane 的绑定是 qp_index[LANE_W-1:0]，但全局上下文表按完整 qp_index 索引，
-    // 一份就够了，也避免 4 份计数器互相不同步。
-    // 事件汇聚：各 lane 给 one-hot 的「收到 CNP」与「准入发包」，直接或起来。
+    // 每 QP 一个速率上下文（RC/RT/α/阶段计数/信用）。**按 lane 拆成 LANES 份**：第 l 份只管
+    // qp_index[LANE_W-1:0] == l 的 LANE_QPS 个 QP，上下文 RAM 深度 LANE_QPS（=32）。
     //
-    // 2026-11-14 起 DCQCN 跟着引擎 QP_NUM 一起扩到 128。u_dcqcn 内部的扫描、
-    // 上下文阵列、one-hot 优先级链都按 DCQCN_QP_NUM 展开；128 时扫描周期 128 拍
-    // （512 ns @ 250 MHz），仍小于 ALPHA_US 的 1 µs 预算。此前 DCQCN 只覆盖
-    // QP0..15、QP16..127 恒放行的取舍不再需要——现在全部 128 个 QP 都受限速。
-    // 要回退到只覆盖前 16 个，把本常量改成 16 即可（tx_rate_ready 的高位补 1
-    // 逻辑见下面，QP_NUM > DCQCN_QP_NUM 时自动补恒 1）。
-    localparam int DCQCN_QP_NUM = QP_NUM;
-    // DCQCN_QP_NUM = QP_NUM = 128，所以 DCQCN_QP_W = 7，与引擎的 QP_W 相同。
-    // 下面的 cnp_qp_q / admit_qp_q 仍用 DCQCN_QP_W（而不是直接写 QP_W），以便将来
-    // DCQCN_QP_NUM 再次小于 QP_NUM 时端口宽度还是正确的（位宽不一致时 Quartus 会截断高位）。
-    localparam int DCQCN_QP_W   = (DCQCN_QP_NUM > 1) ? $clog2(DCQCN_QP_NUM) : 1;
-    wire [DCQCN_QP_NUM-1:0] lane_rx_cnp_or;   // QP0..15 的 CNP 合并 one-hot（只扫前 DCQCN_QP_NUM 项）
-    wire              lane_tx_admit_len_or;
-    wire [12:0]       tx_admit_length_sum;
-    wire [31:0]       dcqcn_read_value;
-    wire [DCQCN_QP_NUM-1:0] dcqcn_rate_ready; // u_dcqcn 的 QP_NUM 位输出，再补 1 到 tx_rate_ready
+    // 为什么必须拆——端口账
+    //   每份每拍要做「读上下文 + 写回上下文」两次 160 bit 访问。一份 M20K 是 TDP，只有 2 个
+    //   端口（A 口读/写、B 口读）。4 个 lane 各自的准入/CNP 事件都要落到上下文上，全局单份时
+    //   4 × 2 = 8 次/拍对着 2 个口 → 差 4 倍，还没算扫描的 B 口读与 CSR 调试的 A 口读。
+    //   拆成 4 份后每个 lane 独占一块 RAM：2 次/拍正好用满 2 个口，扫描周期也从 QP_NUM 拍
+    //   降到 LANE_QPS 拍（128→32 拍，512→128 ns @ 250 MHz）。
+    //
+    // 事件：每 lane 的 CNP / 准入都带全局 QP 号，但 QP 归属 lane 是硬绑定——roce_req 的
+    //   event_rx_cnp_qp = {局部号, LANE_IDX}，roce_tx 的 event_tx_admit_qp 就是本 lane 派发
+    //   出去的 QP——所以每份只用自己的 lane 号解码出局部 one-hot，不存在跨 lane 同时改同一个 QP。
+    // CSR：写口广播给 4 份（全局配置/RAM 重载的 gen 计数在 4 份里逐位相同）；读口按位或：
+    //   A_QP / A_QP_RC/RT/ALPHA/CRED/STATE/CNT 只有属主那一份额返回非 0（其余读 0）；
+    //   A_STATUS 每份给出「步长 2^LANE_W 的位」，或起来正好拼满 32 位窗口。
+    //   唯一不能或的是 A_CNT——每份各自统计本 lane 的事件，必须相加（见下）。
+    // A_CNT = 0x00B80 = REG_DCQCN_BASE + 0x80，8 个计数器 × 4 B（与 roce_dcqcn 的 A_CNT 一致）。
+    localparam logic [19:0] DCQCN_A_CNT   = REG_DCQCN_BASE + 20'h80;
+    localparam int          DCQCN_CNT_NUM = 8;
     wire        cc_dcqcn_hit = (csr_address[19:0] >= REG_DCQCN_BASE) && (csr_address[19:0] <= REG_DCQCN_END);
-    genvar dq;
-    generate
-        for (dq = 0; dq < DCQCN_QP_NUM; dq = dq + 1) begin : gen_dcqcn_or
-            // 各 lane 的 CNP 事件是「有效 + 全局下标」，这里逐 QP 解码再或起来，等于原来把 4 个 lane 的
-            // one-hot 同一位或起来（每个 lane 每拍最多一个 CNP）。dq 是常量，每位是 4 个「7 位等值 + 有效」的或。
-            reg [LANES-1:0] cnp_bits;
-            always @* begin
-                for (int l = 0; l < LANES; l = l + 1)
-                    cnp_bits[l] = lane_rx_cnp_valid[l] && (lane_rx_cnp_qp[l*QP_W +: QP_W] == QP_W'(dq));
-            end
-            assign lane_rx_cnp_or[dq] = |cnp_bits;
-        end
-    endgenerate
-    // 准入长度与 QP：同一拍最多一个 lane 有准入事件（每个 lane 的 roce_tx 每拍最多出一个包），
-    // 多 lane 同拍撞上时按 lane 0 优先——只影响升速的字节计数，量级可忽略。
-    // 原来对 one-hot 做「从高 lane 往低 lane、每 lane 遍历 QP」的优先编码，结果 = 有事件的最低 lane 的下标；
-    //   现在直接按 lane 从高到低取下标，同一结果。下标 ≥ DCQCN_QP_NUM 的事件（只在 DCQCN_QP_NUM < QP_NUM 时可能）照旧不算。
-    reg  [DCQCN_QP_W-1:0] cnp_qp_q;  // 本拍收到 CNP 的 QP 索引（与 lane_rx_cnp_or 同拍）
-    always @* begin
-        cnp_qp_q = {DCQCN_QP_W{1'b0}};
-        for (int l = LANES - 1; l >= 0; l = l - 1)
-            if (lane_rx_cnp_valid[l] && (32'(lane_rx_cnp_qp[l*QP_W +: QP_W]) < 32'(DCQCN_QP_NUM)))
-                cnp_qp_q = DCQCN_QP_W'(lane_rx_cnp_qp[l*QP_W +: QP_W]);
-    end
 
-    reg  [12:0] admit_len_q;
-    reg  [DCQCN_QP_W-1:0] admit_qp_q;
-    reg         admit_any;
-    always @* begin
-        admit_len_q = 13'd0;
-        admit_qp_q  = {DCQCN_QP_W{1'b0}};
-        admit_any   = 1'b0;
-        for (int l = LANES - 1; l >= 0; l = l - 1)
-            if (lane_tx_admit_valid[l] && (32'(lane_tx_admit_qp[l*QP_W +: QP_W]) < 32'(DCQCN_QP_NUM))) begin
-                admit_any   = 1'b1;
-                admit_qp_q  = DCQCN_QP_W'(lane_tx_admit_qp[l*QP_W +: QP_W]);
-                admit_len_q = lane_tx_admit_len[l*13 +: 13];
-            end
-    end
-    assign tx_admit_length_sum  = admit_len_q;
-    assign lane_tx_admit_len_or = admit_any;
+    wire [LANES*LANE_QPS-1:0]          dcqcn_rate_ready_l;
+    wire [LANES*32-1:0]                dcqcn_read_value_l;
+    wire [LANES*DCQCN_CNT_NUM*32-1:0]  dcqcn_cnt_l;
 
-    // tx_rate_ready 是 QP_NUM 位（广播给每个 lane 的 roce_req，按全局 qp_index 索引）：
-    // 低 DCQCN_QP_NUM 位接 u_dcqcn 的输出，高位恒 1'b1 = 恒放行。
-    // DCQCN_QP_NUM = QP_NUM = 128，高位补 0 次（退化成直连，无额外逻辑）。
-    // 若将来 DCQCN_QP_NUM < QP_NUM，高位的 QP 恒放行不受限速。
-    assign tx_rate_ready = {{(QP_NUM-DCQCN_QP_NUM){1'b1}}, dcqcn_rate_ready};
-    genvar trl, trq;
+    genvar dql;
     generate
-        for (trl = 0; trl < LANES; trl = trl + 1) begin : gen_rate_lane
-            for (trq = 0; trq < LANE_QPS; trq = trq + 1) begin : gen_rate_q
-                assign lane_tx_rate_ready[trl*LANE_QPS + trq] = tx_rate_ready[(trq << LANE_W) | trl];
+        for (dql = 0; dql < LANES; dql = dql + 1) begin : gen_dcqcn
+            // ---- 本 lane 的 CNP：有效 + 全局号 → 局部 one-hot（每拍至多一个）
+            wire [QP_W-1:0]   cnp_qp_g = lane_rx_cnp_qp[dql*QP_W +: QP_W];
+            wire [QP_LW-1:0]  cnp_qp_l = qp_local(cnp_qp_g);
+            wire [LANE_QPS-1:0] ev_cnp_l;
+            genvar dl;
+            for (dl = 0; dl < LANE_QPS; dl = dl + 1) begin : gen_cnp_dec
+                assign ev_cnp_l[dl] = lane_rx_cnp_valid[dql] && qp_owned(cnp_qp_g, LANE_W'(dql))
+                                      && (cnp_qp_l == QP_LW'(dl));
             end
+            // ---- 本 lane 的准入事件（每拍至多一个，QP 必属本 lane）
+            wire [QP_W-1:0]    admit_qp_g = lane_tx_admit_qp[dql*QP_W +: QP_W];
+            wire [QP_LW-1:0]   admit_qp_l = qp_local(admit_qp_g);
+            wire               ev_admit_l = lane_tx_admit_valid[dql] && qp_owned(admit_qp_g, LANE_W'(dql));
+
+            roce_dcqcn #(
+                .CORE_CLOCK_MHZ(CORE_CLOCK_MHZ), .QP_NUM(QP_NUM),
+                .LANE_BITS(LANE_BITS), .LANE_ID(dql)
+            ) u_dcqcn (
+                .clk(core_clk), .rst(dp_rst_misc),
+                .reg_offset(csr_address[19:0]), .reg_write_offset(debug_write_offset), .reg_write(debug_write_enable),
+                .reg_write_data(debug_write_value), .reg_read_data(dcqcn_read_value_l[dql*32 +: 32]),
+                .event_cnp(ev_cnp_l), .cnp_qp_index(cnp_qp_l),
+                .event_tx_valid(ev_admit_l), .event_tx_qp(admit_qp_l),
+                .event_tx_length(lane_tx_admit_len[dql*13 +: 13]),
+                .tx_rate_ready(dcqcn_rate_ready_l[dql*LANE_QPS +: LANE_QPS]),
+                .cnt_o(dcqcn_cnt_l[dql*DCQCN_CNT_NUM*32 +: DCQCN_CNT_NUM*32])
+            );
+
+            // 速率闸门直接按本 lane 的局部下标接给本 lane 的 roce_req
+            // （全局 (lq << LANE_W) | lane ↔ 局部 lq，与引擎里的持有方式一致）。
+            assign lane_tx_rate_ready[dql*LANE_QPS +: LANE_QPS] =
+                   dcqcn_rate_ready_l[dql*LANE_QPS +: LANE_QPS];
         end
     endgenerate
 
-    roce_dcqcn #(.CORE_CLOCK_MHZ(CORE_CLOCK_MHZ), .QP_NUM(DCQCN_QP_NUM)) u_dcqcn (
-        .clk(core_clk), .rst(dp_rst_misc),
-        .reg_offset(csr_address[19:0]), .reg_write_offset(debug_write_offset), .reg_write(debug_write_enable),
-        .reg_write_data(debug_write_value), .reg_read_data(dcqcn_read_value),
-        .event_cnp(lane_rx_cnp_or), .cnp_qp_index(cnp_qp_q),
-        .event_tx_valid(lane_tx_admit_len_or), .event_tx_qp(admit_qp_q),
-        .event_tx_length(tx_admit_length_sum),
-        .tx_rate_ready(dcqcn_rate_ready)
-    );
+    // A_CNT 读：4 份各统计本 lane 的事件，逐计数器按 32 位相加；其余 DCQCN 寄存器按位或。
+    wire [DCQCN_CNT_NUM*32-1:0] dcqcn_cnt_sum_v;
+    genvar dqk;
+    generate
+        for (dqk = 0; dqk < DCQCN_CNT_NUM; dqk = dqk + 1) begin : gen_dcqcn_cnt_sum
+            assign dcqcn_cnt_sum_v[dqk*32 +: 32] =
+                   dcqcn_cnt_l[0*DCQCN_CNT_NUM*32 + dqk*32 +: 32] +
+                   dcqcn_cnt_l[1*DCQCN_CNT_NUM*32 + dqk*32 +: 32] +
+                   dcqcn_cnt_l[2*DCQCN_CNT_NUM*32 + dqk*32 +: 32] +
+                   dcqcn_cnt_l[3*DCQCN_CNT_NUM*32 + dqk*32 +: 32];
+        end
+    endgenerate
+    wire [31:0] dcqcn_cnt_read = dcqcn_cnt_sum_v[csr_address[4:2]*32 +: 32];
+    wire        dcqcn_cnt_sel  = (csr_address[19:0] >= DCQCN_A_CNT) &&
+                                 (csr_address[19:0] <  DCQCN_A_CNT + 20'(4*DCQCN_CNT_NUM));
+    wire [31:0] dcqcn_read_value = dcqcn_cnt_sel ? dcqcn_cnt_read :
+                                   (dcqcn_read_value_l[0*32 +: 32] | dcqcn_read_value_l[1*32 +: 32] |
+                                    dcqcn_read_value_l[2*32 +: 32] | dcqcn_read_value_l[3*32 +: 32]);
 
     // ------------------------------------------------------------ 计数器
     // 多个 lane 可能同一拍各报一次同一事件，直接 OR 会少计。每个事件一个待计数，
