@@ -224,9 +224,9 @@ module roce_req
     output wire  [127:0]           debug_state
 );
     localparam int WQE_SLOTS = 32;
-    // QP 128：本 lane 只持有自己的 1/4 项（LANE_QPS = QP_NUM >> LANE_BITS = 32）。
+    // 本 lane 只持有自己的 1/4 项（LANE_QPS = QP_NUM >> LANE_BITS，当前 128 QP 下为 32）。
     // 索引一律用 lane 局部位 qp[QP_W-1:LANE_BITS]，与 roce_pkg 的 qp_local() 等价。
-    // **不能拿全局 qp_index 直接下标**：数组只有 32 项，128 的全局索引会回绕到别的 QP 上，
+    // **不能拿全局 qp_index 直接下标**：数组只有 LANE_QPS 项，全局索引会回绕到别的 QP 上，
     // 是静默数据错（Verilator 只报 SELRANGE，-Wno-fatal 下不拦）。
     // 与 roce_resp 一致：索引写裸 part-select 而不是 qp_local(...)——Verilator 对
     // 「NBA 写 + 函数调用下标」偶发 Internal Error（V3MultipleWrite refs on LHS of NBA）。
@@ -377,7 +377,10 @@ module roce_req
     // 都是 LANE_QPS 项。原来是 QP_W 位；QP_NUM=128 时拼进 WQE_ADDR_W=QP_LW+5=10 位会被截断，
     // 且 qp_fetch_done[fetch_owner_qp] 会用全局号索引 32 项阵列（静默回绕）。
     // 最高位 = 这次读是 SQ doorbell record（不是 WQE）：读回不写片上环、不推进 qp_fetch_done。
-    reg  [QP_LW:0]   fetch_owner_fifo [64];
+    // QP 字段固定留 16 位（目标 QP 65536），不随 QP_LW 变——以前写 QP_LW 位，扩 QP 时这个 FIFO
+    // 的位段会跟着漂，读回侧一旦忘了跟着改就静默串 QP。落盘仍取 [QP_LW-1:0] 索引 lane 阵列。
+    localparam int FETCH_OWNER_QP_W = 16;
+    reg  [FETCH_OWNER_QP_W:0]   fetch_owner_fifo [64];
     reg  [6:0]  fetch_owner_write_pointer, fetch_owner_read_pointer;
     // owner FIFO 的「可装第 3 级」判据（2026-11-28 修，sq_dbr 台子发现的老缺陷）。
     // 原来是组合的 (wp - rp) < 64，只数已握手的项，漏了第 3 级里还没握手的那一个：占用 63 时第 3 级握手、
@@ -390,9 +393,10 @@ module roce_req
     always @(posedge clk)
         fetch_owner_ready_q <= !rst && ((fetch_owner_write_pointer - fetch_owner_read_pointer) < 7'd62);
     wire        fetch_owner_ready = fetch_owner_ready_q;
-    wire [QP_LW:0]   fetch_owner_entry = fetch_owner_fifo[fetch_owner_read_pointer[5:0]];
-    wire [QP_LW-1:0] fetch_owner_qp    = fetch_owner_entry[QP_LW-1:0];
-    wire             fetch_owner_dbr   = fetch_owner_entry[QP_LW];
+    wire [FETCH_OWNER_QP_W:0] fetch_owner_entry = fetch_owner_fifo[fetch_owner_read_pointer[5:0]];
+    wire [FETCH_OWNER_QP_W-1:0] fetch_owner_qp_field = fetch_owner_entry[FETCH_OWNER_QP_W-1:0];
+    wire [QP_LW-1:0] fetch_owner_qp    = fetch_owner_qp_field[QP_LW-1:0];   // lane 局部号，索引用
+    wire             fetch_owner_dbr   = fetch_owner_entry[FETCH_OWNER_QP_W];
 
     // ------------------------------------------------------------ 取指 / 发送候选共用
     // 候选向量全部降到 lane 局部域（LANE_QPS=32 位），全局 QP_NUM=128 位只在端口上。
@@ -658,7 +662,8 @@ module roce_req
                 // round-robin 也在这里推进。下一拍该 QP 由 fetch_fired_d 挡住（资格位还是自增前的），
                 // 再下一拍资格位已按自增后的 issued 重算。
                 // record 读不推进 issued（它不占片上环的槽），owner 里记 kind 位。
-                fetch_owner_fifo[fetch_owner_write_pointer[5:0]] <= {fetch_req_dbr, fetch_req_qp};
+                fetch_owner_fifo[fetch_owner_write_pointer[5:0]] <=
+                    {fetch_req_dbr, FETCH_OWNER_QP_W'(fetch_req_qp)};
                 fetch_owner_write_pointer <= fetch_owner_write_pointer + 7'd1;
                 if (!fetch_req_dbr)
                     qp_fetch_issued[fetch_req_qp] <= qp_fetch_issued[fetch_req_qp] + 16'd1;
@@ -946,12 +951,18 @@ module roce_req
 
     // RNR 装载：值随请求一起排队（rnr_load_value 是共享寄存器，同一拍只能表示一次装载）。
     //   RNR 装载由主状态机一处发出、每拍最多一次，深度 4 足够。
-    (* ramstyle = "mlab" *) reg [22:0] rnr_q_fifo [4];    // {QP_LW 位 QP 下标, 18 位拍数}
+    // QP 字段固定 16 位（目标 QP 65536）：以前是 QP_LW 位，QP_LW 5→8 时这里静默截断，
+    // 高位 QP 的 RNR 到期会写到别的 QP 上。落盘仍取低 QP_LW 位索引 lane 阵列。
+    localparam int RNR_Q_QP_W = 16;
+    (* ramstyle = "mlab" *) reg [RNR_Q_QP_W+18-1:0] rnr_q_fifo [4];
     reg [1:0]  rnr_q_wp, rnr_q_rp;
     wire        rnr_q_empty = (rnr_q_wp == rnr_q_rp);
     wire        rnr_q_full  = ((rnr_q_wp - rnr_q_rp) == 2'd3);
-    wire [22:0] rnr_q_head  = rnr_q_fifo[rnr_q_rp];
-    wire [QP_LW-1:0]    rnr_wr_qp  = rnr_q_head[22:18];
+    wire [RNR_Q_QP_W+18-1:0] rnr_q_head = rnr_q_fifo[rnr_q_rp];
+    // 位段再取位段不能写成一个表达式：Quartus 报 Error(16918) "range is not allowed in a prefix"
+    // （Verilator 接受，仿真看不出来）。先落成中间线网再取低 QP_LW 位。
+    wire [RNR_Q_QP_W-1:0] rnr_wr_qp_full = rnr_q_head[18 +: RNR_Q_QP_W];
+    wire [QP_LW-1:0]    rnr_wr_qp  = rnr_wr_qp_full[QP_LW-1:0];
     wire [LANE_QPS-1:0] rnr_wr_one = rnr_q_empty ? LANE_QPS'(0) : (LANE_QPS'(1) << rnr_wr_qp);
 
     // 扫描器：下标 0..LANE_QPS-1 逐拍循环，LANE_QPS 拍扫完一遍。读口寄存一拍，比较用上一拍下标的数据。
@@ -974,7 +985,7 @@ module roce_req
             rnr_q_wp <= 2'd0; rnr_q_rp <= 2'd0;
         end else begin
             if (|rnr_load && !rnr_q_full) begin
-                rnr_q_fifo[rnr_q_wp] <= {lowest_set(rnr_load)[QP_LW-1:0], rnr_load_value};
+                rnr_q_fifo[rnr_q_wp] <= {RNR_Q_QP_W'(lowest_set(rnr_load)[QP_LW-1:0]), rnr_load_value};
                 rnr_q_wp <= rnr_q_wp + 2'd1;
             end
             if (!rnr_q_empty) rnr_q_rp <= rnr_q_rp + 2'd1;
@@ -1006,7 +1017,7 @@ module roce_req
             dl_armed    <= (dl_armed | dl_arm_one) & ~dl_hold_lane;
             dl_rst_pend <= dl_rst_act & ~dl_arm_one;
             // ---- RNR 写入者（单写口）
-            if (!rnr_q_empty) rnr_dead[rnr_wr_qp] <= free_counter + 22'(rnr_q_head[17:0]);
+            if (!rnr_q_empty) rnr_dead[rnr_wr_qp] <= free_counter + 22'(rnr_q_head[17:0]);   // 低 18 位 = 拍数
             rnr_armed   <= rnr_armed | rnr_wr_one;
             // ---- 扫描器（两个单读口，下标延一拍对齐寄存读）
             tmr_scan_idx   <= tmr_scan_idx + QP_LW'(1);
@@ -1063,18 +1074,18 @@ module roce_req
     //   改完每个来源只是一个「QP 号 + 有效位」，不再有 32 位优先编码与 32 路选路。
     //   资格判据与原扫描里的谓词逐字相同（RTS 且不在队），所以入队结果逐拍相同。
     wire        rq_db_ok = sqd_db_v && qp_is_rts[sqd_db_qp] && !rq_in_queue[sqd_db_qp];
-    wire [4:0]  rq_qp_db = 5'(sqd_db_qp);
+    wire [QP_LW-1:0]  rq_qp_db = QP_LW'(sqd_db_qp);
     wire        rq_go_ok = sqd_go_q && qp_is_rts[sqd_go_qp_q] && !rq_in_queue[sqd_go_qp_q];
-    wire [4:0]  rq_qp_go = 5'(sqd_go_qp_q);
+    wire [QP_LW-1:0]  rq_qp_go = QP_LW'(sqd_go_qp_q);
     wire        rq_wb_ok = wb_now && (state == REQ_WRITE_BACK) && (fetch_done_current != tx_index) &&
                            qp_is_rts[qp_lidx] && !rq_in_queue[qp_lidx];
-    wire [4:0]  rq_qp_wb = 5'(qp_lidx);
+    wire [QP_LW-1:0]  rq_qp_wb = QP_LW'(qp_lidx);
 
     // 排队写口仲裁（rq_fifo 是一块 MLAB，每拍只有一个写口，三个来源必须互斥——
     //   同拍都"成立"时只能有一个真正执行，其余推迟到下一拍重新评估，三个条件都是电平式的）。
     //   优先级：停放 > 入队 > 并回。停放排第一是因为它让出主队列头，直接决定后面 QP 能不能入队。
     wire        rq_enq_raw    = !rq_full && (rq_db_ok || rq_wb_ok || rq_go_ok);
-    wire [4:0]  rq_enq_qp     = rq_db_ok ? rq_qp_db : (rq_wb_ok ? rq_qp_wb : rq_qp_go);
+    wire [QP_LW-1:0]  rq_enq_qp = rq_db_ok ? rq_qp_db : (rq_wb_ok ? rq_qp_wb : rq_qp_go);
     wire        rq_unpark_raw = !pk_empty && qp_is_rts[pk_head_qp] && !tx_pfc_blocked_q[pk_head_qp] && !rq_full;
 
     // 停放判据：队头**只差** PFC / 环回这一道闸。其余资格（WQE 未发完 / RTS / 不在 RNR 等待或出错 /
@@ -1101,16 +1112,16 @@ module roce_req
 
     // 写口取值（优先级：停放 > 入队 > 并回）
     wire        rq_wr_v    = rq_park || rq_enq || rq_unpark;
-    wire [5:0]  rq_wr_addr = rq_park ? {1'b1, pk_wp} : {1'b0, rq_wp};
-    wire [7:0]  rq_wr_data = rq_park ? {3'd0, QP_LW'(rq_head_qp)}
-                           : (rq_enq ? {3'd0, QP_LW'(rq_enq_qp)} : rq_fifo[{1'b1, pk_rp}]);
+    wire [QP_LW:0]    rq_wr_addr = rq_park ? {1'b1, pk_wp} : {1'b0, rq_wp};
+    wire [QP_LW-1:0]  rq_wr_data = rq_park ? QP_LW'(rq_head_qp)
+                           : (rq_enq ? QP_LW'(rq_enq_qp) : rq_fifo[{1'b1, pk_rp}]);
 
     always @(posedge clk) begin
         if (rst) begin
-            rq_wp       <= 5'd0;
-            rq_rp       <= 5'd0;
-            pk_wp       <= 5'd0;
-            pk_rp       <= 5'd0;
+            rq_wp       <= '0;
+            rq_rp       <= '0;
+            pk_wp       <= '0;
+            pk_rp       <= '0;
             rq_in_queue <= '0;
         end else begin
             // 排队内容写口（三个来源互斥，见上）
@@ -1118,16 +1129,16 @@ module roce_req
                 rq_fifo[rq_wr_addr] <= rq_wr_data;
             // 主队列尾指针：入队 / 并回各推进一拍
             if (rq_enq || rq_unpark)
-                rq_wp <= rq_wp + 5'd1;
+                rq_wp <= rq_wp + 1'b1;
             // 停放队尾指针
             if (rq_park)
-                pk_wp <= pk_wp + 5'd1;
+                pk_wp <= pk_wp + 1'b1;
             // 停放队头指针：并回 / 因状态离开 RTS 丢弃
             if (rq_unpark || rq_drop)
-                pk_rp <= pk_rp + 5'd1;
+                pk_rp <= pk_rp + 1'b1;
             // 主队列头指针：真出队（派发）或在 PFC 期间让出队头
             if (rq_deq || rq_park)
-                rq_rp <= rq_rp + 5'd1;
+                rq_rp <= rq_rp + 1'b1;
             // 在队位：入队置 1；真出队 / 丢弃清 0（停放期间保持 1，所以不会被重复入队）。
             //   qp_state_change 最高优先（QP 被复位 / 销毁，在队位必须清，否则重建后永不入队）。
             if (|rq_qsc_clr)
@@ -1230,12 +1241,18 @@ module roce_req
     //   不会绕过 WRITE_BACK 连发两个 READ。
     reg  [5:0]  lbrd_s1 [LANE_QPS/2];
     reg  [7:0]  lbrd_s2 [LANE_QPS/8];
-    reg  [9:0]  lbrd_sum;
+    // lbrd_sum 的位宽必须随 LANE_QPS 走：每项 lbrd_s2 最大 4×2×31 = 248，共 LANE_QPS/8 项。
+    //   128 QP（LANE_QPS=32）：4 × 248 = 992，10 位够。
+    //   1024 QP（LANE_QPS=256）：32 × 248 = 7936，**10 位会回绕**——回绕后只有恰好落在 0..15 时才判满，
+    //   本 lane 本机目的 QP 的在途 READ 就完全不受 LB_RD_LANE_MAX 上限约束（环回 READ 溢出 / 短超时复发）。
+    //   按 LANE_QPS×32 取上限（每 QP qp_reads_outstanding 是 5 位，最大 31）算位宽，扩 QP 时自动跟上。
+    localparam int LBRD_SUM_W = $clog2(LANE_QPS * 32 + 1);
+    reg  [LBRD_SUM_W-1:0] lbrd_sum;
     reg         lbrd_full_q;
     always_comb begin
         lbrd_sum = '0;
         for (int j = 0; j < LANE_QPS/8; j++)
-            lbrd_sum = lbrd_sum + 10'(lbrd_s2[j]);
+            lbrd_sum = lbrd_sum + LBRD_SUM_W'(lbrd_s2[j]);
     end
     always @(posedge clk) begin
         for (int i = 0; i < LANE_QPS/2; i++)
@@ -1243,7 +1260,7 @@ module roce_req
                           (qp_lb_q[2*i+1] ? 6'(qp_reads_outstanding[2*i+1]) : 6'd0);
         for (int j = 0; j < LANE_QPS/8; j++)
             lbrd_s2[j] <= 8'(lbrd_s1[4*j]) + 8'(lbrd_s1[4*j+1]) + 8'(lbrd_s1[4*j+2]) + 8'(lbrd_s1[4*j+3]);
-        lbrd_full_q <= !rst && (LB_RD_LANE_MAX != 0) && (lbrd_sum >= 10'(LB_RD_LANE_MAX));
+        lbrd_full_q <= !rst && (LB_RD_LANE_MAX != 0) && (lbrd_sum >= LBRD_SUM_W'(LB_RD_LANE_MAX));
     end
     always @(posedge clk) begin
         if (rst) tx_pfc_blocked_q <= '0;
@@ -1285,16 +1302,18 @@ module roce_req
     //   用 tx_pfc_blocked_q 而不是 rx_pfc 的边沿：QP 可能中途改优先级 / 改本机目的，
     //   判据要跟资格门控本身同一个信号，才对得上"什么时候又能发了"。
     //   停放 FIFO 也满时不停放，队头留在主队列（`!pk_full` 关门），不丢、不重复、不空转。
-    (* ramstyle = "mlab" *) reg [7:0] rq_fifo [64];
-    reg [4:0]  rq_wp, rq_rp;
-    reg [4:0]  pk_wp, pk_rp;
+    // 深度随 LANE_QPS 走（主 LANE_QPS 项 + 停放 LANE_QPS 项），条目只存 lane 局部下标，
+    //   指针 QP_LW 位（LANE_QPS 是 2 的幂，自然回绕）。高区地址 = {1'b1, ptr}。
+    (* ramstyle = "mlab" *) reg [QP_LW-1:0] rq_fifo [LANE_QPS*2];
+    reg [QP_LW-1:0]  rq_wp, rq_rp;
+    reg [QP_LW-1:0]  pk_wp, pk_rp;
     reg [LANE_QPS-1:0] rq_in_queue;
     wire        rq_empty = (rq_wp == rq_rp);
-    wire        rq_full  = ((rq_wp - rq_rp) == 5'd31);
-    wire [4:0]  rq_head_qp = rq_fifo[{1'b0, rq_rp}][4:0];
+    wire        rq_full  = ((rq_wp - rq_rp) == QP_LW'(LANE_QPS-1));
+    wire [QP_LW-1:0]  rq_head_qp = rq_fifo[{1'b0, rq_rp}];
     wire        pk_empty = (pk_wp == pk_rp);
-    wire        pk_full  = ((pk_wp - pk_rp) == 5'd31);
-    wire [4:0]  pk_head_qp = rq_fifo[{1'b1, pk_rp}][4:0];
+    wire        pk_full  = ((pk_wp - pk_rp) == QP_LW'(LANE_QPS-1));
+    wire [QP_LW-1:0]  pk_head_qp = rq_fifo[{1'b1, pk_rp}];
 
     // ---- deadline 定时器：「armed 位图 + deadline 表 + 每拍扫一项」
     //   armed 每 QP 1 位，留寄存器位图：判定 timer_expired / rnr_expired 只需每拍并行读它（32 位与门）。

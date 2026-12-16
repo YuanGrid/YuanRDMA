@@ -164,8 +164,9 @@ module roce_resp
     // 本 lane 编号（截到 LANE_BITS 位，供 qp_owned 用）。LANE_ID 是 int 参数，
     // 直接当实参传进 qp_owned 会带 32 位宽度，这里先截好，比较只剩 2 位。
     localparam logic [PKG_LANE_W-1:0] LANE_IDX = PKG_LANE_W'(LANE_ID & ((1 << LANE_BITS) - 1));
-    // 访问错快照的 qp 字段 = {[223:216], [19:13]} 共 15 位（见 MAIN_TRANSLATE_WAIT）。
-    initial if (QP_W > 15) $fatal(1, "roce_resp: QP_W=%0d 超过访问错快照 qp 字段的 15 位", QP_W);
+    // 访问错快照的 qp 字段拆成 {[223:216]=qp[16:9], dw0[21:20]=qp[8:7], dw0[19:13]=qp[6:0]}，
+    // 共 17 位，可表示到 65535（目标 QP 65536 的 qp_index 最大值）。QP_W 超过 16 才是真的放不下。
+    initial if (QP_W > 16) $fatal(1, "roce_resp: QP_W=%0d 超过访问错快照 qp 字段的 16 位", QP_W);
     // 状态变化事件解码成本 lane one-hot（= 原 qp_state_change 的本 lane 切片；第 lq 项的全局下标是常量）。
     wire [LANE_QPS-1:0] qsc_l;
     genvar qsc_gen;
@@ -193,7 +194,7 @@ module roce_resp
     assign dbg_access_snapshot = {acc_err_cnt, dbg_access_shot};
 
     // ------------------------------------------------------------ 每 QP 状态
-    // QP 128：本 lane 只持有自己的 1/4 项（LANE_BITS=2，故 LANE_QPS = QP_NUM >> 2 = 32）。
+    // 本 lane 只持有自己的 1/4 项（LANE_BITS=2，LANE_QPS = QP_NUM >> 2，当前 128 QP 下为 32）。
     // 索引一律用 lane 局部位 qp[QP_W-1:LANE_BITS]，与 roce_pkg 的 qp_local() 等价。
     // **不能拿全局 qp_index 直接下标**：数组只有 LANE_QPS 项，全局索引越界后回绕到
     // 别的 QP，是静默数据错（Verilator 只报 SELRANGE，-Wno-fatal 下不拦）。
@@ -608,7 +609,11 @@ module roce_resp
     // 每 QP 一代：qp_state_change 落到 INIT/RESET 时翻转。在途返回带回发射时的代，代不相等就丢弃。
     // 这一条专治「QP 级复位但 DMA 没复位」——那种返回一定会来，必须吞掉，否则会写回槽位。
     reg         qp_pf_gen [LANE_QPS];
-    reg  [22:0] pf_owner_fifo [PF_OWNER_DEPTH];   // {gen_g, gen_q, qp_local[4:0], idx[15:0]}
+    // 条目 = {gen_g, gen_q, qp_local[15:0], idx[15:0]}。QP 号固定留 16 位（目标 QP 65536）：
+    // 以前打包成 qp_local[4:0]，QP_LW 从 5 涨到 8 时就静默截断，QP ≥ 32 的返回写错槽位。
+    // 16 位与 LANE_QPS 大小无关，以后扩 QP 不用再动这条 FIFO 的位段。
+    localparam int PF_OWNER_QP_W = 16;
+    reg  [1+1+PF_OWNER_QP_W+16-1:0] pf_owner_fifo [PF_OWNER_DEPTH];
     reg  [6:0]  pf_ow_ptr, pf_or_ptr;
     reg  [5:0]  pf_inflight;
     reg         pf_gen_g = 1'b0;              // 模块复位代（每次复位翻转，见下）
@@ -694,7 +699,8 @@ module roce_resp
             if (pf_block != 11'd0) pf_block <= pf_block - 11'd1;
             // 第 2/3 级：握手时记录 owner、推进该 QP 的发射下标
             if (pf_fire) begin
-                pf_owner_fifo[pf_ow_ptr[5:0]] <= {pf_gen_g, qp_pf_gen[pf_req_qp], pf_req_qp,
+                pf_owner_fifo[pf_ow_ptr[5:0]] <= {pf_gen_g, qp_pf_gen[pf_req_qp],
+                                                  PF_OWNER_QP_W'(pf_req_qp),
                                                   qp_pf_idx[pf_req_qp]};
                 pf_ow_ptr    <= pf_ow_ptr + 7'd1;
                 qp_pf_idx[pf_req_qp] <= qp_pf_idx[pf_req_qp] + 16'd1;
@@ -739,14 +745,21 @@ module roce_resp
     end
 
     // 返回写槽：owner FIFO 队头（组合），代不相等就丢弃（QP 级复位后的旧代返回）。
-    wire [22:0] pf_owner_head = pf_owner_fifo[pf_or_ptr[5:0]];
-    wire        pf_ret_gen_ok = (pf_owner_head[22] == pf_gen_g) &&
-                                (pf_owner_head[21] == qp_pf_gen[pf_owner_head[20:16]]);
+    // 位段与写入口一致：{gen_g, gen_q, qp[15:0], idx[15:0]}，高位在左。
+    wire [1+1+PF_OWNER_QP_W+16-1:0] pf_owner_head = pf_owner_fifo[pf_or_ptr[5:0]];
+    // 位段方向必须与声明一致（[33:0] 是降序）：写成 [15:0+PF_OWNER_QP_W] 时 Quartus 报
+    // Error(13437) 方向相反，Verilator 只告警并把 17 位选择截成 16 位，**取到的不是这两个字节**
+    // （静默取错位：pf_owner_qp 会把 idx 的高位拼进来）。
+    wire [PF_OWNER_QP_W-1:0] pf_owner_qp = pf_owner_head[16+PF_OWNER_QP_W-1:16];   // [31:16]
+    wire [15:0]              pf_owner_idx = pf_owner_head[15:0];
+    wire                     pf_owner_gen_q = pf_owner_head[16+PF_OWNER_QP_W];   // 队头条目自带
+    wire        pf_ret_gen_ok = (pf_owner_head[17+PF_OWNER_QP_W] == pf_gen_g) &&
+                                (pf_owner_gen_q == qp_pf_gen[pf_owner_qp[QP_LW-1:0]]);
     // QP 重建保持：属主 QP 在保持期内也不许回写槽位（qp_pf_gen 的翻代已经拦掉绝大多数旧代返回，
     // 这里再挡一层，防止「INIT 与发射同一拍」那种边角情形把旧 QPC 的数据塞进新槽位）。
-    wire        pf_ret_write  = pf_pop && pf_ret_gen_ok && !qp_pf_hold[pf_owner_head[20:16]];
-    wire [QP_LW+PF_AW-1:0] pf_ret_slot = {pf_owner_head[20:16], pf_owner_head[3:0]};
-    wire [PF_ENTRY_W-1:0]  pf_ret_data = {pf_owner_head[15:0], dma_read_data[31:0],
+    wire        pf_ret_write  = pf_pop && pf_ret_gen_ok && !qp_pf_hold[pf_owner_qp[QP_LW-1:0]];
+    wire [QP_LW+PF_AW-1:0] pf_ret_slot = {pf_owner_qp[QP_LW-1:0], pf_owner_idx[PF_AW-1:0]};
+    wire [PF_ENTRY_W-1:0]  pf_ret_data = {pf_owner_idx, dma_read_data[31:0],
                                           dma_read_data[127:64], dma_read_data[63:32]};
 
     always @(posedge clk) begin
@@ -1613,12 +1626,15 @@ module roce_resp
                            if (!acc_err_seen) begin
                                acc_err_seen <= 1'b1;
                                // 布局与 QP 数无关。原来 [19:13] 放 QP_W'(qp_index)，QP_W 变大后其上所有字段
-                               // 跟着上移；现在 [19:13] 固定放 qp_index[6:0]，qp_index[14:7] 放进原来恒 0 的最高 8 位 [223:216]
-                               // （拼接本身 216 位）。完整下标 = {[223:216], [19:13]}，到 32768 个 QP。128 QP 时高 8 位仍是 0，逐位相同。
-                               dbg_access_shot <= {8'(qp_index >> 7), cursor_remaining, cursor_offset,
+                               // 跟着上移；现在 [19:13] 固定放 qp_index[6:0]。
+                               // 目标 QP 65536（QP_W=16）：完整下标拆成四段拼，
+                               //   {[223:216] = qp[16:9], dw0[21:20] = qp[8:7], dw0[19:13] = qp[6:0]}，共 17 位，最高位恒 0。
+                               // dw0[21:20] 原来是恒 0 的保留位（opcode[7:0]/bad/qp_valid 之后的 2'd0），借来放 qp[8:7]，位置不变、旧值仍是 0。
+                               // 128 QP 时 qp[16:9] 与 dw0[21:20] 全是 0，与改前逐位相同。软件解析：qp = {shot[223:216] 低 8 位, dw0[21:20], dw0[19:13]}。
+                               dbg_access_shot <= {8'(qp_index >> 9), cursor_remaining, cursor_offset,
                                                  {translate_length_main, 3'd0, rq_consumer},
                                                  translate_address_main[31:0], translate_key_main, header.psn,
-                                                 {header.opcode, header.bad, header.qp_valid, 2'd0, 7'(qp_index),
+                                                 {header.opcode, header.bad, header.qp_valid, 2'(qp_index >> 7), 7'(qp_index),
                                                   header.payload_length}};
                            end
                            /* 同上（UD 无 ACK/NAK 语义）：翻译失败只报 CQE，不回 NAK。 */

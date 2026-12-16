@@ -931,7 +931,10 @@ module roce_debug
                         A_CORE_RESPONDER_STATE:  reg_read_value = {25'd0, lane_resp_state[core_lane_index*7 +: 7]};
                         A_CORE_RX_DISPATCH:      reg_read_value = {30'd0, lane_disp_busy_owner[core_lane_index*2 +: 2]};
                         A_CORE_TX_BUILD:         reg_read_value = {21'd0, lane_tx_state[core_lane_index*11 +: 11]};
-                        A_CORE_ACTIVE_QP:        reg_read_value = {lane_qp_psn  [core_lane_index*24 +: 24],
+                        // 布局：[QP_W-1:0] qpn、[QP_W+2:QP_W] state、上面剩下的位给 next_psn 低位。
+                        // QP_W=10 时 24+3+10 = 37 位，32 位寄存器只装得下 psn[18:0]，高位靠截断丢掉
+                        // ——这里显式写 psn[18:0]，别让截断变成隐式行为。完整 psn 见 A_CORE_PSN。
+                        A_CORE_ACTIVE_QP:        reg_read_value = {lane_qp_psn  [core_lane_index*24 +: 19],
                                                                    lane_qp_state[core_lane_index*3 +: 3],
                                                                    lane_qp_index[core_lane_index*QP_W +: QP_W]};
                         A_CORE_DMA_STATE:        reg_read_value = {18'd0, lane_dma_state[core_lane_index*14 +: 14]};

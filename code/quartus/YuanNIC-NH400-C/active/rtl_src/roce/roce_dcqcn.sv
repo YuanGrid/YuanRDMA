@@ -80,9 +80,9 @@
 `timescale 1ns/1ps
 module roce_dcqcn #(
     parameter int CORE_CLOCK_MHZ = 250,
-    /* 默认值必须与 roce_pkg 的 QP_NUM 一致：本模块的上下文阵列按它展开，
-     * 而不传参的例化（新台子等）若静默得到 16，会与 yuanrdma_hw.h 宣称的 128 不符。 */
-    parameter int QP_NUM         = 128,
+    /* 默认值直接从 roce_pkg 取：本模块的上下文阵列按它展开，不传参的例化（新台子等）
+     * 若静默得到旧值，会与 RTL / yuanrdma_hw.h 宣称的 QP 数不符。 */
+    parameter int QP_NUM         = roce_pkg::QP_NUM,
     // 按 lane 拆分：本份只管 QP 低位 == LANE_ID 的 LANE_QPS 个 QP；LANE_BITS = 0 = 不拆。
     parameter int LANE_BITS      = 0,
     parameter int LANE_ID        = 0,
