@@ -175,6 +175,16 @@ module roce_resp
             assign qsc_l[qsc_gen] = qp_state_change_valid && (qp_state_change_qp == {QP_LW'(qsc_gen), LANE_IDX});
         end
     endgenerate
+    // QP 重建（qsc 且新状态 ≤ INIT）的本 lane one-hot。预取环复位、预取槽清位、主状态机清
+    // producer / consumer / message_active 三处都看它，原来各自展开一份「3 位比较 + 与」，这里只算一份。
+    // 以后按槽重索引时，这一份改成按槽命中生成即可，三个使用点不用再分别改。
+    wire [LANE_QPS-1:0] qsc_clr_l;
+    genvar qsc_clr_gen;
+    generate
+        for (qsc_clr_gen = 0; qsc_clr_gen < LANE_QPS; qsc_clr_gen = qsc_clr_gen + 1) begin : gen_qsc_clr_l
+            assign qsc_clr_l[qsc_clr_gen] = qsc_l[qsc_clr_gen] && (qp_state_l[qsc_clr_gen*3 +: 3] <= QPS_INIT);
+        end
+    endgenerate
     // MAIN_IDLE 按 rx_header.qp_index 装载 state。原来取 QP_NUM 位全局总线，非属主项恒 RESET；
     //   非法 QPN 的帧（qp_valid = 0）进 lane 0 时下标可能不属本 lane，这里照样给 RESET，与原来逐位相同。
     wire [2:0] rx_state_l = qp_owned(rx_header.qp_index, LANE_IDX) ?
@@ -726,7 +736,7 @@ module roce_resp
             // QP 重建保持：同时立起该 QP 的保持位——qp_context 这一刻还是旧 QPC，等下一个 MAIN_IDLE
             // 把新 QPC 装进来再放开（那一拍在 MAIN_IDLE/MAIN_LOAD 的装载分支里清）。
             for (int lq = 0; lq < LANE_QPS; lq++)   // 只遍历本 lane（原按 QP_NUM 展开、qp_owned 折叠）
-                if (qsc_l[lq] && (qp_state_l[lq*3 +: 3] <= QPS_INIT)) begin
+                if (qsc_clr_l[lq]) begin
                     qp_pf_idx[lq] <= 16'd0;
                     qp_pf_gen[lq] <= ~qp_pf_gen[lq];
                     // 保持位在**主状态机那个 always 块**里置起/清掉（同一个寄存器只能有一个驱动块，
@@ -789,7 +799,7 @@ module roce_resp
             if (pf_ret_write_d) pf_valid[pf_ret_slot_d] <= 1'b1;
             if (pf_hit)      pf_valid[pf_slot]    <= 1'b0;   // 消费清位（同拍有返回写则以返回为准）
             for (int lq = 0; lq < LANE_QPS; lq++)   // 只遍历本 lane（原按 QP_NUM 展开、qp_owned 折叠）
-                if (qsc_l[lq] && (qp_state_l[lq*3 +: 3] <= QPS_INIT))
+                if (qsc_clr_l[lq])
                     pf_valid[lq*PF_SLOTS +: PF_SLOTS] <= '0;
             // 等待兜底的后半：超时重同步清该 QP 的槽位（放在循环之后，同一拍以重同步为准）
             if (pf_resync_q)
@@ -1274,7 +1284,7 @@ module roce_resp
         // 这里只遍历本 lane 的 LANE_QPS 项，lq 每一轮是常量。不用 (1<<qp) 变址移位，也不做 32 项动态选路。
         for (int lq = 0; lq < LANE_QPS; lq++)
             if (qsc_l[lq]) begin
-                if (qp_state_l[lq*3 +: 3] <= QPS_INIT) begin
+                if (qsc_clr_l[lq]) begin
                     qp_rq_producer[lq] <= 16'd0;
                     qp_rq_consumer[lq] <= 16'd0;
                     qp_message_active[lq] <= 1'b0;
