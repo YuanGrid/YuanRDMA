@@ -483,6 +483,16 @@ module roce_pfc #(
     wire       esc_core    = esc_s2[1];
     wire       egress_core = esc_s2[0];
 
+    // STATUS / STATUS2 的读值先寄存一级（不复位、无使能，标成非同步器）再进读 mux。
+    // 原 core_clk 关键路径：pause_core_s2（同步链第 2 级）→ 本模块读 mux → roce_top pfc_rv_s1，
+    //   同步器不能挪、读 mux 只能一拍跨过去。两个读口都是观测量，读回的是 1 拍前的状态，软件不可见；
+    //   计数器与 pause_core / resp_gate_core 等功能输出仍用同步链原值（逐拍不变）。台子 test/sim/pfc_status_pipe。
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION OFF" *) reg [31:0] status_rd_q, status2_rd_q;
+    always @(posedge clk) begin
+        status_rd_q  <= {5'd0, egress_core, esc_core, tx_s2, 7'd0, pause_core_s2};
+        status2_rd_q <= {7'd0, rx_wd8_core, tx_wn_core, tx_wd_core, rx_wd_core};
+    end
+
     reg  [8:0]  rx_d, tx_d;
     reg         rx_wd_any_d, tx_wd_any_d, tx_wn_any_d, esc_d;
     always @(posedge clk) begin
@@ -568,11 +578,11 @@ module roce_pfc #(
             A_WD_RX_US: reg_read_data = {8'd0, cfg_wd_rx_us};
             A_WD_WARN:  reg_read_data = {8'd0, cfg_wd_warn_us};
             // STATUS：[8:0] 收方向生效 pause  [24:16] 我们发出的 tx_pfc  [25] 升级中  [26] 出口挡帧中
-            A_STATUS:   reg_read_data = {5'd0, egress_core, esc_core, tx_s2, 7'd0, pause_core_s2};
+            A_STATUS:   reg_read_data = status_rd_q;
             // STATUS2：[7:0] 接收看门狗命中  [15:8] 发送看门狗强制放开  [23:16] 发送看门狗告警（B6434）
             // STATUS2：[7:0] 接收看门狗命中  [15:8] 发送看门狗强制放开  [23:16] 发送看门狗告警（B6434）
             //         [24] 802.3x 接收看门狗命中（B6435）
-            A_STATUS2:  reg_read_data = {7'd0, rx_wd8_core, tx_wn_core, tx_wd_core, rx_wd_core};
+            A_STATUS2:  reg_read_data = status2_rd_q;
             default: ;
         endcase
     end

@@ -220,9 +220,15 @@ module roce_tbl
     // 8 项一组、index 为首项。MTT 扩池：原来写 `command_index + 24'd8 <= MTT_NUM`，
     //   24 位加法在 command_index 接近 0xFFFFFF 时**回绕**，`0xFFFFF8..0xFFFFFF` 这些越界
     //   索引会被当成合法（写到 base=... 的低位别名上）。这里先扩到 25 位再比，永不回绕。
+    // core_clk 时序：原来的 `command_index_ext + 25'd8 <= MTT_NUM` 综合成 25 位进位链，
+    //   u_csr table_index（扇出 5538）→ u_tbl add_0 → mtt_write_busy（6 级，余量很小且随布局变）。
+    //   MTT_NUM 是 2 的幂（上面 $fatal 钉住）；≥ 8 时它是 8 的倍数，首项 index 也是 8 的倍数，
+    //   于是 index + 8 <= MTT_NUM ⇔ index <= MTT_NUM - 8 ⇔ index < MTT_NUM（两边都是 8 的倍数，中间没有别的 8 的倍数），
+    //   与常数 2 的幂比小于 = 高位全 0，没有加法。MTT_NUM < 8 时原式恒假，这里用 (MTT_NUM >= 8) 保住。
+    //   仍是 25 位比较、不回绕。逐位等价：test/sim/tbl_mtt_valid 穷举 2^24 个 index + 整模块逐拍对比。
     wire [24:0]  command_index_ext = {1'b0, command_index};
-    wire         index_valid_mtt = (command_index[2:0] == 3'd0) &&
-                                   (command_index_ext + 25'd8 <= 25'(MTT_NUM));
+    wire         index_valid_mtt = (MTT_NUM >= 8) && (command_index[2:0] == 3'd0) &&
+                                   (command_index_ext < 25'(MTT_NUM));
     wire         index_valid_cqc = (command_index < CQ_NUM);
     // MTT40：8 项里任何一项 PA[63:52] ≠ 0 → 整组拒绝。与 mpt_mtt_base_bad 一样直接看 table_write_data（CMD_DATA 寄存器，
     //   表命令那一拍之前就已写好）；只进 table_error 与「开不开始写」的判定，mtt_write_entries 的装载不受它控制（见 TBL_MTT 分支）。

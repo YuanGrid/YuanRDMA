@@ -21,8 +21,8 @@ module roce_bas_mon (
     output wire [31:0]            count_b,
     output wire [31:0]            count_ar,
     output wire [31:0]            count_r_last,
-    output reg  [10:0]            sticky,             // clk 域
-    output reg  [7:0]             live,               // clk 域
+    output wire [10:0]            sticky,             // clk 域（同步后再隔一级，见下）
+    output wire [7:0]             live,               // clk 域（同上）
     // 调试：未完成 AR 数 = AR_HS - R_LAST（饱和 255）。跨页请求一个 AR 占两拍 RLAST，
     // 所以正常情况下 R_LAST >= AR_HS；这个值长期 > 0 就是有读请求没回来。
     output wire  [7:0]            debug_ar_outstanding,
@@ -113,18 +113,35 @@ module roce_bas_mon (
 
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     reg [18:0] status_sync1, status_sync2;
+    reg [10:0] sticky_s3;
+    reg [7:0]  live_s3;
     reg [7:0]  clear_hold;
     always @(posedge clk) begin
         status_sync1 <= {live_pcie, sticky_pcie};
         status_sync2 <= status_sync1;
-        sticky       <= status_sync2[10:0];
-        live         <= status_sync2[18:11];
+        sticky_s3    <= status_sync2[10:0];
+        live_s3      <= status_sync2[18:11];
         // clear 电平保持 255 个 core 周期（2.5 us），pcie_clk（500 MHz）一定能采到
         if (rst)                    clear_hold <= '0;
         else if (sticky_clear)      clear_hold <= 8'hff;
         else if (clear_hold != 0)   clear_hold <= clear_hold - 8'd1;
         clear_req <= (clear_hold != 0);
     end
+    // sticky / live 出模块前再隔一级普通寄存器（不复位、无使能）。
+    // 原 core_clk 关键路径：live → u_debug 读 mux → roce_top dbg_rv_s1，live 到读 mux
+    //   要走一段长线。live 紧跟在 status_sync2 后面、中间没有逻辑，被当成同步链第 3 级（retime 报告
+    //   「Metastability required」），Fitter 把它和前两级摆在一起、Hyper-Retimer 也不能挪它，长线只能一拍走完。
+    // 这一级标成非同步器，Fitter 可以把它放到半路、Hyper-Retimer 也能沿走线挪。
+    // 两个出口都是纯观测量（CSR REG_DBG_BAS_STICKY / REG_DBG_BAS_LIVE 读回、roce_debug 的 core_bas_live），晚 1 拍不改变任何判据；
+    // 写 1 清 sticky 走 clear_hold（保持 255 拍），清除生效同样只晚 1 拍。台子 test/sim/bas_mon_pipe（与改前逐拍：本口 = 改前晚 1 拍）。
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION OFF" *) reg [10:0] sticky_q;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION OFF" *) reg [7:0]  live_q;
+    always @(posedge clk) begin
+        sticky_q <= sticky_s3;
+        live_q   <= live_s3;
+    end
+    assign sticky = sticky_q;
+    assign live   = live_q;
     // ---------------- 未完成 AR 数（core 域的格雷码计数在此相减，饱和到 255）
     // 跨页请求一个 AR 占两拍 RLAST，所以正常情况下 R_LAST >= AR_HS。这个差值长期 > 0
     // 且不动，就是有条读请求的 R 数据一直没回来（2026-10-25 卡死现场是 67）。
