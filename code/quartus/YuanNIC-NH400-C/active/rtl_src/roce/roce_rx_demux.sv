@@ -46,6 +46,20 @@
 // 原来入口是 1 项 skid、in_ready 组合地看 4 个 FIFO 的 s_ready_reg，skid 数据直接广播到 4 个 lane 的 M20K；
 // B0142 mac_clk 这一带四组违例（−0.128 / −0.114 / −0.103 / −0.046）的起因与改法见下面两段注释。
 // 代价：入口 → FIFO 写入多 1 个 mac 拍；每 lane 多 OUT_DW + OUT_DW/8 + 2 个触发器。吞吐不变（含同一 lane 背靠背单拍帧）。
+//
+// ---- 时序：每 lane 自己选条目 + FIFO 写口多一级 ------------------------------------------------
+// mac_clk 上原有两组关键路径，都是「一份源广播到 4 个 lane、各 58 块 M20K」的距离问题：
+//   1) u_in|g_ring.rd_ptr~_Duplicate（扇出 703）→ 两项 2 选 1 → fifo_wdata 低半的 lo 2 选 1 → gen_lane[3].st_data。
+//      lo 2 选 1 四个 lane 共用一份，被摆在 4 个 lane 的折中位置，信号绕出去再回来，2 级逻辑加长走线。
+//      改法：环形缓冲搬进本模块（逻辑与 roce_skid RING 逐拍相同），读指针与 lo_valid 每 lane 各一份副本（dont_merge），
+//      写入级直接从两项缓冲与 lo 寄存器取数，{两项 2 选 1, lo 2 选 1} 合成本 lane 自己的一级 LUT（5 输入），贴着本 lane 的 st_data。
+//      控制位（h_valid / h_lane / h_last / h_sop）与 lo 的装载仍用本地那份读指针，扇出不出缓冲附近。
+//   2) gen_lane[0].st_data → lane 0 u_fifo 的 M20K 输入寄存器，
+//      st_data 被重定时拉到源端，到远端 M20K 隔几十行，单段走线就接近一个周期。
+//      改法：u_fifo 开 WR_PIPE（axis_async_fifo）：写口多一级不带使能、不复位的 {地址, 数据} 寄存器，st_data → M20K 变成两段，
+//      写侧握手（s_axis_tready / 满判断）逐拍不变，只有读侧看到新条目晚 1 个 mac 拍。
+// 代价：每 lane 多 OUT_DW + OUT_DW/8 + 1 个 LUT（原来 4 lane 共用一份）与 OUT_DW + OUT_DW/8 + 8 个写口流水寄存器；
+// mac 侧（in_ready、st_*、统计）逐拍不变，core 侧每拍数据相同、出现时间晚 0～1 个 core 拍（台子 test/sim/rx_demux_wpipe_equiv）。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_rx_demux
@@ -53,7 +67,16 @@ module roce_rx_demux
 #(
     parameter int LANES  = 4,
     parameter int DEPTH  = 64,              // 每 lane 的异步 FIFO 深度（OUT_DW 位条目数）
-    parameter int OUT_DW = 1024             // core 侧输出位宽：1024 或 2048
+    parameter int OUT_DW = 1024,            // core 侧输出位宽：1024 或 2048
+    parameter bit FIFO_WR_PIPE = 1'b1,      // 每 lane u_fifo 的 WR_PIPE（0 = 原写口，台子逐拍对比用）
+    // 每 lane u_fifo 开输出 FIFO（OUTPUT_FIFO_ENABLE + OUTPUT_PIPE 1，默认 0 = 原读侧逐字不变）。
+    // core_clk 关键路径：u_fifo|m_axis_tvalid_pipe_reg → 读流水推进使能（扇出 1219 / 1366：M20K 读使能 + 2305 位出口寄存器）→ rd_ptr_reg
+    //   以及 roce_top u_in_skid|skid_valid（= tready）→ 同一组使能 → rd_ptr_reg、tvalid → u_in_skid main_data。
+    // 开输出 FIFO 后 RAM 流水每拍都推进（M20K 读不带使能），读指针只看本地寄存器（半满反馈经 1 级寄存器），
+    // 消费方的 tready 只进输出 FIFO（MLAB）的读侧和出口寄存器，可以贴着 u_in_skid 放。
+    // 代价：每 lane 一组 OUT_DW + OUT_DW/8 + 1 位宽、16 深的 MLAB 输出 FIFO + 同宽的一级出口寄存器与一级 OUTPUT_PIPE 寄存器；
+    // core 侧条目序列不变、出现时间晚几个 core 拍，吞吐不变（台子 test/sim/rx_demux_wpipe_equiv MODE 3）。
+    parameter bit FIFO_OUT_FIFO = 1'b0
 )(
     // 输入：mac_clk 域（roce_rx_front 两路合并后的 frame 流）
     input  wire                mac_clk,
@@ -116,18 +139,60 @@ module roce_rx_demux
     // u_ska / u_skb2 也开了 RING）的 ready 只驱动读指针与占用位；本级数据项的装载使能只看本项占用位。
     // 帧首判断与 lane 译码仍在收进那拍做（与原来 skid_lane <= cur_lane 同一个式子），随数据存进缓冲项。
     // 延迟：上游 → 缓冲 1 拍（同原 skid），缓冲 → 写入级 1 拍（新增，见下），所以 demux 入口 → FIFO 写入多 1 拍；吞吐仍 1 拍/拍。
+    // 缓冲从 roce_skid #(.RING(1)) 实例搬到本模块里（下面逐行照 roce_skid g_ring，逐拍相同），为的是把读指针复制给每个 lane
+    // （in_rd_lo 与 gen_lane[*].rd_l，见文件头「时序」一节）。h_flat = 队头，只给控制位与统计用。
     localparam int IW = 1024 + 128 + 1 + LANE_W + 1;     // {sop, lane, last, keep, data}
     wire              h_valid, h_ready;
     wire [IW-1:0]     h_flat;
-    roce_skid #(.WIDTH(IW), .RING(1'b1)) u_in (
-        .clk(mac_clk), .rst(mac_rst),
-        .s_valid(in_valid), .s_ready(in_ready),
-        .s_data({!in_frame, cur_lane, in_last, in_keep, in_data}),
-        .m_valid(h_valid), .m_ready(h_ready), .m_data(h_flat)
-    );
+    // 端口寄存器：in_mv = 存了 ≥ 1 拍（= h_valid），in_sr = 存了 ≤ 1 拍（= in_ready）。三种状态：
+    //   0 拍 = !in_mv；1 拍 = in_mv && in_sr；2 拍 = !in_sr。复位后 0 拍。
+    reg               in_mv, in_sr;
+    reg               in_wr, in_rd;
+    reg  [1:0]        in_occ;
+    reg  [IW-1:0]     in_ent0, in_ent1;
+    (* dont_merge *) reg in_rd_lo;          // 读指针副本：lo 寄存器的数据装载（与 in_rd 逐拍相同）
+    wire              in_push = in_valid && in_sr;
+    wire              in_pop  = in_mv && h_ready;
+    assign in_ready = in_sr;
+    assign h_valid  = in_mv;
+    assign h_flat   = in_rd ? in_ent1 : in_ent0;
+    always @(posedge mac_clk) begin
+        if (mac_rst) begin
+            in_mv    <= 1'b0;
+            in_sr    <= 1'b1;
+            in_wr    <= 1'b0;
+            in_rd    <= 1'b0;
+            in_rd_lo <= 1'b0;
+            in_occ   <= 2'b00;
+        end else begin
+            if (!in_mv) begin                     // 0 拍
+                in_mv <= in_push;
+                in_sr <= 1'b1;
+            end else if (in_sr) begin             // 1 拍
+                in_mv <= in_push || !in_pop;
+                in_sr <= in_pop || !in_push;
+            end else begin                        // 2 拍（此时 push 恒 0）
+                in_mv <= 1'b1;
+                in_sr <= in_pop;
+            end
+            if (in_push) begin
+                in_wr         <= !in_wr;
+                in_occ[in_wr] <= 1'b1;
+            end
+            if (in_pop) begin
+                in_rd         <= !in_rd;
+                in_rd_lo      <= !in_rd_lo;
+                in_occ[in_rd] <= 1'b0;
+            end
+        end
+    end
+    // 数据不复位、使能只看本项占用位（push 与 pop 同拍时两者指向不同的项）。
+    always @(posedge mac_clk) begin
+        if (!in_occ[0]) in_ent0 <= {!in_frame, cur_lane, in_last, in_keep, in_data};
+        if (!in_occ[1]) in_ent1 <= {!in_frame, cur_lane, in_last, in_keep, in_data};
+    end
     wire              take_in = in_valid && in_ready;
-    wire [1023:0]     h_data  = h_flat[0 +: 1024];
-    wire [127:0]      h_keep  = h_flat[1024 +: 128];
+    wire [IW-1:0]     h_flat_lo = in_rd_lo ? in_ent1 : in_ent0;     // lo 装载用的队头（数据 / keep）
     wire              h_last  = h_flat[1152];
     wire [LANE_W-1:0] h_lane  = h_flat[1153 +: LANE_W];
     wire              h_sop   = h_flat[1153 + LANE_W];
@@ -141,9 +206,7 @@ module roce_rx_demux
     wire                h_fire_fifo = h_dispatch && st_ready[h_lane];    // 本拍真写进写入级
     assign h_ready = h_to_lo || st_ready[h_lane];
     wire [LANES-1:0]    st_load = h_fire_fifo ? (LANES'(1) << h_lane) : '0;
-    // FIFO 写口（所有 lane 共用一组数据线，各 lane 写入级各自寄存一份）
-    wire [OUT_DW-1:0]   fifo_wdata;
-    wire [OUT_DW/8-1:0] fifo_wkeep;
+    // 写入级的数据由每 lane 自己从两项缓冲 + lo 选（gen_lane 里的 wdata_l），这里只剩统计用的帧首标志。
     wire                entry_sop;      // 本拍要写的条目是否含帧首拍（统计 sop_stall 用）
 
     // ---------------------------------------------------------------- 每 lane 统计
@@ -194,16 +257,17 @@ module roce_rx_demux
             $fatal(1, "roce_rx_demux: OUT_DW=%0d，只支持 1024 或 2048", OUT_DW);
     end
 
+    // 半拍寄存器 lo（OUT_DW=2048）：存帧内偶数序号的非末拍，等下一拍（同帧、同 lane）来拼成一个条目。
+    // lo 只在「拼好的条目写进写入级」那拍清空；它只存非末拍，所以帧尾时必空。
+    // lo 的数据位只要 lo 空就每拍跟着队头走（使能只看 lo_valid 寄存器，同 roce_skid 的 skid_data 做法）；
+    // lo_valid 置位那一拍 lo 必空、采到的正是那拍的队头，之后保持到清空。
+    // 寄存器放在 generate 外面（gen_lane 要读），lo_valid 每 lane 另有一份副本（gen_lane[*].lov_l）。OUT_DW=1024 时恒 0、没有读者。
+    reg           lo_valid;
+    reg  [1023:0] lo_data;
+    reg  [127:0]  lo_keep;
+    reg           lo_sop;
     generate
         if (OUT_DW == 2048) begin : gen_pack
-            // 半拍寄存器 lo：存帧内偶数序号的非末拍，等下一拍（同帧、同 lane）来拼成一个条目。
-            // lo 只在「拼好的条目写进写入级」那拍清空；它只存非末拍，所以帧尾时必空。
-            // B0143：lo 的数据位只要 lo 空就每拍跟着队头走（使能只看 lo_valid 寄存器，同 roce_skid 的 skid_data 做法）；
-            // lo_valid 置位那一拍 lo 必空、采到的正是那拍的队头，之后保持到清空。
-            reg           lo_valid;
-            reg  [1023:0] lo_data;
-            reg  [127:0]  lo_keep;
-            reg           lo_sop;
             assign h_to_lo = !lo_valid && !h_last;
             always @(posedge mac_clk) begin
                 if (mac_rst)                    lo_valid <= 1'b0;
@@ -212,22 +276,22 @@ module roce_rx_demux
             end
             always @(posedge mac_clk) begin
                 if (!lo_valid) begin
-                    lo_data <= h_data;
-                    lo_keep <= h_keep;
+                    lo_data <= h_flat_lo[0 +: 1024];
+                    lo_keep <= h_flat_lo[1024 +: 128];
                     lo_sop  <= h_sop;
                 end
             end
-            // 字节序：条目低 128 B 是先到的那拍。帧在偶数序号拍结束时 lo 为空，
-            // 队头那拍放低半、高半 keep 为 0（高半数据复用 h_data，省一组选择器）。
-            assign fifo_wdata = {h_data, lo_valid ? lo_data : h_data};
-            assign fifo_wkeep = lo_valid ? {h_keep, lo_keep} : {128'd0, h_keep};
             assign entry_sop  = lo_valid ? lo_sop : h_sop;
         end else begin : gen_direct
             // 1024：一个 mac 拍一个条目
             assign h_to_lo    = 1'b0;
-            assign fifo_wdata = h_data;
-            assign fifo_wkeep = h_keep;
             assign entry_sop  = h_sop;
+            always @(posedge mac_clk) begin
+                lo_valid <= 1'b0;
+                lo_data  <= '0;
+                lo_keep  <= '0;
+                lo_sop   <= 1'b0;
+            end
         end
     endgenerate
 
@@ -237,6 +301,13 @@ module roce_rx_demux
         if (mac_rst) lane_rst_seen <= 1'b1;
         if (lane_rst_seen && (mac_rst_lane !== {LANES{mac_rst}}))
             $fatal(1, "roce_rx_demux: mac_rst_lane=%b 与 mac_rst=%0d 不同拍（每 lane 复位必须与 mac_rst 同一级）", mac_rst_lane, mac_rst);
+    end
+    // 环形缓冲一致性（同 roce_skid g_ring）+ lo 装载用的读指针副本
+    always @(posedge mac_clk) begin
+        if (lane_rst_seen && !mac_rst &&
+            ((in_mv != (|in_occ)) || (in_sr != !(&in_occ)) || (in_mv && !in_occ[in_rd]) || (in_rd_lo !== in_rd)))
+            $fatal(1, "roce_rx_demux 输入缓冲：状态不一致 mv=%0d sr=%0d occ=%b rd=%0d rd_lo=%0d wr=%0d",
+                   in_mv, in_sr, in_occ, in_rd, in_rd_lo, in_wr);
     end
     // synthesis translate_on
 
@@ -276,13 +347,49 @@ module roce_rx_demux
                 if (lane_rst)              st_valid <= 1'b0;
                 else if (st_ready_ctrl)    st_valid <= st_load[lane];
             end
+
+            // ---- 本 lane 自己的读指针 / lo_valid 副本与条目选择（见文件头「时序」一节）。
+            // rd_l / lov_l 与 in_rd / lo_valid 同一组次态式、同一级复位（lane_rst 与 mac_rst 逐拍相同，上面有断言），逐拍相等（下面断言）；
+            // dont_merge 防止综合把 4 份并回一根。写入级每一位的数据 = f(rd_l, lov_l, in_ent1, in_ent0, lo)，一级 LUT。
+            (* dont_merge *) reg rd_l;
+            (* dont_merge *) reg lov_l;
+            always @(posedge mac_clk) begin
+                if (lane_rst)       rd_l <= 1'b0;
+                else if (in_pop)    rd_l <= !rd_l;
+            end
+            always @(posedge mac_clk) begin
+                if (lane_rst || OUT_DW != 2048)  lov_l <= 1'b0;
+                else if (h_valid && h_to_lo)     lov_l <= 1'b1;
+                else if (h_fire_fifo)            lov_l <= 1'b0;
+            end
+            wire [IW-1:0]       h_flat_l = rd_l ? in_ent1 : in_ent0;      // 本 lane 自己的两项 2 选 1
+            wire [1023:0]       hd_l = h_flat_l[0 +: 1024];
+            wire [127:0]        hk_l = h_flat_l[1024 +: 128];
+            wire [OUT_DW-1:0]   wdata_l;
+            wire [OUT_DW/8-1:0] wkeep_l;
+            if (OUT_DW == 2048) begin : gen_w
+                // 字节序：条目低 128 B 是先到的那拍。帧在偶数序号拍结束时 lo 为空，
+                // 队头那拍放低半、高半 keep 为 0（高半数据复用队头，省一组选择器）。
+                assign wdata_l = {hd_l, lov_l ? lo_data : hd_l};
+                assign wkeep_l = lov_l ? {hk_l, lo_keep} : {128'd0, hk_l};
+            end else begin : gen_w
+                assign wdata_l = hd_l;
+                assign wkeep_l = hk_l;
+            end
             always @(posedge mac_clk) begin
                 if (st_ready_data) begin
-                    st_data <= fifo_wdata;
-                    st_keep <= fifo_wkeep;
-                    st_last <= h_last;
+                    st_data <= wdata_l;
+                    st_keep <= wkeep_l;
+                    st_last <= h_flat_l[1152];
                 end
             end
+            // synthesis translate_off
+            always @(posedge mac_clk) begin
+                if (lane_rst_seen && !mac_rst && ((rd_l !== in_rd) || (lov_l !== lo_valid)))
+                    $fatal(1, "roce_rx_demux: lane %0d 读指针 / lo_valid 副本与原值不一致 rd_l=%0d in_rd=%0d lov_l=%0d lo_valid=%0d",
+                           lane, rd_l, in_rd, lov_l, lo_valid);
+            end
+            // synthesis translate_on
 
             // 每 lane 一份跨域 FIFO：s 侧 mac_clk、m 侧 core_clk。
             // FRAME_FIFO=0：本模块保证一帧只会进同一个 lane，不会跨 lane 打断。
@@ -291,7 +398,8 @@ module roce_rx_demux
             // B0143 起它只进本 lane 写入级的 st_ready（再到输入缓冲的读指针），不再经 in_ready 出模块。
             axis_async_fifo #(
                 .DEPTH(DEPTH*OUT_DW/8), .DATA_WIDTH(OUT_DW), .KEEP_ENABLE(1), .KEEP_WIDTH(OUT_DW/8),
-                .LAST_ENABLE(1), .USER_ENABLE(0), .S_READY_REG(1)
+                .LAST_ENABLE(1), .USER_ENABLE(0), .S_READY_REG(1), .WR_PIPE(FIFO_WR_PIPE),
+                .OUTPUT_FIFO_ENABLE(FIFO_OUT_FIFO ? 1 : 0), .OUTPUT_PIPE(FIFO_OUT_FIFO ? 1 : 0)
             ) u_fifo (
                 .s_clk(mac_clk), .s_rst(lane_rst),
                 .s_axis_tdata(st_data), .s_axis_tkeep(st_keep),

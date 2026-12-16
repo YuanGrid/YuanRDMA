@@ -537,7 +537,8 @@ module roce_top
         .m_valid(rxm_sk_valid), .m_ready(rxm_sk_ready),
         .m_data({rxm_sk_last, rxm_sk_keep, rxm_sk_data})
     );
-    roce_rx_demux #(.LANES(LANES), .DEPTH(64), .OUT_DW(RX_DW)) u_rx_demux (
+    // FIFO_OUT_FIFO：每 lane u_fifo 开输出 FIFO，读指针不再挂在 2305 位读流水使能上（见 roce_rx_demux 参数说明）
+    roce_rx_demux #(.LANES(LANES), .DEPTH(64), .OUT_DW(RX_DW), .FIFO_OUT_FIFO(1'b1)) u_rx_demux (
         .mac_clk(mac_clk), .mac_rst(dp_mac_rst_demux), .mac_rst_lane(dp_mac_rst_dmx_lane),
         .in_valid(rxm_sk_valid), .in_ready(rxm_sk_ready),
         .in_data(rxm_sk_data), .in_keep(rxm_sk_keep), .in_last(rxm_sk_last),
@@ -576,6 +577,7 @@ module roce_top
     // u_hdr_skid / u_pay_skid 切断 (2) 的数据与 ready 两个方向。
     // B6421/B6422 当年回退的理由是「只多 1 拍、core 余量没改善」——那时 RX 不在关键路径上，现在在。
     // 代价：头部多 2 拍、payload 多 3 拍固定延迟（入口 1 + 出口 1，payload 出口两级），稳态吞吐不变。
+    // parse 里头 FIFO 出口再加一级（HDR_SKID），头部共多 3 拍。
     genvar rx_lane;
     generate
         for (rx_lane = 0; rx_lane < LANES; rx_lane = rx_lane + 1) begin : gen_rx_parse
@@ -595,7 +597,8 @@ module roce_top
             wire                   pay_valid, pay_ready, pay_last;
             wire [RX_DW-1:0]       pay_data;
             wire [RX_DW/8-1:0]     pay_keep;
-            roce_rx_parse #(.DW(RX_DW)) u_rx_parse (
+            // HDR_SKID：头 FIFO 出口多一级 roce_skid（头 FIFO → u_hdr_skid 长线，见 roce_rx_parse 参数说明），头部再多 1 拍
+            roce_rx_parse #(.DW(RX_DW), .HDR_SKID(1'b1)) u_rx_parse (
                 .clk(core_clk), .rst(dp_rst_parse[rx_lane]),
                 .in_valid(parse_in_valid), .in_ready(parse_in_ready),
                 .in_data(parse_in_flat[0 +: RX_DW]),

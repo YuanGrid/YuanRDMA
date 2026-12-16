@@ -92,7 +92,18 @@ module axis_async_fifo #
     // 下一拍按「本拍是否读」（m_read_q）二选一：empty_q(t+1) = (rd_ptr(t+1) 的格雷码 == sync2(t))。用的是晚一拍的同步写指针，
     // 写指针只会前进，所以只会更晚判非空（空 → 非空晚 1 拍），不会在真空时判非空（台子 test/sim/async_fifo_mempty 每拍检查）。
     // 复位（m_rst / m_rst_sync3_reg）的下一拍强制判空。rd_ptr + 1 的格雷码另存一份（rd_ptr_gray_inc_reg），比较只吃寄存器。
-    parameter M_EMPTY_REG = 0
+    parameter M_EMPTY_REG = 0,
+    // 写 RAM 晚一拍（只支持 FRAME_FIFO=0、MARK_WHEN_FULL=0；0 = 原结构逐位不变）。
+    // 用途：mac_clk 上 roce_rx_demux 写入级 st_data → 本 lane u_fifo 的 M20K 输入寄存器这组路径：
+    // 2048 位条目一个 lane 占 58 块 M20K、纵向跨 50 多行，st_data 被重定时拉到源端，
+    // 到远端那块 M20K 单段走线就接近一个周期，0 级逻辑也不够。
+    // 开启后在写口插一级 {写使能, 地址, 数据}（数据 / 地址不带使能、不复位，Hyper-Retimer 可以沿走线摆放），
+    // 下一拍再写 RAM；送往读侧的格雷码写指针 wr_ptr_gray_reg 同样晚一拍发布（名字不变，roce.sdc 的 CDC 偏斜约束按名字找它），
+    // 「RAM 写入与写指针发布同一个沿」与原结构相同，读侧不会先看到指针后有数据。
+    // 写侧握手不变：s_axis_tready、wr_ptr_reg、满判断用的格雷码（wr_ptr_gray_cur_reg，= 原来的 wr_ptr_gray_reg）逐拍与原结构相同；
+    // 只有读侧看到新条目晚 1 个 s_clk（空 → 非空晚 0～1 个 m_clk），读侧释放空间也随之最多晚同样的量，满只会更保守。
+    // 台子 test/sim/rx_demux_wpipe_equiv。
+    parameter WR_PIPE = 0
 )
 (
     /*
@@ -201,6 +212,11 @@ initial begin
         $error("Error: M_EMPTY_REG requires FRAME_FIFO clear (instance %m)");
         $finish;
     end
+
+    if (WR_PIPE && (FRAME_FIFO || MARK_WHEN_FULL)) begin
+        $error("Error: WR_PIPE requires FRAME_FIFO and MARK_WHEN_FULL clear (instance %m)");
+        $finish;
+    end
 end
 
 localparam KEEP_OFFSET = DATA_WIDTH;
@@ -224,6 +240,10 @@ endfunction
 reg [ADDR_WIDTH:0] wr_ptr_reg = {ADDR_WIDTH+1{1'b0}};
 reg [ADDR_WIDTH:0] wr_ptr_commit_reg = {ADDR_WIDTH+1{1'b0}};
 reg [ADDR_WIDTH:0] wr_ptr_gray_reg = {ADDR_WIDTH+1{1'b0}};
+// WR_PIPE：wr_ptr_gray_cur_reg 是写侧自己用的当前格雷码（= WR_PIPE=0 时的 wr_ptr_gray_reg），wr_ptr_gray_reg 改为它晚一拍的副本、只送读侧。
+// WR_PIPE=0 时 wr_ptr_gray_cur_reg 与写口流水寄存器都没有读者，综合时删掉。
+reg [ADDR_WIDTH:0] wr_ptr_gray_cur_reg = {ADDR_WIDTH+1{1'b0}};
+wire [ADDR_WIDTH:0] wr_ptr_gray_now = WR_PIPE ? wr_ptr_gray_cur_reg : wr_ptr_gray_reg;
 reg [ADDR_WIDTH:0] wr_ptr_sync_commit_reg = {ADDR_WIDTH+1{1'b0}};
 reg [ADDR_WIDTH:0] rd_ptr_reg = {ADDR_WIDTH+1{1'b0}};
 reg [ADDR_WIDTH:0] rd_ptr_gray_reg = {ADDR_WIDTH+1{1'b0}};
@@ -279,7 +299,7 @@ reg [RAM_PIPELINE+1-1:0] m_axis_tvalid_pipe_reg = 0;
 
 // full when first TWO MSBs do NOT match, but rest matches
 // (gray code equivalent of first MSB different but rest same)
-wire full = wr_ptr_gray_reg == (rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}});
+wire full = wr_ptr_gray_now == (rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}});
 // empty when pointers match exactly
 wire empty = FRAME_FIFO ? (rd_ptr_reg == wr_ptr_commit_sync_reg) : (rd_ptr_gray_reg == wr_ptr_gray_sync2_reg);
 // B0143 M_EMPTY_REG（见参数说明）：读使能用的 empty。M_EMPTY_REG=0 时就是上面的 empty。
@@ -337,7 +357,7 @@ reg s_ready_reg = 1'b0;
 wire s_ready_push = s_axis_tready && s_axis_tvalid && !(drop_frame_reg && LAST_ENABLE);
 wire [ADDR_WIDTH:0] s_ready_full_cmp = rd_ptr_gray_sync2_reg ^ {2'b11, {ADDR_WIDTH-1{1'b0}}};
 wire s_ready_full_inc  = bin2gray(wr_ptr_reg + 1) == s_ready_full_cmp;
-wire s_ready_full_hold = wr_ptr_gray_reg == s_ready_full_cmp;
+wire s_ready_full_hold = wr_ptr_gray_now == s_ready_full_cmp;
 wire s_ready_full_zero = {ADDR_WIDTH+1{1'b0}} == s_ready_full_cmp;
 wire s_ready_full_next = s_rst_sync3_reg ? s_ready_full_zero : (s_ready_push ? s_ready_full_inc : s_ready_full_hold);
 always @(posedge s_clk) begin
@@ -421,11 +441,27 @@ always @(posedge m_clk) begin
     m_rst_sync3_reg <= m_rst_sync2_reg;
 end
 
+// WR_PIPE 写口流水：本拍真写入（与下面普通模式「transfer in」分支写 RAM 的条件相同，即 s_ready_push）时记下地址与数据，
+// 下一拍在写逻辑里写 RAM。地址 / 数据每拍都装（不带使能、不复位），只有写使能看握手。
+reg                  wr_pipe_en_reg = 1'b0;
+reg [ADDR_WIDTH-1:0] wr_pipe_addr_reg = {ADDR_WIDTH{1'b0}};
+reg [WIDTH-1:0]      wr_pipe_data_reg;
+always @(posedge s_clk) begin
+    wr_pipe_en_reg   <= WR_PIPE && s_ready_push;
+    wr_pipe_addr_reg <= wr_ptr_reg[ADDR_WIDTH-1:0];
+    wr_pipe_data_reg <= s_axis;
+end
+
 // Write logic
 always @(posedge s_clk) begin
     overflow_reg <= 1'b0;
     bad_frame_reg <= 1'b0;
     good_frame_reg <= 1'b0;
+
+    if (WR_PIPE && wr_pipe_en_reg) begin
+        // WR_PIPE：上一拍收下的条目这一拍写 RAM（与下面晚一拍发布的 wr_ptr_gray_reg 同一个沿）
+        mem[wr_pipe_addr_reg] <= wr_pipe_data_reg;
+    end
 
     if (FRAME_FIFO && wr_ptr_update_valid_reg) begin
         // have updated pointer to sync
@@ -553,7 +589,7 @@ always @(posedge s_clk) begin
                 end
             end else begin
                 // transfer in
-                mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= s_axis;
+                if (!WR_PIPE) mem[wr_ptr_reg[ADDR_WIDTH-1:0]] <= s_axis;
                 wr_ptr_temp = wr_ptr_reg + 1;
                 wr_ptr_reg <= wr_ptr_temp;
                 wr_ptr_commit_reg <= wr_ptr_temp;
@@ -598,7 +634,28 @@ always @(posedge s_clk) begin
         bad_frame_reg <= 1'b0;
         good_frame_reg <= 1'b0;
     end
+
+    if (WR_PIPE) begin
+        // FRAME_FIFO=0、MARK_WHEN_FULL=0 时上面对 wr_ptr_gray_reg 的赋值只有三种：s_rst / s_rst_sync3_reg 清零、真写入 +1、否则不变
+        // （S_READY_REG 那段注释同样的推导）。当前值记到 wr_ptr_gray_cur_reg，wr_ptr_gray_reg 改成它晚一拍的副本（覆盖上面的赋值）。
+        // 始终有 wr_ptr_gray_cur_reg == bin2gray(wr_ptr_reg)（仿真断言见下）。
+        if (s_rst || s_rst_sync3_reg) begin
+            wr_ptr_gray_cur_reg <= {ADDR_WIDTH+1{1'b0}};
+        end else if (s_ready_push) begin
+            wr_ptr_gray_cur_reg <= bin2gray(wr_ptr_reg + 1);
+        end
+        wr_ptr_gray_reg <= s_rst ? {ADDR_WIDTH+1{1'b0}} : wr_ptr_gray_cur_reg;
+    end
 end
+
+// synthesis translate_off
+always @(posedge s_clk) begin
+    if (WR_PIPE && wr_ptr_gray_cur_reg !== bin2gray(wr_ptr_reg)) begin
+        $fatal(1, "axis_async_fifo WR_PIPE：wr_ptr_gray_cur_reg=%h 与 bin2gray(wr_ptr_reg)=%h 不一致 (instance %m)",
+               wr_ptr_gray_cur_reg, bin2gray(wr_ptr_reg));
+    end
+end
+// synthesis translate_on
 
 // Write-side status
 always @(posedge s_clk) begin

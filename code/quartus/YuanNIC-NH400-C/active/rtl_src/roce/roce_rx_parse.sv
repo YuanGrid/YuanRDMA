@@ -22,7 +22,13 @@
 module roce_rx_parse
     import roce_pkg::*;
 #(
-    parameter int DW = 1024                 // 输入帧与 payload 输出的位宽：1024 或 2048
+    parameter int DW = 1024,                // 输入帧与 payload 输出的位宽：1024 或 2048
+    // HDR_SKID（默认 0 = 头 FIFO 出口直接是 rx_header_*，逐字不变）：头 FIFO 出口再接一个 roce_skid。
+    // core_clk 关键路径：u_header_fifo|m_axis_pipe_reg（M20K 出口寄存器）→ 长线 → roce_top u_hdr_skid main_data
+    // （装载 2 选 1 与引擎 u_disp 的译码被 Hyper-Retiming 拉到一起）。M20K 摆在 parse 旁、u_hdr_skid
+    // 贴着引擎，中间没有可用的寄存器；这一级给长线中段一个只带 1 级装载 2 选 1 的寄存器。头部多 1 拍延迟，吞吐不变
+    // （roce_skid 满吞吐），payload 不动；头与 payload 之间本来就是两条独立握手（引擎按头里的 payload_length 取 payload）。
+    parameter bit HDR_SKID = 1'b0
 )(
     input  wire              clk,
     input  wire              rst,
@@ -180,6 +186,9 @@ module roce_rx_parse
     // 1024 下头部全在第 0 拍，所以 IDLE 拍当场就能写头，不必等 beat1。
     wire push_header = (state == S_IDLE) && in_valid && in_ready;
 
+    // 头 FIFO 出口：HDR_SKID=0 时就是 rx_header_*，=1 时先进 u_hdr_out_skid
+    wire        hq_valid, hq_ready;
+    rx_hdr_t    hq_data;
     axis_async_fifo #(
         .DEPTH(16), .DATA_WIDTH($bits(rx_hdr_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
     ) u_header_fifo (
@@ -188,7 +197,7 @@ module roce_rx_parse
         .s_axis_tready(header_fifo_ready), .s_axis_tlast(1'b1), .s_axis_tid(8'd0), .s_axis_tdest(8'd0),
         .s_axis_tuser(1'b0),
         .m_clk(clk), .m_rst(rst),
-        .m_axis_tdata(rx_header), .m_axis_tkeep(), .m_axis_tvalid(rx_header_valid), .m_axis_tready(rx_header_ready),
+        .m_axis_tdata(hq_data), .m_axis_tkeep(), .m_axis_tvalid(hq_valid), .m_axis_tready(hq_ready),
         .m_axis_tlast(), .m_axis_tid(), .m_axis_tdest(), .m_axis_tuser(),
         .s_pause_req(1'b0), .s_pause_ack(), .m_pause_req(1'b0), .m_pause_ack(),
         .s_status_depth(), .s_status_depth_commit(), .s_status_overflow(),
@@ -196,6 +205,19 @@ module roce_rx_parse
         .m_status_depth(), .m_status_depth_commit(), .m_status_overflow(),
         .m_status_bad_frame(), .m_status_good_frame()
     );
+    generate
+        if (HDR_SKID) begin : g_hdr_skid
+            roce_skid #(.WIDTH($bits(rx_hdr_t))) u_hdr_out_skid (
+                .clk(clk), .rst(rst),
+                .s_valid(hq_valid), .s_ready(hq_ready), .s_data(hq_data),
+                .m_valid(rx_header_valid), .m_ready(rx_header_ready), .m_data(rx_header)
+            );
+        end else begin : g_hdr_direct
+            assign rx_header_valid = hq_valid;
+            assign hq_ready        = rx_header_ready;
+            assign rx_header       = hq_data;
+        end
+    endgenerate
 
     // ---------------- skip_align
     // 移位窗口：skip = header_length = 54 + extension_length，extension_length 只能是
