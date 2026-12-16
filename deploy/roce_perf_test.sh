@@ -305,6 +305,24 @@ die()  { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 show_cmd() { local who="$1"; shift; printf '    %s: %s\n' "$who" "$*"; }
 run_show() { show_cmd 本机 "$@"; "$@"; }
 
+# 结果台账：每跑完一项就记一行，最后打一张汇总表。
+# 屏幕上的逐项结果行保持原样（历史记录靠它 grep），汇总表另起一段，方便一眼看全。
+declare -a RES_LINE=()
+res_add()  # <方向> <用例> <尺寸> <OK|FAIL> <数值说明>
+{
+    RES_LINE[${#RES_LINE[@]}]=$(printf '%-7s %-12s %-8s %-5s %s' "$1" "$2" "$3" "$4" "$5")
+}
+res_print()
+{
+    local line
+    [ "${#RES_LINE[@]}" -gt 0 ] || return 0
+    printf '\n'
+    say "== 汇总（每个用例的结果行；完整输出见上面）=="
+    printf '  %-7s %-12s %-8s %-5s %s\n' 方向 用例 尺寸 结果 数值
+    printf '  %s\n' "----------------------------------------------------------------------------------------"
+    for line in "${RES_LINE[@]}"; do printf '  %s\n' "$line"; done
+}
+
 # ---- 小消息绑核：选一个不承载 ifc_mcdma 收包中断的核（PIN_BEGIN..PIN_END 之间可单独抽出来测）
 # PIN_BEGIN
 # "0-3,8,10-11" → 每行一个核号
@@ -499,7 +517,7 @@ run_pair()
     local bytes logf rc
 
     bytes=$(size_to_bytes "$size")
-    [ -n "$bytes" ] || { printf '  %-12s %-8s FAIL  无法识别的尺寸 %s\n' "$test" "$size" "$size"; return 1; }
+    [ -n "$bytes" ] || { printf '  %-12s %-8s FAIL  无法识别的尺寸 %s\n' "$test" "$size" "$size"; res_add "$side" "$test" "$size" FAIL "无法识别的尺寸"; return 1; }
 
     logf=$(mktemp)
     local fpga_args cx7_args
@@ -540,6 +558,9 @@ run_pair()
     fi
 
     if [ "$side" = "client" ]; then
+        # 先把两端要执行的命令打出来，再起服务端、跑客户端：输出顺序与读者理解顺序一致。
+        show_cmd "对端（服务端）" "/usr/bin/$tool $cx7_args"
+        show_cmd "本机（客户端）" $pin "$NIC/bin/$tool" $fpga_args "$PEER_IP"
         # 服务端在 CX7：setsid 脱离 ssh 会话，否则 ssh 退出就被连带杀掉。
         # 末尾必须留 sleep——ssh 收到 EOF 就关通道，setsid 还来不及脱离，
         # 服务端会被连带杀掉（表现为客户端 "Unable to init the socket connection"）。
@@ -547,17 +568,17 @@ run_pair()
             setsid nohup /usr/bin/$tool $cx7_args > /tmp/srv_${test}_${size}.log 2>&1 < /dev/null & \
             disown; sleep 2; pgrep -x $tool >/dev/null && echo SRV_OK || { echo SRV_FAIL; cat /tmp/srv_${test}_${size}.log; }" \
             2>&1 | grep -E "SRV_OK|SRV_FAIL" || warn "服务端启动异常"
-        show_cmd "对端（服务端）" "/usr/bin/$tool $cx7_args"
-        show_cmd "本机（客户端）" $pin "$NIC/bin/$tool" $fpga_args "$PEER_IP"
         sleep 1
 
         timeout "$CLI_TIMEOUT" $pin "$NIC/bin/$tool" $fpga_args "$PEER_IP" > "$logf" 2>&1
         rc=$?
     else
-        # 服务端在 FPGA：本机后台起。同样用 setsid 脱离当前会话，否则被 Ctrl-C 或
+        # 服务端在 FPGA：同样先把命令打出来，再本机后台起。用 setsid 脱离当前会话，否则被 Ctrl-C 或
         # 父 shell 退出连带杀掉，客户端会报 "Unable to init the socket connection"。
         local srvlog
         srvlog="$SRV_LOG_DIR/srv_${test}_${size}.log"
+        show_cmd "本机（服务端）" $pin "$NIC/bin/$tool" $fpga_args
+        show_cmd "对端（客户端）" "/usr/bin/$tool $cx7_args $NIC_IP"
         pkill -x "$tool" 2>/dev/null
         sleep 0.5
         setsid nohup $pin "$NIC/bin/$tool" $fpga_args > "$srvlog" 2>&1 < /dev/null &
@@ -565,8 +586,6 @@ run_pair()
         sleep 2
         pgrep -x "$tool" >/dev/null 2>&1 \
             || warn "本机服务端没起来，日志见 $srvlog"
-        show_cmd "本机（服务端）" $pin "$NIC/bin/$tool" $fpga_args
-        show_cmd "对端（客户端）" "/usr/bin/$tool $cx7_args $NIC_IP"
 
         timeout "$CLI_TIMEOUT" $SSH "/usr/bin/$tool $cx7_args $NIC_IP 2>&1 | tee /tmp/cli_${test}_${size}.log" > "$logf" 2>&1
         rc=$?
@@ -586,6 +605,7 @@ run_pair()
             [ -n "$why" ] || why="无输出"
         fi
         printf '  %-12s %-8s FAIL (rc=%s)  %s\n' "$test" "$size" "$rc" "$why"
+        res_add "$side" "$test" "$size" FAIL "rc=$rc ${why:0:60}"
         LAST_WHY="rc=$rc $why"
         rm -f "$logf"
         timeout 15 $SSH "pkill -x $tool 2>/dev/null" >/dev/null 2>&1
@@ -606,6 +626,7 @@ run_pair()
         if ! awk -v v="$gbs" 'BEGIN{exit !(v+0 > 0)}' || [ "${iters:-0}" = "0" ]; then
             LAST_WHY="带宽为 0（iters=${iters:-?}，峰值 $(echo "$line" | awk '{print $3}') Gb/s）"
             printf '  %-12s %-8s FAIL  %s\n' "$test" "$size" "$LAST_WHY"
+            res_add "$side" "$test" "$size" FAIL "$LAST_WHY"
             rm -f "$logf"
             timeout 15 $SSH "pkill -x $tool 2>/dev/null" >/dev/null 2>&1
             return 1
@@ -613,6 +634,9 @@ run_pair()
         printf '  %-12s %-8s %s\n' "$test" "$size" "$(echo "$line" | awk '{
             gbs=$(NF-1); mibs=gbs*1000000000/8/1048576;
             printf "%9.2f Gb/s  %9.0f MiB/s", gbs, mibs}')"
+        res_add "$side" "$test" "$size" OK "$(echo "$line" | awk '{
+            gbs=$(NF-1); mibs=gbs*1000000000/8/1048576;
+            printf "%.2f Gb/s  %.0f MiB/s", gbs, mibs}')"
     else
         local line iters tp99
         line=$(awk '/^ *[0-9]+ +[0-9]+/ {last=$0} END{print last}' "$logf")
@@ -627,6 +651,7 @@ run_pair()
         if [ "${iters:-0}" = "0" ] || ! awk -v v="$tp99" 'BEGIN{exit !(v+0 > 0)}'; then
             LAST_WHY="无流量（iters=${iters:-?}，p99=${tp99:-?}）"
             printf '  %-12s %-8s FAIL  %s\n' "$test" "$size" "$LAST_WHY"
+            res_add "$side" "$test" "$size" FAIL "$LAST_WHY"
             rm -f "$logf"
             timeout 15 $SSH "pkill -x $tool 2>/dev/null" >/dev/null 2>&1
             return 1
@@ -634,6 +659,9 @@ run_pair()
         printf '  %-12s %-8s %s\n' "$test" "$size" "$(echo "$line" | awk '{
             if (NF >= 9) printf "%9.2f us  (p99; typical %.2f / avg %.2f / min %.2f)", $(NF-1), $5, $6, $3;
             else         printf "%9.2f us", $(NF-1)}')"
+        res_add "$side" "$test" "$size" OK "$(echo "$line" | awk '{
+            if (NF >= 9) printf "%.2f us p99 (typical %.2f / avg %.2f / min %.2f)", $(NF-1), $5, $6, $3;
+            else         printf "%.2f us", $(NF-1)}')"
     fi
 
     rm -f "$logf"
@@ -717,7 +745,7 @@ run_ud()
             setsid nohup /usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port -s $size $extra \
             > /tmp/ud_srv.log 2>&1 < /dev/null & disown; sleep 2; \
             pgrep -x $tool >/dev/null && echo SRV_OK || { echo SRV_FAIL; tail -5 /tmp/ud_srv.log; }" \
-            2>&1 | grep SRV_OK || { printf '  %-12s %-8s FAIL  对端起不来\n' "$test" "$size"; return 1; }
+            2>&1 | grep SRV_OK || { printf '  %-12s %-8s FAIL  对端起不来\n' "$test" "$size"; res_add "$side" "$test" "$size" FAIL "对端起不来"; return 1; }
         show_cmd "对端（服务端）" "/usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port -s $size $extra"
         show_cmd "本机（客户端）" $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" -p "$port" -s "$size" $extra "$PEER_IP"
         sleep 1
@@ -735,7 +763,7 @@ run_ud()
             $extra > "$logf.srv" 2>&1 < /dev/null &
         disown 2>/dev/null
         sleep 3
-        pgrep -x "$tool" >/dev/null 2>&1 || { printf '  %-12s %-8s FAIL  本机服务端起不来\n' "$test" "$size"; return 1; }
+        pgrep -x "$tool" >/dev/null 2>&1 || { printf '  %-12s %-8s FAIL  本机服务端起不来\n' "$test" "$size"; res_add "$side" "$test" "$size" FAIL "本机服务端起不来"; return 1; }
         show_cmd "本机（服务端）" $pin "$NIC/bin/$tool" -d yuanrdma0 $gidopt "$GID_LOCAL" -p "$port" -s "$size" $extra
         show_cmd "对端（客户端）" "/usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port -s $size $extra $NIC_IP"
         timeout $((DURATION + 120)) $SSH "/usr/bin/$tool -d mlx5_0 $gidopt $GID_REMOTE -p $port \
@@ -761,6 +789,7 @@ run_ud()
         fi
         printf '  %-12s %-8s %8.2f Gbps  %6.2f Mpps  (UD, %s)\n' \
             "$test" "$size" "$gbs" "$mpps" "FPGA 作 $side"
+        res_add "$side" "$test" "$size" OK "$(printf '%.2f Gbps  %.2f Mpps (UD)' "$gbs" "$mpps")"
     else
         [ "$side" = "server" ] && out="$logf.cli" || out="$logf"
         line=$(grep -o '[0-9.]* usec/iter' "$out" 2>/dev/null | tail -1)
@@ -768,9 +797,11 @@ run_ud()
             why=$(grep -vE '^[-=]*$' "$out" 2>/dev/null | head -3 | tr '\n' ' ')
             printf '  %-12s %-8s FAIL  rc=%s %s\n' "$test" "$size" "$rc" "${why:-无输出}"
             LAST_WHY="rc=$rc ${why:-无输出}"
+            res_add "$side" "$test" "$size" FAIL "$LAST_WHY"
             return 1
         fi
         printf '  %-12s %-8s %s  (UD, FPGA 作 %s)\n' "$test" "$size" "$line" "$side"
+        res_add "$side" "$test" "$size" OK "$line (UD)"
     fi
     return 0
 }
@@ -844,6 +875,9 @@ for side in "${SIDELIST[@]}"; do
 
     for t in "${TESTS[@]}"; do
         [ -n "$t" ] || continue
+        # 每个用例前面打一行小标题，后面跟这个用例两端的命令和结果，一段一段分清楚。
+        printf '\n'
+        say "  ── $t（FPGA 作 $side）────────────────────────────────────────────"
         # UD 用例走 run_ud：尺寸由 active_mtu 定、工具与 GID 选项都不同。
         case "$t" in
             ud_*)
@@ -873,6 +907,8 @@ for side in "${SIDELIST[@]}"; do
         done
     done
 done
+
+res_print
 
 if [ -n "$STOPPED" ]; then
     warn "失败的用例:$FAILED —— fpga-${STOPPED} 方向已停止后续用例（--keep-going 可跑完）"
