@@ -600,12 +600,16 @@ enum ynrdma_cnp_cnt {
 #define YNRDMA_DCQCN_MIN_RATE        0x0B24u  /* RW rpg_min_rate Mb/s（默认 1） */
 #define YNRDMA_DCQCN_LINE            0x0B28u  /* RW 线速 Mb/s（默认 400000） */
 #define YNRDMA_DCQCN_STATUS          0x0B2Cu  /* RO 当前被限速（credit=0）的 QP，每位一个：YNRDMA_DCQCN_STATUS_GRP 选中的第 k 组 QP 32k..32k+31（复位 k = 0） */
-#define YNRDMA_DCQCN_QP              0x0B30u  /* RW 选择要读的 QP（0..QP 数 − 1，QP 数见 REG_CAPS[7:0]）*/
+#define YNRDMA_DCQCN_QP              0x0B30u  /* RW 选择要读的 QP（0..QP 数 − 1，QP 数见 REG_CAPS[7:0]）。
+                                                * 写入后 QP_RC / QP_RT / QP_ALPHA / QP_STATE 要等上下文就位：
+                                                * 读 QP_STATE 直到 [31] = 1（这次的 iT / iB / cnp_seen 已有效），再读 RC / RT / ALPHA；
+                                                * 就位前这四个寄存器读 0。QP_CREDIT / QP_CNP 写入后立即有效。 */
 #define YNRDMA_DCQCN_QP_RC           0x0B34u  /* RO 选中 QP 的 RC（Mb/s） */
 #define YNRDMA_DCQCN_QP_RT           0x0B38u  /* RO 选中 QP 的 RT（Mb/s） */
 #define YNRDMA_DCQCN_QP_ALPHA        0x0B3Cu  /* RO 选中 QP 的 α（10 bit 小数，1023 = 1.0） */
 #define YNRDMA_DCQCN_QP_CREDIT       0x0B40u  /* RO 选中 QP 的信用（1/2048 字节；0 = 等待） */
-#define YNRDMA_DCQCN_QP_STATE        0x0B44u  /* RO [4:0]iT [5]cnp_seen [13:8]iB */
+#define YNRDMA_DCQCN_QP_STATE        0x0B44u  /* RO [4:0]iT [5]cnp_seen [12:8]iB [31]上下文就位（写 YNRDMA_DCQCN_QP 清 0，
+                                                * 就位后置 1、到下一次写 YNRDMA_DCQCN_QP 前保持） */
 #define YNRDMA_DCQCN_QP_CNP          0x0B48u  /* RO 选中 QP 收到 CNP 的累计次数 */
 #define YNRDMA_DCQCN_INIT_ALPHA      0x0B4Cu  /* RW α 初值（B6434，复位 1023）；写入即重载全部 QP（QP 数见 REG_CAPS[7:0]） */
 #define YNRDMA_DCQCN_G               0x0B50u  /* RW g ×1024（B6434，复位 5，即 g = 5/1024） */

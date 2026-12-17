@@ -62,7 +62,13 @@
 //   且 A_LINE 只在配置期写（EN=0），台子里对该场景另有对照用例。
 //
 // 复位后 init 扫描：LANE_QPS 拍把初值整字写入 RAM（A 口），期间扫描停住、写回关断。
-//   M20K 无复位，只能这样初始化；上电后 LANE_QPS 拍内 CSR 读 QP 上下文是旧值，软件读不到。
+//   M20K 无复位，只能这样初始化；复位到 init 走完、快照就位之前，CSR 读 QP 上下文（RC/RT/α/iT/iB）读 0。
+//
+// CSR 调试读 A_QP_RC / RT / ALPHA / STATE：读的是 qsel 那一项的快照，它跟着写回与 A 口空闲读刷新，
+//   写 A_QP 后最多 LANE_QPS + 4 拍就位，之前读 0；读到的数一定属于选中的 QP（见端口 A 块）。
+//   A_QP_STATE[31] = 快照已就位。0 既可能是「没就位」也可能是真值（α、iT、iB 都会真是 0），
+//   所以软件的读法是：写 A_QP → 读 A_QP_STATE 直到 [31] = 1（这次读到的 iT / iB / cnp_seen 已有效）
+//   → 再读 RC / RT / ALPHA。就位后到下一次写 A_QP 之前一直是 1。
 //
 // 时序（四级流水：ram_out 解包结果寄一级再进 DSP）
 //   cycle0：scan 发地址；B 口同步读；cnp/bc/索引快照寄存（对应改前 S0 组合读）
@@ -128,7 +134,7 @@ module roce_dcqcn #(
     localparam logic [19:0] A_QP_RT    = 20'h00B38;   // RO 选中 QP 的 RT
     localparam logic [19:0] A_QP_ALPHA = 20'h00B3C;   // RO 选中 QP 的 α（10 bit 小数）
     localparam logic [19:0] A_QP_CRED  = 20'h00B40;   // RO 选中 QP 的信用（1/2048 字节）
-    localparam logic [19:0] A_QP_STATE = 20'h00B44;   // RO [4:0]iT [5]cnp_seen [13:8]iB
+    localparam logic [19:0] A_QP_STATE = 20'h00B44;   // RO [4:0]iT [5]cnp_seen [12:8]iB [31]快照就位
     localparam logic [19:0] A_QP_CNT   = 20'h00B48;   // RO 选中 QP 收到 CNP 的次数
     localparam logic [19:0] A_INIT_ALPHA  = 20'h00B4C; // RW α 初值（默认 1023）；写入即重载全部 QP
     localparam logic [19:0] A_G           = 20'h00B50; // RW g ×1024（默认 5，即 g=5/1024）
@@ -562,9 +568,13 @@ module roce_dcqcn #(
     // 写回总是夹到线速（正常路径下恒等：p_rc/p_rt 与各分支结果本就 ≤ cfg_line）。
     // A_LINE 被改小后表内残留的旧值在本次扫描到时一起改小（line_low 触发写回），
     // 一轮 LANE_QPS 拍自愈；读出侧因此不需要再夹。
+    // line_low 只在 init 走完后起作用（init 期间写口给 init 扫描，ram_wr 本身也要求 init_done）。
+    // A_LINE 不变时表内 RC / RT 恒 ≤ cfg_line，line_low 恒 0，写回与镜像和没有这一项时逐拍相同；
+    // 只有 A_LINE 改小之后、扫描到残留项且本拍没有别的写回原因时，多写一次夹紧值。
+    // 比较的两边 p_rc / p_rt / cfg_line 都是寄存器，与 ram_wr 里其余各项并列进写使能寄存器 wq_we。
     wire [19:0] wb_rc  = (wb_rc_v > cfg_line) ? cfg_line : wb_rc_v;
     wire [19:0] wb_rt  = (wb_rt_v > cfg_line) ? cfg_line : wb_rt_v;
-    wire        line_low = (p_valid && !init_done && ((p_rc > cfg_line) || (p_rt > cfg_line)));
+    wire        line_low = p_valid && init_done && ((p_rc > cfg_line) || (p_rt > cfg_line));
     wire [4:0]  wb_it  = do_red_hit ? 5'd0
                        : (do_inc_eff ? (p_do_fr ? ((p_it < 5'd31) ? (p_it + 5'd1) : p_it) : 5'd0) : p_it);
     wire [4:0]  wb_ib  = do_red_hit ? 5'd0
@@ -590,7 +600,7 @@ module roce_dcqcn #(
     //   打拍后 M20K 写口只剩「寄存器 → init 二选一」。
     //   同一 QP 的下一次 B 口读在 LANE_QPS 拍后（扫描逐拍推进、不停），写晚一拍落地要求 LANE_QPS ≥ 5
     //   （原来 ≥ 4），下面的 generate 检查；寄存器镜像（qp_rc_cache / qp_bc_clr / qp_cnp_seen）仍在 S2 那拍更新，不变。
-    //   A 口的 CSR 调试读跟着后移：A 口空闲（不写）的那拍才读 qsel，写回晚一拍 → 「读不到」的那拍也晚一拍。
+    //   A 口空闲（不写）的拍读 qsel，供 CSR 调试读的快照用（见下面「CSR 调试读的上下文快照」）。
     //   init 写不经 wq_*（init 期间 ram_wr 恒 0，wq_we 跟着为 0）。
     wire [QP_LW-1:0] qsel = QP_LW'(cfg_qp_sel >> LANE_BITS);
     reg              wq_we;
@@ -611,10 +621,55 @@ module roce_dcqcn #(
     wire [QP_LW-1:0] pa_addr = !init_done ? init_idx : (wq_we ? wq_addr : qsel);
     wire            pa_we   = !init_done || wq_we;
     wire [RAM_W-1:0] pa_din = !init_done ? init_word : wq_din;
-    reg  [RAM_W-1:0] qsel_a_q;              // A 口寄存读出（CSR 调试读用）
+    reg  [RAM_W-1:0] qsel_a_q;              // A 口寄存读出（上一拍 A 口空闲时是 qsel 那一项）
     always @(posedge clk) begin
         if (pa_we) ctx_ram[pa_addr] <= pa_din;
         qsel_a_q   <= ctx_ram[pa_addr];
+    end
+
+    // ---------------------------------------------------------------- CSR 调试读的上下文快照
+    // A_QP_RC / RT / ALPHA / STATE（iT、iB）读的是快照 snap_*，不直接读 A 口输出：A 口在写回拍读出的是
+    // 被写回那一项，EN=1 时只要 α 窗口比一轮扫描短，几乎每次扫到都写回，A 口几乎每拍在写。
+    // 快照始终等于表里 qsel 那一项（读口要用的 64 位），有两个来源：
+    //   1) 写回落地：wq_we 且 wq_addr == qsel，装 wq_din（与 M20K 在同一沿写入同一个字）；
+    //   2) A 口空闲：上一拍 A 口没写、读的就是 qsel，装 qsel_a_q。
+    //   同一沿两者都成立时取写回（更新）。扫描每 LANE_QPS 拍经过 qsel 一次，它到写回级的那一拍
+    //   要么写 qsel、要么 A 口空闲去读 qsel，所以写回再密，写 A_QP 后也最多 LANE_QPS + 4 拍就位。
+    // 写 A_QP（qp_wr，cfg_qp_sel 在下一沿变）与复位使快照作废；就位前四个寄存器读 0（STATE 的 cnp_seen
+    // 位照常取当前值），软件读到的数一定属于当前选中的 QP。init 期间 A 口在写初值，init 走完后才开始装。
+    // snap_ok 本身从 A_QP_STATE[31] 读出，软件据此区分「没就位」与「真值是 0」。
+    // 两个抓取标志在前一拍寄存，只依赖 sq_q、cfg_qp_sel、wq_we、init_done 与 CSR 写口寄存器；
+    // 快照的 D 口是 wq_din / qsel_a_q / 自身三选一，选择信号全是寄存器，不接扫描读出与该级组合逻辑。
+    // 标志里的「!qp_wr」：本拍写 A_QP 时 cfg_qp_sel 下一沿才变，按旧 qsel 算出的标志不能用于新 qsel。
+    wire             qp_wr = wr_v && (wr_off == A_QP);
+    reg              snap_wq_hit;           // 本拍 wq_addr == qsel（上一拍按 sq_q 比好）
+    reg              snap_a_rd;             // 本拍 qsel_a_q 是 qsel 那一项（上一拍 A 口空闲）
+    reg              snap_ok;
+    reg  [3:0]       snap_gen;
+    reg  [19:0]      snap_rc, snap_rt;
+    reg  [9:0]       snap_alpha;
+    reg  [4:0]       snap_it, snap_ib;
+    wire             snap_from_wq = wq_we && snap_wq_hit;
+    always @(posedge clk) begin
+        snap_wq_hit <= !rst && (sq_q == qsel) && !qp_wr;
+        snap_a_rd   <= !rst && init_done && !wq_we && !qp_wr;
+        if (rst || qp_wr)                   snap_ok <= 1'b0;
+        else if (snap_from_wq || snap_a_rd) snap_ok <= 1'b1;
+        if (snap_from_wq) begin
+            snap_gen   <= wq_din[RF_GEN+:4];
+            snap_rc    <= wq_din[RF_RC+:20];
+            snap_rt    <= wq_din[RF_RT+:20];
+            snap_alpha <= wq_din[RF_ALPHA+:10];
+            snap_it    <= wq_din[RF_IT+:5];
+            snap_ib    <= wq_din[RF_IB+:5];
+        end else if (snap_a_rd) begin
+            snap_gen   <= qsel_a_q[RF_GEN+:4];
+            snap_rc    <= qsel_a_q[RF_RC+:20];
+            snap_rt    <= qsel_a_q[RF_RT+:20];
+            snap_alpha <= qsel_a_q[RF_ALPHA+:10];
+            snap_it    <= qsel_a_q[RF_IT+:5];
+            snap_ib    <= qsel_a_q[RF_IB+:5];
+        end
     end
 
     // p_alpha_val：cycle2 的 r_alpha 值需要寄存到 p 阶段（wb_alpha 的「保持」路径）
@@ -823,8 +878,8 @@ module roce_dcqcn #(
                 else if (do_inc_eff)
                     qp_rc_cache[sq_q] <= (p_do_fr ? fr_rc : inc_rc) > cfg_line ? cfg_line :
                                          (p_do_fr ? fr_rc : inc_rc);
-                else if (line_low)
-                    qp_rc_cache[sq_q] <= wb_rc;   // A_LINE 改小后的自愈：镜像一并夹紧
+                else if (line_low)            // A_LINE 改小后的自愈：镜像取与写回字相同的夹紧值
+                    qp_rc_cache[sq_q] <= (p_rc > cfg_line) ? cfg_line : p_rc;
             end
 
             // ---- A_LINE 写入拍：qp_rc_cache 全表并行夹紧
@@ -858,14 +913,15 @@ module roce_dcqcn #(
     end
     // 本份是否持有 A_QP 选中的 QP：不持有则每 QP 寄存器读 0（顶层或）
     wire qp_owned = ((cfg_qp_sel & LANE_MASK_G) == LANE_ID_G);
-    // CSR 调试读：A 口寄存读出（写 A_QP 后 1 拍刷新；AVMM 访问几十拍，软件读不到旧值）。
-    // 这里仍夹一次线速，软件看到的 A_QP_RC/RT 与读路径不夹之前逐位相同。
-    wire [19:0] qsel_rc  = (qsel_a_q[RF_RC+:20] > cfg_line) ? cfg_line : qsel_a_q[RF_RC+:20];
-    wire [19:0] qsel_rt  = (qsel_a_q[RF_RT+:20] > cfg_line) ? cfg_line : qsel_a_q[RF_RT+:20];
-    wire [9:0]  qsel_alpha = (qsel_a_q[RF_GEN+:4] != alpha_gen) ? cfg_init_alpha
-                                                              : qsel_a_q[RF_ALPHA+:10];
-    wire [4:0]  qsel_it  = qsel_a_q[RF_IT+:5];
-    wire [4:0]  qsel_ib  = qsel_a_q[RF_IB+:5];
+    // CSR 调试读：取 qsel 的上下文快照（见「CSR 调试读的上下文快照」）。从 reg_write 写 A_QP 那拍算起，
+    // A 口有空闲时 4 拍就位，写回再密也不超过 LANE_QPS + 4 拍；就位前读 0。
+    // 这里仍夹一次线速：A_LINE 刚改小、扫描还没走完一轮时，表里可能还有旧值。
+    wire        snap_rd_ok = qp_owned && snap_ok;
+    wire [19:0] qsel_rc  = (snap_rc > cfg_line) ? cfg_line : snap_rc;
+    wire [19:0] qsel_rt  = (snap_rt > cfg_line) ? cfg_line : snap_rt;
+    wire [9:0]  qsel_alpha = (snap_gen != alpha_gen) ? cfg_init_alpha : snap_alpha;
+    wire [4:0]  qsel_it  = snap_rd_ok ? snap_it : 5'd0;
+    wire [4:0]  qsel_ib  = snap_rd_ok ? snap_ib : 5'd0;
 
     always @* begin
         reg_read_data = 32'hdeadbeef;
@@ -886,11 +942,12 @@ module roce_dcqcn #(
             A_STATUS:   reg_read_data = status_own;
             A_STATUS_GRP: reg_read_data = 32'(cfg_status_grp);
             A_QP:       reg_read_data = {{(32-QP_W){1'b0}}, cfg_qp_sel};
-            A_QP_RC:    reg_read_data = qp_owned ? {12'd0, qsel_rc} : 32'd0;
-            A_QP_RT:    reg_read_data = qp_owned ? {12'd0, qsel_rt} : 32'd0;
-            A_QP_ALPHA: reg_read_data = qp_owned ? {22'd0, qsel_alpha} : 32'd0;
+            A_QP_RC:    reg_read_data = snap_rd_ok ? {12'd0, qsel_rc} : 32'd0;
+            A_QP_RT:    reg_read_data = snap_rd_ok ? {12'd0, qsel_rt} : 32'd0;
+            A_QP_ALPHA: reg_read_data = snap_rd_ok ? {22'd0, qsel_alpha} : 32'd0;
             A_QP_CRED:  reg_read_data = qp_owned ? qp_credit[qsel] : 32'd0;
-            A_QP_STATE: reg_read_data = qp_owned ? {19'd0, qsel_ib, 2'd0, qp_cnp_seen[qsel], qsel_it}
+            // [31] 快照就位：snap_ok 寄存器直接进读 mux（与 [4:0] / [12:8] 的 snap_rd_ok 门控同级）
+            A_QP_STATE: reg_read_data = qp_owned ? {snap_ok, 18'd0, qsel_ib, 2'd0, qp_cnp_seen[qsel], qsel_it}
                                                  : 32'd0;
             A_QP_CNT:   reg_read_data = qp_owned ? cn_v[1] : 32'd0;
             A_INIT_ALPHA:  reg_read_data = {22'd0, cfg_init_alpha};
