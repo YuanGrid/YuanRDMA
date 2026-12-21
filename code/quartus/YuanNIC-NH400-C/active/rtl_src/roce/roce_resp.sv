@@ -639,7 +639,8 @@ module roce_resp
 
     // P2 环池：预取槽不再按 QP 固定分（LANE_QPS*PF_SLOTS），而是 PF_RINGS 个 16 槽环，
     // QP 要预取时从空闲队列绑一个环，排空/池耗尽被驱逐时归还。槽内仍按 rq_consumer 低 4 位定址，
-    // 行号 = 环号。PF_RINGS == LANE_QPS（QP 数 <= PF_RINGS_MAX）时每 QP 一绑到底，与固定槽等价。
+    // 行号 = 环号。PF_RINGS == LANE_QPS（PF_POOLED=0）时不起空闲队列：环号静态 = QP 局部号，
+    // 槽位编码与改前逐位相同。
     (* ramstyle = "no_rw_check,m20k" *) reg [PF_ENTRY_W-1:0] pf_ram [PF_RINGS*PF_SLOTS];
     reg  [PF_RINGS*PF_SLOTS-1:0] pf_valid;    // 每 (ring, slot) 一位
     reg  [PF_RING_W-1:0] qp_pf_ring [LANE_QPS];  // QP -> 预取环号（只在预取块里改）
@@ -762,7 +763,10 @@ module roce_resp
             pf_block     <= 11'(PF_BLOCK_CYCLES);
             pf_ring_wp   <= (PF_RING_W+1)'(PF_RINGS);
             pf_ring_rp   <= '0;
-            qp_pf_ring_v <= '0;
+            // 非池化（PF_POOLED=0）：环号静态钉成 QP 局部号，槽位编码 {qp, idx} 与改前逐位相同，
+            // 连 pf_rd_addr 复位后的旧值都能与改前对上拍（否则默认环 0 会让第一个绑环的 QP 在
+            // 进入 RQ_WAIT 第一拍就提前命中，比改前少 1 拍）。池化时由空闲 FIFO 动态绑环。
+            qp_pf_ring_v <= PF_POOLED ? '0 : {LANE_QPS{1'b1}};
             pf_rel_ptr   <= '0;
             for (int r = 0; r < PF_RINGS; r++) begin
                 pf_ring_fifo[r] <= PF_RING_W'(r);
@@ -771,7 +775,7 @@ module roce_resp
             for (int lq = 0; lq < LANE_QPS; lq++) begin
                 qp_pf_idx[lq] <= 16'd0;
                 qp_pf_gen[lq] <= 1'b0;
-                qp_pf_ring[lq] <= '0;
+                qp_pf_ring[lq] <= PF_POOLED ? '0 : PF_RING_W'(lq);
             end
         end else begin
             pf_rst_seen <= 1'b0;
@@ -894,7 +898,8 @@ module roce_resp
                 if (qsc_clr_l[lq] && qp_pf_ring_v[lq])
                     pf_valid[qp_pf_ring[lq]*PF_SLOTS +: PF_SLOTS] <= '0;
             // 等待兜底的后半：超时重同步清该 QP 的槽位（放在循环之后，同一拍以重同步为准）
-            if (pf_resync_q)
+            // 没绑环的 QP 没有槽位可清；不能按默认 ring 0 清，那会清掉别的 QP 的环。
+            if (pf_resync_q && qp_pf_ring_v[pf_resync_qp])
                 pf_valid[qp_pf_ring[pf_resync_qp]*PF_SLOTS +: PF_SLOTS] <= '0;
             // 环池收回 / 驱逐：整环清有效位（放在最后，同拍以收回为准）
             if (pf_rel_go)
