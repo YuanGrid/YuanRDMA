@@ -615,7 +615,14 @@ module roce_top
             );
 
             // parse → 引擎：头部
-            roce_skid #(.WIDTH(HDR_W)) u_hdr_skid (
+            // RING=1（切断 u_hdr_skid 到 u_disp 的寄存器自环）：
+            // u_disp 的 rx_header_ready 由队头 opcode（rx_header[377]，响应/请求归属）组合译码，
+            // 又回送成这里的 m_ready；RING=0 时 m_ready 驱动 main_data 的 382 位装载使能，
+            // 使能再经 main_data 的 opcode 位回到 u_disp，形成寄存器到自身的组合自环。
+            // RING=1 时 m_ready 只进 pop（读指针 / 占用位 / 端口寄存器 5 个触发器），
+            // 两项数据装载使能只看本项占用位；端口逐拍等价，代价是 m_data 到
+            // u_disp 的 opcode 译码多一级 2 选 1。
+            roce_skid #(.WIDTH(HDR_W), .RING(1'b1)) u_hdr_skid (
                 .clk(core_clk), .rst(dp_rst_parse[rx_lane]),
                 .s_valid(hdr_valid), .s_ready(hdr_ready), .s_data(hdr),
                 .m_valid(lane_rx_header_valid[rx_lane]), .m_ready(lane_rx_header_ready[rx_lane]),
