@@ -292,7 +292,11 @@ module roce_req
     //   ring_wait：有空闲环的 QP 没环可取（有 QP 在等环）——只用于租期公平，不参与功能。
     reg  [WQE_RING_W-1:0] ring_free_fifo [WQE_RINGS];
     reg  [WQE_RING_W:0]   ring_free_wp, ring_free_rp;      // 多一位：满 / 空区分（计数值 = wp - rp）
-    wire                  ring_free_any = (ring_free_wp != ring_free_rp);
+    // 空闲环个数单独寄存一份（与 wp - rp 恒等）：原来在取指选择锥里做 6 位减法 + 比较，
+    // 改从寄存器直接 1 级 LUT 出 any / one。
+    reg  [WQE_RING_W:0]   ring_free_num;
+    wire                  ring_free_any = (ring_free_num != '0);
+    wire                  ring_free_one = (ring_free_num == (WQE_RING_W+1)'(1));
     wire [WQE_RING_W-1:0] ring_free_head = ring_free_fifo[ring_free_rp[WQE_RING_W-1:0]];
     reg  [WQE_RING_W-1:0] qp_ring     [LANE_QPS];
     reg  [LANE_QPS-1:0]   qp_ring_v;
@@ -475,7 +479,10 @@ module roce_req
         logic [LANE_QPS-1:0] upper;
         logic                found_upper, found_any;
         logic [QP_LW-1:0]    index_upper, index_any;
-        upper       = cand & ~((LANE_QPS'(1) << start) - LANE_QPS'(1));
+        // 按位常数比较（i >= start）：原式 (1<<start)-1 的移位 + 32 位减法有一条
+        // carry 链；这里每位是 5 位 start 的常数比较 + cand，一级 LUT6。
+        for (int i = 0; i < LANE_QPS; i++)
+            upper[i] = cand[i] && (QP_LW'(i) >= start);
         found_upper = 1'b0;  index_upper = '0;
         found_any   = 1'b0;  index_any   = '0;
         for (int i = LANE_QPS - 1; i >= 0; i--) begin
@@ -603,18 +610,8 @@ module roce_req
     // move 时绑定（下面的取指块同拍把 ring_free_rp 推进一格、qp_ring_v/qp_ring 更新）。
     // 资格位晚 1 拍：第 2 级选中的时候还有空闲环、到 move 时可能已被别的 QP 绑走（同拍只可能绑一个，
     // 但上一拍可能已被绑掉）。所以绑环的 move 要求 ring_free_any 当拍仍为真，没有就停在原地等下一拍。
-    wire        fetch_sel_bind = !qp_ring_v[fetch_sel_qp] && !fetch_dbr_q[fetch_sel_qp];
-    wire [WQE_RING_W-1:0] fetch_sel_ring = qp_ring_v[fetch_sel_qp] ? qp_ring[fetch_sel_qp] : ring_free_head;
-    wire        fetch_move     = fetch_sel_valid && fetch_owner_ready && fetch_qpc_ok &&
-                                 (!fetch_sel_bind || ring_free_any) &&
-                                 (!fetch_req_valid || dma_read_request_ready);
-    // 环池：绑环的 move 在本拍消耗空闲 FIFO 头。候选掩码挡住「需要绑环、但本拍 move 之后
-    // 就没有空闲环了」的 QP，免得它占住第 2 级干等；真正无环可绑时取指资格里的
-    // (qp_ring_v || ring_free_any) 已经把它挡住（背压，不丢）。
-    wire        fetch_bind_go = fetch_move && fetch_sel_bind;
-    wire [WQE_RING_W:0] ring_free_cnt = ring_free_wp - ring_free_rp;
-    wire        ring_free_after_move = ring_free_any &&
-                                       !(fetch_bind_go && (ring_free_cnt == (WQE_RING_W+1)'(1)));
+    // need_ring 向量先算好：fetch_sel_bind 就是需要绑环的 QP 才要装的环，直接 32:1 选一位
+    // （原来分别选 qp_ring_v / fetch_dbr_q 再与，多级 mux）。
     wire [LANE_QPS-1:0] fetch_need_ring;
     genvar fr_need_g;
     generate
@@ -622,8 +619,21 @@ module roce_req
             assign fetch_need_ring[fr_need_g] = !qp_ring_v[fr_need_g] && !fetch_dbr_q[fr_need_g];
         end
     endgenerate
+    wire        fetch_sel_bind = fetch_need_ring[fetch_sel_qp];
+    wire [WQE_RING_W-1:0] fetch_sel_ring = qp_ring_v[fetch_sel_qp] ? qp_ring[fetch_sel_qp] : ring_free_head;
+    wire        fetch_move_ok  = fetch_sel_valid && fetch_owner_ready && fetch_qpc_ok &&
+                                 (!fetch_req_valid || dma_read_request_ready);
+    wire        fetch_move     = fetch_move_ok && (!fetch_sel_bind || ring_free_any);
+    // 环池：绑环的 move 在本拍消耗空闲 FIFO 头。候选掩码挡住「需要绑环、但本拍 move 之后
+    // 就没有空闲环了」的 QP，免得它占住第 2 级干等；真正无环可绑时取指资格里的
+    // (qp_ring_v || ring_free_any) 已经把它挡住（背压，不丢）。
+    // 绑环并消耗最后一个空闲环：fetch_move_ok && fetch_sel_bind && ring_free_one
+    // （ring_free_one 蕴含 ring_free_any，原式里的 ring_free_any 项已并入）。
+    wire        fetch_bind_go = fetch_move_ok && fetch_sel_bind && ring_free_any;
+    wire        ring_free_after_move = ring_free_any &&
+                                       !(fetch_move_ok && fetch_sel_bind && ring_free_one);
     wire [LANE_QPS-1:0] fetch_candidates = fetch_eligible_q & qp_is_rts & ~fetch_busy &
-                                           ~(fetch_need_ring & {LANE_QPS{~ring_free_after_move}});
+                                           (~fetch_need_ring | {LANE_QPS{ring_free_after_move}});
     wire        fetch_any;
     wire [QP_LW-1:0] fetch_pick;
     assign {fetch_any, fetch_pick} = rr_pick(fetch_candidates, fetch_round_robin);
@@ -1846,6 +1856,7 @@ module roce_req
             end
             ring_free_wp <= (WQE_RING_W+1)'(WQE_RINGS);
             ring_free_rp <= '0;
+            ring_free_num <= (WQE_RING_W+1)'(WQE_RINGS);
             qp_ring_v    <= '0;
             qp_lease_exp <= '0;
             for (int lq = 0; lq < LANE_QPS; lq++) begin
@@ -1867,6 +1878,11 @@ module roce_req
                 ring_free_fifo[ring_free_wp[WQE_RING_W-1:0]] <= rscan_ring;
                 ring_free_wp <= ring_free_wp + (WQE_RING_W+1)'(1);
             end
+            // 空闲环个数：绑环 -1、收回 +1（同拍两者相抵）。与 ring_free_wp - ring_free_rp 逐拍相同。
+            if (bind_go && !rel_go)
+                ring_free_num <= ring_free_num - (WQE_RING_W+1)'(1);
+            else if (rel_go && !bind_go)
+                ring_free_num <= ring_free_num + (WQE_RING_W+1)'(1);
             qp_ring_v <= (qp_ring_v | ring_bind_mask) & ~ring_rel_mask;
             // 租期：绑定 / 收回清 0；每取走一个 WQE 加 1，满 32 个置过期位
             for (int lq = 0; lq < LANE_QPS; lq++) begin
