@@ -279,6 +279,49 @@ module roce_req
     reg  [15:0] qp_fetch_issued [LANE_QPS];      // 已发出取指
     reg  [15:0] qp_fetch_done [LANE_QPS];      // 已取回
 
+    // ------------------------------------------------------------ WQE 环池（每 lane 一份）
+    // 环号绑定在 QP 上：第一次取 WQE 时从空闲 FIFO 取一个空环，取回写进 {环号, 序号低 5 位}。
+    // 收回由扫描器做：该 QP 取回的 WQE 全部退休（fetch_done == unacked_index，即 issued == done ==
+    // unacked_index）、环上没有取指在途（ring_infl == 0）、且不在取指流水 / 主状态机处理中。
+    //   ring_free_fifo：空闲环号队列（复位时装 0..WQE_RINGS-1），环数 WQE_RINGS 是 2 的幂时指针自然回绕。
+    //   qp_ring / qp_ring_v：QP → 环号绑定（只在取指块里改）。
+    //   ring_infl：环上在途 WQE 读个数（fire 加、写进环那拍减；不受 QP 复位影响，收回要等它归零，
+    //              否则复位前发出的读读回时会写进已经换了主人的环）。
+    //   qp_lease：绑环后已取走的 WQE 个数（低 WQE_LEASE_LG 位，回绕）。有人等环（ring_wait）时，
+    //              持环 QP 取满 32 个就停取（qp_lease_exp），排空后交环；没人等时取满只置这一位，不卡取指。
+    //   ring_wait：有空闲环的 QP 没环可取（有 QP 在等环）——只用于租期公平，不参与功能。
+    reg  [WQE_RING_W-1:0] ring_free_fifo [WQE_RINGS];
+    reg  [WQE_RING_W:0]   ring_free_wp, ring_free_rp;      // 多一位：满 / 空区分（计数值 = wp - rp）
+    wire                  ring_free_any = (ring_free_wp != ring_free_rp);
+    wire [WQE_RING_W-1:0] ring_free_head = ring_free_fifo[ring_free_rp[WQE_RING_W-1:0]];
+    reg  [WQE_RING_W-1:0] qp_ring     [LANE_QPS];
+    reg  [LANE_QPS-1:0]   qp_ring_v;
+    reg  [LANE_QPS-1:0]   qp_lease_exp;       // 持环且已取满租期
+    reg  [WQE_LEASE_LG-1:0] qp_lease [LANE_QPS];
+    reg  [6:0]            ring_infl   [WQE_RINGS];
+    wire [WQE_RINGS-1:0]  ring_idle;
+    genvar rgi;
+    generate
+        for (rgi = 0; rgi < WQE_RINGS; rgi = rgi + 1) begin : gen_ring_idle
+            assign ring_idle[rgi] = (ring_infl[rgi] == 7'd0);
+        end
+    endgenerate
+    // 等环：有 QP 有 WQE 可取（且 RTS）但自己没环（寄存一拍；只决定租期何时开始 / 是否停取）。
+    // ring_block_le 只在池化配置（WQE_POOLED，QP 数 > 环数）下生效：任一 QP 等环时，取满租期的
+    // 持环 QP 停止取新 WQE、排空交环。QP 数不超过环数时恒 0，与固定槽行为逐拍相同。
+    reg  [LANE_QPS-1:0] ring_need_q;          // 每 QP：有 WQE 要取但没有环（寄存一拍）
+    wire                ring_starved  = |ring_need_q;
+    wire                ring_block_le = WQE_POOLED && ring_starved;
+    // 环收回扫描器：每拍扫一个 QP（两拍流水：选 + 判、复核 + 交还）。
+    //   第 1 拍（扫描指针 rscan_ptr）记下候选 {有效, QP, 环}；
+    //   第 2 拍复核后归还：QP 仍是绑定该环、issued == done == unacked_index、环上无在途、且不在取指流水
+    //   也不在资格位里（资格位为 0 说明它不会进第 2 级被选走）。主状态机在 REQ_IDLE 以外处理该 QP 时
+    //   若它还没写回（unacked_index 尚未更新），条件自然不成立；写回之后 issued == unacked_index 才成立。
+    reg  [QP_LW-1:0]      rscan_ptr;
+    reg                   rscan_v;
+    reg  [QP_LW-1:0]      rscan_qp;
+    reg  [WQE_RING_W-1:0] rscan_ring;
+
     // ------------------------------------------------------------ SQ doorbell record + 空闲 epoch（sqd_*）
     // 目的：硬件忙时 provider 不敲 MMIO 门铃（每次约 150 ns，单线程小消息发包率的墙）。
     // 主机内存里每 QP 一页 record（紧跟 SQ 环，见 roce_pkg qpc_sq_dbr_en）：
@@ -351,10 +394,12 @@ module roce_req
     // （8192 项 × 318 = 2.61 Mbit/lane ≈ 128 块 M20K），所以收窄声明**不再省 M20K**。
     // 收窄的真实收益是 wqe_write_data 那个写数据寄存器从 1024 位降到 352 位（每 lane 少 672 个
     // 触发器，也减小写使能/写数据的扇出）；声明与实际字段一致，则不再依赖综合工具的位片裁剪。
-    (* ramstyle = "no_rw_check,m20k" *) reg [351:0] wqe_ram  [LANE_QPS*WQE_SLOTS];
-    (* ramstyle = "no_rw_check,m20k" *) reg [47:0]  meta_ram [LANE_QPS*WQE_SLOTS];
-    // 片上 WQE 环地址 = {qp_local, slot[4:0]}，位宽随 QP_LW（QP_NUM=16 时 9 位，128 时 10 位）
-    localparam int WQE_ADDR_W = QP_LW + 5;
+    // 环池（roce_pkg 的 WQE_RINGS）：不再每 QP 一行，而是 WQE_RINGS 个 32 槽的环，QP 取 WQE 时绑定一个，
+    // 全部退休后收回（见下方「WQE 环池」）。环内仍按 SQ 序号低 5 位定址，读写形状与每 QP 固定槽相同。
+    (* ramstyle = "no_rw_check,m20k" *) reg [351:0] wqe_ram  [WQE_RINGS*WQE_SLOTS];
+    (* ramstyle = "no_rw_check,m20k" *) reg [47:0]  meta_ram [WQE_RINGS*WQE_SLOTS];
+    // 片上 WQE 环地址 = {环号, slot[4:0]}
+    localparam int WQE_ADDR_W = WQE_RING_W + 5;
     reg  [WQE_ADDR_W-1:0] ram_read_address;
     reg  [511:0] wqe_read_data;
     reg  [47:0]  meta_read_data;
@@ -387,8 +432,10 @@ module roce_req
     // 最高位 = 这次读是 SQ doorbell record（不是 WQE）：读回不写片上环、不推进 qp_fetch_done。
     // QP 字段固定留 16 位（目标 QP 65536），不随 QP_LW 变——以前写 QP_LW 位，扩 QP 时这个 FIFO
     // 的位段会跟着漂，读回侧一旦忘了跟着改就静默串 QP。落盘仍取 [QP_LW-1:0] 索引 lane 阵列。
+    // 环池：条目再带上这次读要写进的环号（握手时的绑定），读回直接按它写，不再回头查 QP 的绑定——
+    // 读在途期间 QP 被复位、环被换掉也写不到别的环上（环在读回落地前不会被收回，见 ring_infl）。
     localparam int FETCH_OWNER_QP_W = 16;
-    reg  [FETCH_OWNER_QP_W:0]   fetch_owner_fifo [64];
+    reg  [FETCH_OWNER_QP_W+WQE_RING_W:0] fetch_owner_fifo [64];
     reg  [6:0]  fetch_owner_write_pointer, fetch_owner_read_pointer;
     // owner FIFO 的「可装第 3 级」判据（2026-11-28 修，sq_dbr 台子发现的老缺陷）。
     // 原来是组合的 (wp - rp) < 64，只数已握手的项，漏了第 3 级里还没握手的那一个：占用 63 时第 3 级握手、
@@ -401,10 +448,11 @@ module roce_req
     always @(posedge clk)
         fetch_owner_ready_q <= !rst && ((fetch_owner_write_pointer - fetch_owner_read_pointer) < 7'd62);
     wire        fetch_owner_ready = fetch_owner_ready_q;
-    wire [FETCH_OWNER_QP_W:0] fetch_owner_entry = fetch_owner_fifo[fetch_owner_read_pointer[5:0]];
+    wire [FETCH_OWNER_QP_W+WQE_RING_W:0] fetch_owner_entry = fetch_owner_fifo[fetch_owner_read_pointer[5:0]];
     wire [FETCH_OWNER_QP_W-1:0] fetch_owner_qp_field = fetch_owner_entry[FETCH_OWNER_QP_W-1:0];
     wire [QP_LW-1:0] fetch_owner_qp    = fetch_owner_qp_field[QP_LW-1:0];   // lane 局部号，索引用
-    wire             fetch_owner_dbr   = fetch_owner_entry[FETCH_OWNER_QP_W];
+    wire [WQE_RING_W-1:0] fetch_owner_ring = fetch_owner_entry[FETCH_OWNER_QP_W +: WQE_RING_W];
+    wire             fetch_owner_dbr   = fetch_owner_entry[FETCH_OWNER_QP_W+WQE_RING_W];
 
     // ------------------------------------------------------------ 取指 / 发送候选共用
     // 候选向量全部降到 lane 局部域（LANE_QPS=32 位），全局 QP_NUM=128 位只在端口上。
@@ -467,6 +515,7 @@ module roce_req
     reg  [QP_LW-1:0] fetch_req_qp;
     reg  [63:0] fetch_req_address;
     reg         fetch_req_dbr;              // 第 3 级这次读是 SQ doorbell record
+    reg  [WQE_RING_W-1:0] fetch_req_ring;   // 第 3 级这次 WQE 读的环号（fire 时记进 owner FIFO）
     reg         fetch_fired_d;
     reg  [QP_LW-1:0] fetch_fired_qp_d;
     reg         fetch_fired_dbr_d;
@@ -498,10 +547,15 @@ module roce_req
             fetch_dbr_q      <= '0;
             sqd_near_q       <= '0;
             sqd_cu_q         <= '0;
+            ring_need_q      <= '0;
         end else
             for (int lq = 0; lq < LANE_QPS; lq++) begin
-                fetch_eligible_q[lq] <= ((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
-                                         ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS))) ||
+                // WQE 可取：与原来相同。环池加一项「有环，或有空闲环可绑，且（有 QP 等环时）没取满租期」——
+                // 环不够时只背压取指；有人等环时取满租期的 QP 停取（qp_lease_exp），排空后由扫描器收回交环。
+                fetch_eligible_q[lq] <= (((qp_fetch_issued[lq] != qp_sq_producer[lq]) &&
+                                          ((qp_fetch_issued[lq] - qp_unacked_index[lq]) < 16'(WQE_SLOTS))) &&
+                                         ((qp_ring_v[lq] || ring_free_any) &&
+                                          !(ring_block_le && qp_ring_v[lq] && qp_lease_exp[lq]))) ||
                                         (sqd_en[lq] && !sqd_rd_busy[lq] &&
                                          (((sqd_state[lq] == SQD_RUN) && (qp_fetch_issued[lq] == qp_sq_producer[lq])) ||
                                           (sqd_state[lq] == SQD_RD2_REQ))) ||
@@ -512,6 +566,8 @@ module roce_req
                                          sqd_early_want[lq]);
                 sqd_cu_q[lq]         <= (qp_fetch_issued[lq] == qp_sq_producer[lq]);
                 sqd_near_q[lq]       <= ((qp_sq_producer[lq] - qp_fetch_issued[lq]) < 16'(SQD_EARLY_TH));
+                ring_need_q[lq]      <= (qp_fetch_issued[lq] != qp_sq_producer[lq]) && !qp_ring_v[lq] &&
+                                        qp_is_rts[lq];
             end
     end
 
@@ -519,10 +575,6 @@ module roce_req
     wire [LANE_QPS-1:0] fetch_busy = (fetch_sel_valid ? (LANE_QPS'(1) << fetch_sel_qp)     : LANE_QPS'(0)) |
                                      (fetch_req_valid ? (LANE_QPS'(1) << fetch_req_qp)     : LANE_QPS'(0)) |
                                      (fetch_fired_d   ? (LANE_QPS'(1) << fetch_fired_qp_d) : LANE_QPS'(0));
-    wire [LANE_QPS-1:0] fetch_candidates = fetch_eligible_q & qp_is_rts & ~fetch_busy;
-    wire        fetch_any;
-    wire [QP_LW-1:0] fetch_pick;
-    assign {fetch_any, fetch_pick} = rr_pick(fetch_candidates, fetch_round_robin);
 
     // 取指的 QPC 走读口 1（原来是 qpc 扁平总线按 fetch_sel_qp 做 512 位 × QP_NUM 选 1，
     // 改寄存读时去掉的三处组合选路之一）。地址是寄存器 fetch_sel_qp，数据在它装进第 2 级的**下一拍**才
@@ -547,8 +599,34 @@ module roce_req
     endfunction
 
     wire        fetch_fire     = fetch_req_valid && dma_read_request_ready;
+    // 第 3 级这次读的环号：QP 已持环直接用；没有环且是 WQE 读（record 读不占环）就用空闲 FIFO 的头，
+    // move 时绑定（下面的取指块同拍把 ring_free_rp 推进一格、qp_ring_v/qp_ring 更新）。
+    // 资格位晚 1 拍：第 2 级选中的时候还有空闲环、到 move 时可能已被别的 QP 绑走（同拍只可能绑一个，
+    // 但上一拍可能已被绑掉）。所以绑环的 move 要求 ring_free_any 当拍仍为真，没有就停在原地等下一拍。
+    wire        fetch_sel_bind = !qp_ring_v[fetch_sel_qp] && !fetch_dbr_q[fetch_sel_qp];
+    wire [WQE_RING_W-1:0] fetch_sel_ring = qp_ring_v[fetch_sel_qp] ? qp_ring[fetch_sel_qp] : ring_free_head;
     wire        fetch_move     = fetch_sel_valid && fetch_owner_ready && fetch_qpc_ok &&
+                                 (!fetch_sel_bind || ring_free_any) &&
                                  (!fetch_req_valid || dma_read_request_ready);
+    // 环池：绑环的 move 在本拍消耗空闲 FIFO 头。候选掩码挡住「需要绑环、但本拍 move 之后
+    // 就没有空闲环了」的 QP，免得它占住第 2 级干等；真正无环可绑时取指资格里的
+    // (qp_ring_v || ring_free_any) 已经把它挡住（背压，不丢）。
+    wire        fetch_bind_go = fetch_move && fetch_sel_bind;
+    wire [WQE_RING_W:0] ring_free_cnt = ring_free_wp - ring_free_rp;
+    wire        ring_free_after_move = ring_free_any &&
+                                       !(fetch_bind_go && (ring_free_cnt == (WQE_RING_W+1)'(1)));
+    wire [LANE_QPS-1:0] fetch_need_ring;
+    genvar fr_need_g;
+    generate
+        for (fr_need_g = 0; fr_need_g < LANE_QPS; fr_need_g = fr_need_g + 1) begin : gen_fetch_need_ring
+            assign fetch_need_ring[fr_need_g] = !qp_ring_v[fr_need_g] && !fetch_dbr_q[fr_need_g];
+        end
+    endgenerate
+    wire [LANE_QPS-1:0] fetch_candidates = fetch_eligible_q & qp_is_rts & ~fetch_busy &
+                                           ~(fetch_need_ring & {LANE_QPS{~ring_free_after_move}});
+    wire        fetch_any;
+    wire [QP_LW-1:0] fetch_pick;
+    assign {fetch_any, fetch_pick} = rr_pick(fetch_candidates, fetch_round_robin);
     wire        fetch_sel_load = fetch_any && (!fetch_sel_valid || fetch_move);
 
     assign dma_read_request_valid = fetch_req_valid;
@@ -568,6 +646,7 @@ module roce_req
             fetch_fired_d     <= 1'b0;
             fetch_fired_qp_d  <= {QP_LW{1'b0}};
             fetch_fired_dbr_d <= 1'b0;
+            fetch_req_ring    <= {WQE_RING_W{1'b0}};
         end else begin
             fetch_fired_d      <= fetch_fire;
             fetch_fired_qp_d   <= fetch_req_qp;
@@ -584,6 +663,7 @@ module roce_req
                 fetch_req_dbr     <= fetch_dbr_q[fetch_sel_qp];
                 fetch_req_address <= fetch_sq_address(fetch_qpc, qp_fetch_issued[fetch_sel_qp],
                                                       fetch_dbr_q[fetch_sel_qp]);
+                fetch_req_ring    <= fetch_sel_ring;   // 环号与请求一起进第 3 级（fire 时记进 owner FIFO）
             end else if (fetch_fire) begin
                 fetch_req_valid   <= 1'b0;
             end
@@ -671,7 +751,7 @@ module roce_req
                 // 再下一拍资格位已按自增后的 issued 重算。
                 // record 读不推进 issued（它不占片上环的槽），owner 里记 kind 位。
                 fetch_owner_fifo[fetch_owner_write_pointer[5:0]] <=
-                    {fetch_req_dbr, FETCH_OWNER_QP_W'(fetch_req_qp)};
+                    {fetch_req_dbr, fetch_req_ring, FETCH_OWNER_QP_W'(fetch_req_qp)};
                 fetch_owner_write_pointer <= fetch_owner_write_pointer + 7'd1;
                 if (!fetch_req_dbr)
                     qp_fetch_issued[fetch_req_qp] <= qp_fetch_issued[fetch_req_qp] + 16'd1;
@@ -680,7 +760,7 @@ module roce_req
             if (dma_read_valid) begin
                 // 写数据 wqe_write_data 在下面单独的 always 里每拍无条件装；只有写使能与 done 看 kind
                 wqe_write_enable       <= !fetch_owner_dbr;
-                wqe_write_address       <= {fetch_owner_qp, qp_fetch_done[fetch_owner_qp][4:0]};
+                wqe_write_address       <= {fetch_owner_ring, qp_fetch_done[fetch_owner_qp][4:0]};
                 if (!fetch_owner_dbr)
                     qp_fetch_done[fetch_owner_qp]    <= qp_fetch_done[fetch_owner_qp] + 16'd1;
                 fetch_owner_read_pointer       <= fetch_owner_read_pointer + 7'd1;
@@ -1475,6 +1555,7 @@ module roce_req
     //   宽 mux 的支路数也少两个常量支路；下游读写点语义逐位不变。
     //   另外 qp_lidx 直接是寄存器的全部，索引/移位不再从 7 位里截 5 位，少一层位选。
     reg  [QP_LW-1:0] qp_lidx;
+    reg  [WQE_RING_W-1:0] cur_ring;      // 本轮处理 QP 绑定的 WQE 环号（REQ_LOAD 锁存；槽位地址的行号）
     // 全局号只在端口/编码边界出现一次：QPC 读口地址、tx_job、UD deth_src_qp、CQE、debug。
     wire [QP_W-1:0]  qp_index = {qp_lidx, LANE_IDX};
     // 当前 QP 是不是本机目的（qp_lb_q 32 选 1 先寄存；qp_lidx 在 IDLE 定下、处理期间不变，COMPUTE 时早已稳定）
@@ -1592,7 +1673,7 @@ module roce_req
     //   **不能只删 TX_WAIT 而不改这里**：那样 TX_COMPUTE 读到的是上一个槽（首包拿到全 0，
     //   现象是 chunk_length=0 / 物理地址 0，后续包沿用上一包的元数据）。定向台子
     //   test/sim/req_tx_pipeline 场景 1 就是抓这个的。
-    wire [WQE_ADDR_W-1:0] tx_slot_address = {qp_lidx, tx_index[4:0]};
+    wire [WQE_ADDR_W-1:0] tx_slot_address = {cur_ring, tx_index[4:0]};
     wire [WQE_ADDR_W-1:0] ram_read_port    = (state == REQ_TX_ADDRESS) ? tx_slot_address
                                                                       : ram_read_address;
     always @(posedge clk) begin
@@ -1621,6 +1702,7 @@ module roce_req
                               tx_rate_ready_l[qp_lidx] &&   // qp_index = {qp_lidx, LANE_IDX} 恒属本 lane
                               !tx_pfc_blocked_q[qp_lidx];
     end
+
     // 候选向量在 lane 局部域拼（32 位变址移位），qp_index 的低 LANE_BITS 位恒等于 LANE_ID
     wire [LANE_QPS-1:0] tx_writeback_mask = tx_writeback_d ? (LANE_QPS'(1) << qp_lidx)
                                                            : LANE_QPS'(0);
@@ -1723,6 +1805,96 @@ module roce_req
         qpr_rd_idx_q <= rst ? QP_LW'(0) : qpr_rd_idx;
     end
 
+    // ------------------------------------------------------------ WQE / meta 环池（绑定 / 收回 / 租期 / 在途）
+    // 环号绑定在 QP 上：取指 move 时从空闲 FIFO 头取一个空环（qp_ring / qp_ring_v），
+    // 读回按 owner FIFO 里记的环号写回；WQE 全部退休、且环上没有取指在途后由扫描器收回。
+    // 收回扫描器两拍流水，每拍扫一个 QP：第 1 拍记候选（rscan_v/qp/ring），第 2 拍复核后归还。
+    wire rscan_proc_q  = (state != REQ_IDLE) && (qp_lidx == rscan_ptr);
+    wire rscan_pipe_q  = (fetch_sel_valid && (fetch_sel_qp == rscan_ptr)) ||
+                         (fetch_req_valid && (fetch_req_qp == rscan_ptr)) ||
+                         (fetch_fired_d   && (fetch_fired_qp_d == rscan_ptr));
+    // IDLE 这一拍若正要派发这个 QP（收包 / 超时 / RNR / 发送），就不收：派发后主状态机在
+    // REQ_LOAD 锁存的 cur_ring 会指向已归还、可能被别的 QP 绑走的环。idle_disp_go 是 IDLE
+    // 真正离开 IDLE 的条件（与下面的 case 各项一一对应；卡在 ctx 重读时不算派发）。
+    wire idle_disp_go  = !(ctx_pending && !ctx_ready) &&
+                         (idle_rx_v || (|timer_expired) || (|rnr_expired) || rq_head_eligible || tx_any);
+    wire rscan_idle_q1 = (state == REQ_IDLE) && idle_disp_go && (idle_sel == rscan_ptr);
+    wire rscan_idle_q2 = (state == REQ_IDLE) && idle_disp_go && (idle_sel == rscan_qp);
+    wire rscan_cand    = qp_ring_v[rscan_ptr] &&
+                         (qp_fetch_issued[rscan_ptr] == qp_fetch_done[rscan_ptr]) &&
+                         (qp_fetch_done[rscan_ptr] == qp_unacked_index[rscan_ptr]) &&
+                         !rscan_proc_q && !rscan_pipe_q && !rscan_idle_q1;
+    wire rscan2_proc_q = (state != REQ_IDLE) && (qp_lidx == rscan_qp);
+    wire rscan2_pipe_q = (fetch_sel_valid && (fetch_sel_qp == rscan_qp)) ||
+                         (fetch_req_valid && (fetch_req_qp == rscan_qp)) ||
+                         (fetch_fired_d   && (fetch_fired_qp_d == rscan_qp));
+    wire rscan_ok      = rscan_v &&
+                         qp_ring_v[rscan_qp] && (qp_ring[rscan_qp] == rscan_ring) &&
+                         (qp_fetch_issued[rscan_qp] == qp_fetch_done[rscan_qp]) &&
+                         (qp_fetch_done[rscan_qp] == qp_unacked_index[rscan_qp]) &&
+                         !rscan2_proc_q && !rscan2_pipe_q && !rscan_idle_q2 && ring_idle[rscan_ring];
+    wire rel_go        = rscan_ok;
+    wire bind_go       = fetch_bind_go;
+    wire fire_wqe      = fetch_fire && !fetch_req_dbr;
+    wire [LANE_QPS-1:0] ring_bind_mask = bind_go ? (LANE_QPS'(1) << fetch_sel_qp) : LANE_QPS'(0);
+    wire [LANE_QPS-1:0] ring_rel_mask  = rel_go  ? (LANE_QPS'(1) << rscan_qp)    : LANE_QPS'(0);
+    always @(posedge clk) begin
+        if (rst) begin
+            for (int r = 0; r < WQE_RINGS; r++) begin
+                ring_free_fifo[r] <= WQE_RING_W'(r);
+                ring_infl[r]      <= 7'd0;
+            end
+            ring_free_wp <= (WQE_RING_W+1)'(WQE_RINGS);
+            ring_free_rp <= '0;
+            qp_ring_v    <= '0;
+            qp_lease_exp <= '0;
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                qp_ring[lq]  <= '0;
+                qp_lease[lq] <= '0;
+            end
+            rscan_ptr  <= '0;
+            rscan_v    <= 1'b0;
+            rscan_qp   <= '0;
+            rscan_ring <= '0;
+        end else begin
+            // 绑定（取指 move 拍）：从空闲 FIFO 头取环；租期从这里重新数
+            if (bind_go) begin
+                qp_ring[fetch_sel_qp]  <= ring_free_head;
+                ring_free_rp           <= ring_free_rp + (WQE_RING_W+1)'(1);
+            end
+            // 收回（扫描第 2 拍）：环压回空闲 FIFO 尾
+            if (rel_go) begin
+                ring_free_fifo[ring_free_wp[WQE_RING_W-1:0]] <= rscan_ring;
+                ring_free_wp <= ring_free_wp + (WQE_RING_W+1)'(1);
+            end
+            qp_ring_v <= (qp_ring_v | ring_bind_mask) & ~ring_rel_mask;
+            // 租期：绑定 / 收回清 0；每取走一个 WQE 加 1，满 32 个置过期位
+            for (int lq = 0; lq < LANE_QPS; lq++) begin
+                if (bind_go && (fetch_sel_qp == QP_LW'(lq))) begin
+                    qp_lease[lq]     <= '0;
+                    qp_lease_exp[lq] <= 1'b0;
+                end else if (rel_go && (rscan_qp == QP_LW'(lq))) begin
+                    qp_lease[lq]     <= '0;
+                    qp_lease_exp[lq] <= 1'b0;
+                end else if (fire_wqe && (fetch_req_qp == QP_LW'(lq))) begin
+                    if (&qp_lease[lq]) qp_lease_exp[lq] <= 1'b1;
+                    qp_lease[lq] <= qp_lease[lq] + WQE_LEASE_LG'(1);
+                end
+            end
+            // 环上在途 WQE 读计数：fire 加、真正写进环 RAM 的那一拍（RAM 写同拍）减。
+            // 不受 QP 复位影响；收回必须等它归零。
+            for (int r = 0; r < WQE_RINGS; r++) begin
+                ring_infl[r] <= ring_infl[r]
+                    + ((fire_wqe && (fetch_req_ring == WQE_RING_W'(r))) ? 7'd1 : 7'd0)
+                    - ((wqe_write_enable && (wqe_write_address[WQE_ADDR_W-1:5] == WQE_RING_W'(r))) ? 7'd1 : 7'd0);
+            end
+            // 扫描器第 1 拍：扫下一个 QP，记下候选（第 2 拍复核）
+            rscan_v    <= rscan_cand;
+            rscan_qp   <= rscan_ptr;
+            rscan_ring <= qp_ring[rscan_ptr];
+            rscan_ptr  <= rscan_ptr + QP_LW'(1);
+        end
+    end
     // ---- 写口仲裁：包尾整字写 / qsc 重写二选一，三组共用同一套选通
     //   两个「不写回」的来源与原实现逐拍一致：本轮被主机改过状态（proc_abort_q，wb_go = 0）、
     //   包尾那拍正好卡在 QPC 读口重读（ctx_pending && !ctx_ready，整个 case 停一拍、wb_go 保持 0）。
@@ -2298,6 +2470,7 @@ module roce_req
             // （Quartus 若不允许多个初值会给上电值，波形上难分辨）。
             meta_psn_start_q    <= 24'd0;
             meta_psn_end_q      <= 24'd0;
+            cur_ring            <= '0;
             tx_round_robin      <= '0;
             prefer_tx     <= 1'b0;
             tx_job_valid  <= 1'b0;
@@ -2381,6 +2554,7 @@ module roce_req
             REQ_LOAD: begin
                 qp_context[2:0] <= qp_state_l[qp_lidx*3 +: 3];   // qp_index 恒属本 lane，取本 lane 向量的 qp_lidx 项与原全局切片逐位相同
                 ctx_pending     <= 1'b1;
+                cur_ring        <= qp_ring[qp_lidx];
                 tx_index   <= qp_tx_index[qp_lidx];   unacked_index  <= qp_unacked_index[qp_lidx];
                 next_psn   <= qpr_load_rty.next_psn;  unacked_psn    <= qpr_load_rty.unacked_psn;   // PSN 从 rty RAM 装载
                 tx_offset  <= qpr_load_ctx.tx_offset;  tx_started <= qpr_load_ctx.tx_started;
@@ -2612,7 +2786,7 @@ module roce_req
                         ack_counter <= packet_last ? 6'd0 : ack_counter + 6'd1;
                         if (packet_first) begin
                             meta_write_enable <= 1'b1;
-                            meta_write_address <= {qp_lidx, tx_index[4:0]};
+                            meta_write_address <= {cur_ring, tx_index[4:0]};
                             meta_write_data <= {next_psn, wqe_packet_count};
                             tx_started    <= 1'b1;
                         end
@@ -2706,7 +2880,7 @@ module roce_req
                     state <= (event_kind == EVENT_READ_RESPONSE) ? REQ_DRAIN : REQ_WRITE_BACK;
                     payload_drain <= (event_kind == EVENT_READ_RESPONSE);
                 end else begin
-                    ram_read_address <= {qp_lidx, unacked_index[4:0]};
+                    ram_read_address <= {cur_ring, unacked_index[4:0]};
                     state     <= REQ_WALK_WAIT1;
                 end
             end
@@ -3179,7 +3353,8 @@ module roce_req
                 r[10] = (fetch_sel_valid && (fetch_sel_qp == QP_LW'(lq))) ||
                         (fetch_req_valid && (fetch_req_qp == QP_LW'(lq))) ||
                         (fetch_fired_d && (fetch_fired_qp_d == QP_LW'(lq))) ||
-                        (wqe_write_enable && (wqe_write_address[WQE_ADDR_W-1:5] == QP_LW'(lq)));
+                        (wqe_write_enable && qp_ring_v[lq] &&
+                         (wqe_write_address[WQE_ADDR_W-1:5] == qp_ring[lq]));
                 r[11] = (sqd_state[lq] != SQD_IDLE) || sqd_rd_busy[lq] || sqd_arm_busy[lq] || sqd_arm_pend_q[lq] ||
                         (sqd_aw_pick && (sqd_aw_qp == QP_LW'(lq)));
                 r[12] = rto_hold_q[lq];

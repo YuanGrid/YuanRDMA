@@ -69,6 +69,32 @@ package roce_pkg;
     localparam int SLOT_AGE_TICK_LG = 8;          // 每 2^8 拍年龄 +1
     localparam int SLOT_ACK_HOLD    = 7;          // ensure 完成后的保护窗口（拍）
     localparam int SLOT_BANKS       = 3;          // req / resp / dcqcn 三份冷副本
+    // ---- 数据面环池（每 lane 一份）
+    // WQE 缓存（兼作 go-back-N 重发存储）与 meta 不再按 QP 固定 32 槽，而是 WQE_RINGS 个 32 槽的环：
+    // QP 要取 WQE 时绑一个空环，环里的 WQE 全部退休、且没有取指在途后由扫描器收回。环里的槽位
+    // 仍按 SQ 序号低 5 位定址，所以发包 / 重发 / 退休读写的形状与固定槽相同，只是行号换成环号。
+    // 环不够时只背压取指（不丢）；有 QP 在等环时，已连续取满 WQE_LEASE 个 WQE 的 QP 停止取新 WQE，
+    // 排空后交出环，保证等待者不会饿死。
+    // RQ 预取同样按环分配（PF_RINGS 个 16 槽环）；预取环用完只是不预取，退回直取 RQ 的慢路径。
+    // 环数取 min(LANE_QPS, *_RINGS_MAX)：QP 数不超过上限时每个 QP 总能拿到环（与固定槽行为相同），
+    // 超过上限后存储深度不再随 QP 数增长。
+`ifdef ROCE_SIM_WQE_RINGS
+    localparam int WQE_RINGS_MAX    = `ROCE_SIM_WQE_RINGS;     // 仿真用：压小环池做耗尽压力
+`else
+    localparam int WQE_RINGS_MAX    = 64;
+`endif
+    localparam int WQE_RINGS        = (LANE_QPS < WQE_RINGS_MAX) ? LANE_QPS : WQE_RINGS_MAX;
+    localparam int WQE_RING_W       = (WQE_RINGS > 1) ? $clog2(WQE_RINGS) : 1;
+    localparam int WQE_LEASE_LG     = 5;          // 等环时持环 QP 的租期：绑定后再取 32 个 WQE
+    localparam bit WQE_POOLED       = (WQE_RINGS < LANE_QPS);   // 池小于 QP 数时才启用租期公平
+`ifdef ROCE_SIM_PF_RINGS
+    localparam int PF_RINGS_MAX     = `ROCE_SIM_PF_RINGS;
+`else
+    localparam int PF_RINGS_MAX     = 64;
+`endif
+    localparam int PF_RINGS         = (LANE_QPS < PF_RINGS_MAX) ? LANE_QPS : PF_RINGS_MAX;
+    localparam int PF_RING_W        = (PF_RINGS > 1) ? $clog2(PF_RINGS) : 1;
+    localparam bit PF_POOLED        = (PF_RINGS < LANE_QPS);    // 池小于 QP 数时才启用收回/驱逐
     // CQ 16 → 64。CQ_W 随 CQ_NUM 走（16 时 4、64 时 6）。**不要在任何地方再写死 4**：
     // CQ 编号 N 与 N&15 撞号是最可能的事故模式（与 QP 扩到 128 时 QP68/QP4 撞号同型：高位静默截断，
     // 编译与仿真都不报错，只是 CQE 写进了别的 CQ 的环）。定向台子 test/sim/roce_cq64 钉住这一点。

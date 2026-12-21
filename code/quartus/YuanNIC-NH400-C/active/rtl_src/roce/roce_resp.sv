@@ -637,8 +637,19 @@ module roce_resp
     // 该 QP 的格仍然是空的（要真修得重排取指环），但 lane 不再被拖死。
     localparam int RQ_WAIT_TMO_CYCLES = 4096;
 
-    (* ramstyle = "no_rw_check,m20k" *) reg [PF_ENTRY_W-1:0] pf_ram [LANE_QPS*PF_SLOTS];
-    reg  [LANE_QPS*PF_SLOTS-1:0] pf_valid;    // 每 (qp, slot) 一位
+    // P2 环池：预取槽不再按 QP 固定分（LANE_QPS*PF_SLOTS），而是 PF_RINGS 个 16 槽环，
+    // QP 要预取时从空闲队列绑一个环，排空/池耗尽被驱逐时归还。槽内仍按 rq_consumer 低 4 位定址，
+    // 行号 = 环号。PF_RINGS == LANE_QPS（QP 数 <= PF_RINGS_MAX）时每 QP 一绑到底，与固定槽等价。
+    (* ramstyle = "no_rw_check,m20k" *) reg [PF_ENTRY_W-1:0] pf_ram [PF_RINGS*PF_SLOTS];
+    reg  [PF_RINGS*PF_SLOTS-1:0] pf_valid;    // 每 (ring, slot) 一位
+    reg  [PF_RING_W-1:0] qp_pf_ring [LANE_QPS];  // QP -> 预取环号（只在预取块里改）
+    reg  [LANE_QPS-1:0]  qp_pf_ring_v;
+    reg  [PF_RING_W-1:0] pf_ring_fifo [PF_RINGS];
+    reg  [PF_RING_W:0]   pf_ring_wp, pf_ring_rp;
+    wire                 pf_ring_any  = (pf_ring_wp != pf_ring_rp);
+    wire [PF_RING_W-1:0] pf_ring_head = pf_ring_fifo[pf_ring_rp[PF_RING_W-1:0]];
+    reg  [6:0]           pf_ring_infl [PF_RINGS];   // 环上在途读个数（不由 QP 复位清，归零才可收回）
+    reg  [QP_LW-1:0]     pf_rel_ptr;                // 收回扫描指针（每拍看一个 QP）
     reg  [15:0] qp_pf_idx [LANE_QPS];         // 该 QP 下一个要发射的 WQE 下标（与 rq_consumer 同编码）
     // 每 QP 一代：qp_state_change 落到 INIT/RESET 时翻转。在途返回带回发射时的代，代不相等就丢弃。
     // 这一条专治「QP 级复位但 DMA 没复位」——那种返回一定会来，必须吞掉，否则会写回槽位。
@@ -647,7 +658,8 @@ module roce_resp
     // 以前打包成 qp_local[4:0]，QP_LW 从 5 涨到 8 时就静默截断，QP ≥ 32 的返回写错槽位。
     // 16 位与 LANE_QPS 大小无关，以后扩 QP 不用再动这条 FIFO 的位段。
     localparam int PF_OWNER_QP_W = 16;
-    reg  [1+1+PF_OWNER_QP_W+16-1:0] pf_owner_fifo [PF_OWNER_DEPTH];
+    localparam int PF_OWNER_W    = 1+1+PF_RING_W+PF_OWNER_QP_W+16;
+    reg  [PF_OWNER_W-1:0] pf_owner_fifo [PF_OWNER_DEPTH];
     reg  [6:0]  pf_ow_ptr, pf_or_ptr;
     reg  [5:0]  pf_inflight;
     reg         pf_gen_g = 1'b0;              // 模块复位代（每次复位翻转，见下）
@@ -664,8 +676,8 @@ module roce_resp
     reg  [QP_LW-1:0]      pf_req_qp;
     reg  [63:0]           pf_req_addr;
     reg  [PF_ENTRY_W-1:0] pf_rd_data;
-    reg  [QP_LW+PF_AW-1:0] pf_rd_addr_q;
-    reg  [QP_LW+PF_AW-1:0] pf_rd_addr;
+    reg  [PF_RING_W+PF_AW-1:0] pf_rd_addr_q;
+    reg  [PF_RING_W+PF_AW-1:0] pf_rd_addr;
     wire                  pf_hit;
 
     wire [QP_LW-1:0] pf_q    = qp_index[QP_W-1:LANE_BITS];
@@ -692,9 +704,18 @@ module roce_resp
     // QP 重建保持：只挡住「这一格 QP 刚重建、新 QPC 还没装进 qp_context」的发射，别的 QP 不受影响。
     // 判据用 pf_q（当前包所属 QP 的 lane 局部号），不是全 lane 的或——否则一个被销毁的 QP
     // 会把同 lane 其它 QP 的预取一起按死。
+    // 环池：本 QP 已绑环，或空闲队列里有环可绑（绑环在本拍装载请求时完成）。
+    wire             pf_ring_ok = qp_pf_ring_v[pf_q] || pf_ring_any;
     wire             pf_can    = pf_ctx_ok && pf_same_qp && pf_more && pf_room && pf_owner_ok &&
-                                 !qp_pf_hold[pf_q] &&
+                                 !qp_pf_hold[pf_q] && pf_ring_ok &&
                                  (pf_inflight < 6'(PF_INFLIGHT_MAX)) && (pf_block == 11'd0);
+    // 装载（发出下一笔预取请求）与绑环同拍：pf_q 还没有环就从空闲队列头拿一个。
+    wire             pf_load    = pf_can && (!pf_req_valid || dma_read_request_ready);
+    wire             pf_bind_go = pf_load && !qp_pf_ring_v[pf_q];
+    // 池耗尽：当前 QP 想预取但没有环、也没有空闲环（需求回退时才驱逐占环的别的 QP）。
+    wire             pf_want_ring = pf_ctx_ok && pf_same_qp && pf_more && pf_room && pf_owner_ok &&
+                                    !qp_pf_hold[pf_q] && !qp_pf_ring_v[pf_q] && !pf_ring_any &&
+                                    (pf_inflight < 6'(PF_INFLIGHT_MAX)) && (pf_block == 11'd0);
     // 返回出队：三处（吞窗口 / FIFO 空 / 正常弹）在同一个 always 里，用一根线统一表达，
     // 避免「同拍 +1 与 -1 两次赋值、后写覆盖」——那样 in-flight 会一路减到 0 再回绕到 63，
     // 预取器被 pf_inflight < 32 永久挡住（B6460 开发中就是这么锁死的）。
@@ -702,7 +723,25 @@ module roce_resp
 
     // 返回写槽 / 消费清位 / QP 复位清位：三处都写 pf_valid，必须同一个 always 块
     // （Quartus 13264 多驱动；roce_req 的门铃/取指三兄弟同一个坑）。
-    wire [QP_LW+PF_AW-1:0] pf_slot = {qp_index[QP_W-1:LANE_BITS], rq_consumer[PF_AW-1:0]};
+    wire [PF_RING_W+PF_AW-1:0] pf_slot = {qp_pf_ring[pf_q], rq_consumer[PF_AW-1:0]};
+    // 收回扫描：PF_POOLED 时每拍看一个 QP（pf_rel_ptr），满足之一就解绑并归还环——
+    //   (a) 排空：index == consumer == producer 且该环没有有效槽；
+    //   (b) 驱逐：当前 QP 要环而池已空（pf_want_ring），把别的 QP 的预取槽作废换环。
+    // 排除：当前包所属 QP（主状态机可能在等它的槽）、有待发请求、环上还有在途读、同拍 qsc。
+    wire [PF_RING_W-1:0] pf_rel_ring = qp_pf_ring[pf_rel_ptr];
+    wire                 pf_rel_drained = (qp_pf_idx[pf_rel_ptr] == qp_rq_consumer[pf_rel_ptr]) &&
+                                          (qp_pf_idx[pf_rel_ptr] == qp_rq_producer[pf_rel_ptr]) &&
+                                          (pf_valid[pf_rel_ring*PF_SLOTS +: PF_SLOTS] == '0);
+    wire                 pf_rel_cand = PF_POOLED && qp_pf_ring_v[pf_rel_ptr] &&
+                                       (pf_rel_ptr != pf_q) &&
+                                       !(pf_req_valid && (pf_req_qp == pf_rel_ptr)) &&
+                                       !(pf_fire && (pf_req_qp == pf_rel_ptr)) &&
+                                       !qsc_clr_l[pf_rel_ptr] &&
+                                       (pf_ring_infl[pf_rel_ring] == 7'd0) &&
+                                       (pf_want_ring || pf_rel_drained);
+    wire                 pf_rel_go = pf_rel_cand;
+    wire [LANE_QPS-1:0]  pf_bind_mask = pf_bind_go ? (LANE_QPS'(1) << pf_q) : LANE_QPS'(0);
+    wire [LANE_QPS-1:0]  pf_rel_mask  = pf_rel_go  ? (LANE_QPS'(1) << pf_rel_ptr) : LANE_QPS'(0);
     // pf_hit 的表达式里要用 main_state（下面才声明），所以这里只声明、赋值放到状态编码之后。
 
     always @(posedge clk) begin
@@ -721,9 +760,18 @@ module roce_resp
                 pf_rst_seen <= 1'b1;
             end
             pf_block     <= 11'(PF_BLOCK_CYCLES);
+            pf_ring_wp   <= (PF_RING_W+1)'(PF_RINGS);
+            pf_ring_rp   <= '0;
+            qp_pf_ring_v <= '0;
+            pf_rel_ptr   <= '0;
+            for (int r = 0; r < PF_RINGS; r++) begin
+                pf_ring_fifo[r] <= PF_RING_W'(r);
+                pf_ring_infl[r] <= 7'd0;
+            end
             for (int lq = 0; lq < LANE_QPS; lq++) begin
                 qp_pf_idx[lq] <= 16'd0;
                 qp_pf_gen[lq] <= 1'b0;
+                qp_pf_ring[lq] <= '0;
             end
         end else begin
             pf_rst_seen <= 1'b0;
@@ -734,14 +782,32 @@ module roce_resp
             // 第 2/3 级：握手时记录 owner、推进该 QP 的发射下标
             if (pf_fire) begin
                 pf_owner_fifo[pf_ow_ptr[5:0]] <= {pf_gen_g, qp_pf_gen[pf_req_qp],
+                                                  qp_pf_ring[pf_req_qp],
                                                   PF_OWNER_QP_W'(pf_req_qp),
                                                   qp_pf_idx[pf_req_qp]};
                 pf_ow_ptr    <= pf_ow_ptr + 7'd1;
                 qp_pf_idx[pf_req_qp] <= qp_pf_idx[pf_req_qp] + 16'd1;
             end
+            // 环池：绑环 / 收回 / 在途计数 / 扫描指针
+            if (pf_bind_go) begin
+                qp_pf_ring[pf_q] <= pf_ring_head;
+                pf_ring_rp       <= pf_ring_rp + (PF_RING_W+1)'(1);
+            end
+            qp_pf_ring_v <= (qp_pf_ring_v | pf_bind_mask) & ~pf_rel_mask;
+            if (pf_rel_go) begin
+                pf_ring_fifo[pf_ring_wp[PF_RING_W-1:0]] <= pf_rel_ring;
+                pf_ring_wp <= pf_ring_wp + (PF_RING_W+1)'(1);
+                qp_pf_idx[pf_rel_ptr] <= qp_rq_consumer[pf_rel_ptr];
+            end
+            if (PF_POOLED) pf_rel_ptr <= pf_rel_ptr + QP_LW'(1);
+            for (int r = 0; r < PF_RINGS; r++) begin
+                pf_ring_infl[r] <= pf_ring_infl[r]
+                    + ((pf_fire && (qp_pf_ring[pf_req_qp] == PF_RING_W'(r))) ? 7'd1 : 7'd0)
+                    - ((pf_pop  && (pf_owner_ring    == PF_RING_W'(r))) ? 7'd1 : 7'd0);
+            end
             // 同一拍的发射与返回必须合到一个表达式里
             pf_inflight <= pf_inflight + 6'(pf_fire) - 6'(pf_pop);
-            if (pf_can && (!pf_req_valid || dma_read_request_ready)) begin
+            if (pf_load) begin
                 pf_req_valid <= 1'b1;
                 pf_req_qp    <= pf_q;
                 pf_req_addr  <= qpc_rq_base(qp_context) +
@@ -779,20 +845,22 @@ module roce_resp
     end
 
     // 返回写槽：owner FIFO 队头（组合），代不相等就丢弃（QP 级复位后的旧代返回）。
-    // 位段与写入口一致：{gen_g, gen_q, qp[15:0], idx[15:0]}，高位在左。
-    wire [1+1+PF_OWNER_QP_W+16-1:0] pf_owner_head = pf_owner_fifo[pf_or_ptr[5:0]];
-    // 位段方向必须与声明一致（[33:0] 是降序）：写成 [15:0+PF_OWNER_QP_W] 时 Quartus 报
-    // Error(13437) 方向相反，Verilator 只告警并把 17 位选择截成 16 位，**取到的不是这两个字节**
+    // 位段与写入口一致：{gen_g, gen_q, ring[PF_RING_W], qp[15:0], idx[15:0]}，高位在左。
+    wire [PF_OWNER_W-1:0] pf_owner_head = pf_owner_fifo[pf_or_ptr[5:0]];
+    // 位段方向必须与声明一致（降序）：写成 [15:0+PF_OWNER_QP_W] 时 Quartus 报
+    // Error(13437) 方向相反，Verilator 只告警并把选择截窄，**取到的不是这两个字节**
     // （静默取错位：pf_owner_qp 会把 idx 的高位拼进来）。
     wire [PF_OWNER_QP_W-1:0] pf_owner_qp = pf_owner_head[16+PF_OWNER_QP_W-1:16];   // [31:16]
     wire [15:0]              pf_owner_idx = pf_owner_head[15:0];
-    wire                     pf_owner_gen_q = pf_owner_head[16+PF_OWNER_QP_W];   // 队头条目自带
-    wire        pf_ret_gen_ok = (pf_owner_head[17+PF_OWNER_QP_W] == pf_gen_g) &&
+    wire [PF_RING_W-1:0]     pf_owner_ring = pf_owner_head[16+PF_OWNER_QP_W +: PF_RING_W];
+    wire                     pf_owner_gen_q = pf_owner_head[16+PF_OWNER_QP_W+PF_RING_W];   // 队头条目自带
+    wire        pf_ret_gen_ok = (pf_owner_head[17+PF_OWNER_QP_W+PF_RING_W] == pf_gen_g) &&
                                 (pf_owner_gen_q == qp_pf_gen[pf_owner_qp[QP_LW-1:0]]);
     // QP 重建保持：属主 QP 在保持期内也不许回写槽位（qp_pf_gen 的翻代已经拦掉绝大多数旧代返回，
     // 这里再挡一层，防止「INIT 与发射同一拍」那种边角情形把旧 QPC 的数据塞进新槽位）。
+    // 环已被收回（qp_pf_ring_v 清）的旧代返回也靠翻代拦：收回只在环上无在途读时发生。
     wire        pf_ret_write  = pf_pop && pf_ret_gen_ok && !qp_pf_hold[pf_owner_qp[QP_LW-1:0]];
-    wire [QP_LW+PF_AW-1:0] pf_ret_slot = {pf_owner_qp[QP_LW-1:0], pf_owner_idx[PF_AW-1:0]};
+    wire [PF_RING_W+PF_AW-1:0] pf_ret_slot = {pf_owner_ring, pf_owner_idx[PF_AW-1:0]};
     wire [PF_ENTRY_W-1:0]  pf_ret_data = {pf_owner_idx, dma_read_data[31:0],
                                           dma_read_data[127:64], dma_read_data[63:32]};
 
@@ -805,7 +873,7 @@ module roce_resp
     // 读到 len=0 → LOCAL_LEN_ERR，之后 QP 被 message_active 卡死）。晚一拍后数据与有效位
     // 才同时可见，判据 `{addr_q, valid, tag}` 三者一致才有意义。
     reg                   pf_ret_write_d;
-    reg  [QP_LW+PF_AW-1:0] pf_ret_slot_d;
+    reg  [PF_RING_W+PF_AW-1:0] pf_ret_slot_d;
     always @(posedge clk) begin
         // 复位沿上不能把上一代的写脉冲带过来（否则复位刚清的 pf_valid 会被重新置起）
         pf_ret_write_d <= pf_ret_write && !rst;
@@ -823,11 +891,14 @@ module roce_resp
             if (pf_ret_write_d) pf_valid[pf_ret_slot_d] <= 1'b1;
             if (pf_hit)      pf_valid[pf_slot]    <= 1'b0;   // 消费清位（同拍有返回写则以返回为准）
             for (int lq = 0; lq < LANE_QPS; lq++)   // 只遍历本 lane（原按 QP_NUM 展开、qp_owned 折叠）
-                if (qsc_clr_l[lq])
-                    pf_valid[lq*PF_SLOTS +: PF_SLOTS] <= '0;
+                if (qsc_clr_l[lq] && qp_pf_ring_v[lq])
+                    pf_valid[qp_pf_ring[lq]*PF_SLOTS +: PF_SLOTS] <= '0;
             // 等待兜底的后半：超时重同步清该 QP 的槽位（放在循环之后，同一拍以重同步为准）
             if (pf_resync_q)
-                pf_valid[pf_resync_qp*PF_SLOTS +: PF_SLOTS] <= '0;
+                pf_valid[qp_pf_ring[pf_resync_qp]*PF_SLOTS +: PF_SLOTS] <= '0;
+            // 环池收回 / 驱逐：整环清有效位（放在最后，同拍以收回为准）
+            if (pf_rel_go)
+                pf_valid[pf_rel_ring*PF_SLOTS +: PF_SLOTS] <= '0;
         end
     end
 
@@ -1016,7 +1087,8 @@ module roce_resp
     wire        qsc_cur_qp = qsc_here && (qsc_qp == qp_index[QP_W-1:LANE_BITS]);
     // 槽位命中：地址寄存器对得上 && 有效位 && 16 位 index 标签等于队头 rq_consumer。
     // 三个判据缺一不可——这是本设计「错位只退化为串行、绝不写错主机地址」的唯一保证。
-    assign pf_hit = (main_state == MAIN_RQ_WAIT) && (pf_rd_addr_q == pf_slot) &&
+    assign pf_hit = (main_state == MAIN_RQ_WAIT) && qp_pf_ring_v[pf_q] &&
+                    (pf_rd_addr_q == pf_slot) &&
                     pf_valid[pf_slot] && (pf_rd_data[PF_ENTRY_W-1:128] == rq_consumer);
 
     wire [7:0]  opcode       = header.opcode;
@@ -1617,13 +1689,13 @@ module roce_resp
             MAIN_RQ_FETCH:  begin
                        // B6460：取指不再现发 DMA 读，改成「拉槽位 + 下一拍等标签命中」。
                        // 保留这个状态编码（roce_debug / yuancli 的译码表不挪位）。
-                       pf_rd_addr <= {qp_index[QP_W-1:LANE_BITS], rq_consumer[PF_AW-1:0]};
+                       pf_rd_addr <= {qp_pf_ring[pf_q], rq_consumer[PF_AW-1:0]};
                        rq_wait_tmr <= 13'(RQ_WAIT_TMO_CYCLES);      // 等待兜底：进入等待前装计时
                        main_state <= MAIN_RQ_WAIT;
                    end
             MAIN_RQ_WAIT: begin
                        // 每拍重发读口地址：槽位被预取器补上后，下一拍自然命中（冷启动多 1 拍）。
-                       pf_rd_addr <= {qp_index[QP_W-1:LANE_BITS], rq_consumer[PF_AW-1:0]};
+                       pf_rd_addr <= {qp_pf_ring[pf_q], rq_consumer[PF_AW-1:0]};
                        if (pf_hit) begin
                        rq_wait_tmr <= 13'(RQ_WAIT_TMO_CYCLES);
                        cursor_wqe_index <= rq_consumer;
