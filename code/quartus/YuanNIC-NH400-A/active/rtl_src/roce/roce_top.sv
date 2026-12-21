@@ -198,13 +198,17 @@ module roce_top
     // 交给 Fitter 复制 / Hyper-Retiming 挪动去够远端负载。B0130 pld_clkout：sync[0] → sync[1]~Duplicate
     // 跨 30 格 −0.026、sync[1] → u_w_fifo 5 个端点 −0.008——两级时第二级既要当复制源又要贴负载。
     // 不做逐 lane 手工复制（B0128 试过更差）。复位释放再晚 1 拍，全部 pcie 域使用方同拍。
+    // fan 到 lane FIFO 的复位同步 FF 跨距太远，单段走线一拍走不完；再加一级（fan2），由 Fitter 摆在
+    // 中间分段。前两级仍 dont_merge，fan / fan2 不加属性，交 Fitter 复制。复位释放再晚 1 拍。
     (* dont_merge *) reg [1:0] dp_pcie_rst_sync;
     reg                        dp_pcie_rst_fan;
+    reg                        dp_pcie_rst_fan2;
     always @(posedge pcie_clk) begin
         dp_pcie_rst_sync <= {dp_pcie_rst_sync[0], dp_pcie_rst_raw};
         dp_pcie_rst_fan  <= dp_pcie_rst_sync[1];
+        dp_pcie_rst_fan2 <= dp_pcie_rst_fan;
     end
-    wire dp_pcie_rst = dp_pcie_rst_fan;
+    wire dp_pcie_rst = dp_pcie_rst_fan2;
 
     // B0131：u_debug 的 pcie 域抽头（顶层从 BAS 总线上拼的 ARADDR / ARLEN / 握手 / AWADDR）先打两拍。
     // u_debug 摆在 CSR 旁，抽头在 MCDMA 那一侧；B0130 MCDMA → u_debug|p_ar_hs 跨 93 格、2 级逻辑 −0.025。

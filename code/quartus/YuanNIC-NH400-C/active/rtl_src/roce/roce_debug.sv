@@ -388,9 +388,12 @@ module roce_debug
     reg  [13:0] m_rx_mux_fifo;
     reg  [31:0] m_segm_valid_cnt, m_segm_ready_cnt;
     reg         seg_valid_q, seg_ready_q;
+    reg         seg_valid_q2, seg_ready_q2;
     always @(posedge mac_clk) begin
-        seg_valid_q <= mac_tx_valid[4];
-        seg_ready_q <= mac_tx_ready[4];
+        seg_valid_q  <= mac_tx_valid[4];
+        seg_ready_q  <= mac_tx_ready[4];
+        seg_valid_q2 <= seg_valid_q;
+        seg_ready_q2 <= seg_ready_q;
     end
     reg         mac_req_seen;
 
@@ -420,8 +423,10 @@ module roce_debug
             // 两者同步涨就说明组包在推进；valid 涨而 ready 不涨就是下游反压。
             // B6419：先寄存一拍再计数（seg_valid_q / seg_ready_q）。B6418 tx_clkout：YuanRDMA u03_segm_to_h2l_slice
             // 的 filled → 本计数器 16 位使能，14 个端点 −0.028（走线 1.88 ns）。计数晚 1 拍，读数含义不变。
-            if (seg_valid_q && seg_ready_q)  m_segm_valid_cnt <= m_segm_valid_cnt + 32'd1;
-            if (seg_ready_q && !seg_valid_q) m_segm_ready_cnt <= m_segm_ready_cnt + 32'd1;
+            // 源寄存器在 MAC 侧、计数器在 CSR 侧，单级中间寄存器跨距不够；再加一级（q2），
+            // 计数器用 q2，晚 2 拍。
+            if (seg_valid_q2 && seg_ready_q2)  m_segm_valid_cnt <= m_segm_valid_cnt + 32'd1;
+            if (seg_ready_q2 && !seg_valid_q2) m_segm_ready_cnt <= m_segm_ready_cnt + 32'd1;
         end
     end
 

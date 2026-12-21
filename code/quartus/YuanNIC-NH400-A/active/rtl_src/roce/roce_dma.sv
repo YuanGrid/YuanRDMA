@@ -292,9 +292,13 @@ module roce_dma #(
             assign r_fifo_error = (bas_s2m[`BAS_S2M_RRESP] != 2'b00);
         end
     endgenerate
+    // S_READY_REG：s_axis_tready 改寄存器输出，把「读指针同步 → 满比较 → 写使能」与
+    // 「写使能 → M20K RAM 写使能」两段隔开（起点是格雷码同步器，终点各 lane u_r_fifo 的
+    // RAM 写使能；两级都是不可重定时节点）。本 FIFO 的 tready 不接上游，读信用
+    // （READ_CREDITS = 480 拍 = 240 条目）保证不满，寄存器 ready 只会更保守，不会多写。
     axis_async_fifo #(
         .DEPTH(READ_FIFO_DEPTH / PAIR), .DATA_WIDTH(RD_DW), .KEEP_ENABLE(0), .LAST_ENABLE(0),
-        .USER_ENABLE(1), .USER_WIDTH(1)
+        .USER_ENABLE(1), .USER_WIDTH(1), .S_READY_REG(1)
     ) u_r_fifo (
         .s_clk(pcie_clk), .s_rst(pcie_rst),
         .s_axis_tdata(r_fifo_data),
