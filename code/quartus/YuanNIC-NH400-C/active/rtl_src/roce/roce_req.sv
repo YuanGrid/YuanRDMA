@@ -1057,19 +1057,22 @@ module roce_req
     assign timer_expired = tmo_pend & tmo_en_q & ~dl_hold_lane & ~local_err_v & ~rnr_wait_v;
     assign rnr_expired   = rnr_pend & rnr_wait_v;
 
-    // ---- 就绪队列入队 always 块（sqd 事件入队也在这里）
-    // 三路入队来源（优先级依次判断，每拍最多入队一项；rq_in_queue 拦截重复）：
-    //   来源 1  门铃事件（sqd_hit_db：producer 更新，QP 有待取 WQE）
-    //   来源 2  ACK 退休（wb_go 写回时 fetch_done_current != tx_index，即写回后仍有待发包）
-    //   来源 3  sqd_go 事件（ARM_REQ 触发，record 读完后决定重新参与调度）
+    // ---- #10 就绪队列入队 always 块（#16 sqd 事件化同在此处）
+    // 四路入队来源（优先级 PW > P0 > P1 > P2，每拍最多入队一项；rq_in_queue 拦截重复）：
+    //   PW  唤醒补入队（rq_wk：QP 在 RTS、有已取回未发的 WQE、不在队、状态机没在处理它，见下）
+    //   P0  门铃事件（sqd_hit_db：producer 更新，QP 有待取 WQE）
+    //   P1  写回（wb_go 写回时 fetch_done_current != tx_index，即写回后仍有待发包）
+    //   P2  sqd_go 事件（ARM_REQ 触发，record 读完后决定重新参与调度）
     // 超时 / RNR 到期保留原 timer_expired / rnr_expired 扫描路径（主状态机 IDLE 检查），
     //   不入 rq（先保语义等价，以后改成每拍一项的扫描器时再把超时也纳入 rq）。
     //
     // 同拍多源**不得互相覆盖**：原来三个独立 if 都写 rq_wp，同一拍只有一个写口，后写的把先写的整个
-    //   丢掉（台子实测来源 1、2 同拍命中 79 拍 / 12 万拍）。现在三个源各自算出「本拍想入队的 QP」，
-    //   按来源 1 > 2 > 3 选一个真正写入；没写进去的源下一拍自动重新评估——三个源的条件都是电平式的
-    //   （门铃 hit 由 sqd_state 保持到消费、ACK 退休每拍按 wb 状态重算、sqd_go 是寄存的事件脉冲），
-    //   所以不会丢，只是晚一拍。
+    //   丢掉（同拍命中并不少见）。现在各源各自算出「本拍想入队的 QP」，按优先级选一个写入。
+    //   P0 / P1 / P2 三个是单拍事件：门铃寄存一拍就撤，写回只占一拍，sqd_go 是寄存的脉冲。没写进去
+    //   （输给更高优先级的源、输给停放、主队列满）就没有下一次，这个 QP 有活却不在队里——派发它只能靠
+    //   「队头没资格时的轮询」，而队头一直有资格时轮询轮不到它，等多久没有上界。另外两种「有活了」也不是入队事件：
+    //   写回那拍只有未取回的 WQE（取指在途，P1 判成没活），以及 SQ doorbell record 读回推进 producer。
+    //   PW 把这些都收住：判据是电平（每拍按 QP 现状重算），任何原因漏掉的入队都会在几拍内补上。
     // 在队位与队里的项一一对应（不变式：rq_in_queue[q] = 1 当且仅当主队列 + 停放队里恰好有 q 的一项）。
     //   置 1 只在入队；清 0 只在这一项离开两个队列的那一拍（出队派发 / 停放队丢弃 / 主队列队头丢弃）；
     //   停放 / 并回只是在两个队列之间搬，保持 1。状态变化（qsc）**不碰**在队位，也不碰队里的项：
@@ -1078,7 +1081,7 @@ module roce_req
     //   而且清位写在 if / else 的优先分支里，同拍别的 QP 的入队置位 / 出队清位整拍被丢
     //   （在队位 1 而队里没有它 = 这个 QP 再也入不了队）。
     //   QP 改状态后队里那一项照旧有效：回到 RTS 有活就照常派发；不在 RTS 就在主队列队头丢弃
-    //   （rq_mdrop，见下）或停放队队头丢弃（rq_drop），丢弃时清在队位，之后有活再正常入队。
+    //   （rq_mdrop，见下）或停放队队头丢弃（rq_drop），丢弃时清在队位，之后有活再入队（PW 兜底）。
     // 三个入队来源不再各扫一遍 32 项。
     //   原来 rq_hit_db / rq_hit_go 是 32 路循环「命中就记下标、后写覆盖」，而 sqd_hit_db / sqd_go
     //   本身是**单热**矢量（sqd_db_v && (sqd_db_qp == i) 与 sqd_go_q && (sqd_go_qp_q == i)），
@@ -1093,11 +1096,37 @@ module roce_req
                            qp_is_rts[qp_lidx] && !rq_in_queue[qp_lidx];
     wire [QP_LW-1:0]  rq_qp_wb = QP_LW'(qp_lidx);
 
-    // 排队写口仲裁（三个来源互斥——同拍都"成立"时只能有一个真正执行，其余推迟到下一拍重新评估，三个条件都是电平式的）。
-    //   优先级：停放 > 入队 > 并回。停放排第一是因为它让出主队列头，直接决定后面 QP 能不能入队。
-    //   主队列与停放队现在是两块存储（见 rq_mfifo / rq_pfifo 的说明），互斥仲裁原样保留，逐拍行为不变。
-    wire        rq_enq_raw    = !rq_full && (rq_db_ok || rq_wb_ok || rq_go_ok);
-    wire [QP_LW-1:0]  rq_enq_qp = rq_db_ok ? rq_qp_db : (rq_wb_ok ? rq_qp_wb : rq_qp_go);
+    // PW 唤醒补入队（rq_wk）：三级全寄存，动作拍只有 1 位选择与短比较。
+    //   拍 t−1  每 QP 一位 rq_wk_req_q ← RTS ∧ 有已取回未发的 WQE（rq_has_disp_v，与发送资格共用比较器）∧ 不在队
+    //           ∧ 状态机没在处理它（处理中的 QP 由自己的写回 P1 入队，它的 qp_tx_index 也还没写回）；
+    //   拍 t    最低位优先选一个（lowest_set，输入全是寄存器）→ 寄存成 rq_wk_qp_q / rq_wk_v_q；
+    //   拍 t+1  再核一遍：rq_wk_req_q 里它仍为 1（拍 t 的现状）、此刻在 RTS、不在队、没在被处理 → 入队。
+    //           「不在队」用当拍的 rq_in_queue：t 到 t+1 之间若别的源已把它入队，这里就不再入（不会重复）。
+    //   正常运行时（各源都入成了）rq_wk_req_q 恒 0、PW 不动作，入队顺序与只有 P0 / P1 / P2 时逐拍相同；
+    //   只在某个入队被漏掉、或队头丢弃之后它又有了活时才补。
+    //   优先级放在最前：补入队只被停放挡（停放连续发生的拍数不超过队里的项数）和主队列满挡，等待有上界；
+    //   同拍输掉的 P0 / P1 / P2 若真有活，下一轮由 PW 自己补上。
+    //   rq_wk_req_q 里多个 QP 同时为 1 时最低位优先：已入队的 QP 不会再申请，所以每个 QP 至多等 LANE_QPS 次补入队。
+    wire [LANE_QPS-1:0] rq_has_disp_v;       // 每 QP qp_fetch_done != qp_tx_index（赋值在 rq_sw_ok_v 处）
+    reg  [LANE_QPS-1:0] rq_wk_req_q;
+    reg                 rq_wk_v_q;
+    reg  [QP_LW-1:0]    rq_wk_qp_q;
+    wire [LANE_QPS-1:0] rq_proc_v = (state != REQ_IDLE) ? (LANE_QPS'(1) << qp_lidx) : LANE_QPS'(0);
+    wire [QP_LW:0]      rq_wk_cand = lowest_set(rq_wk_req_q);
+    always @(posedge clk) begin
+        rq_wk_req_q <= rst ? LANE_QPS'(0) : (qp_is_rts & rq_has_disp_v & ~rq_in_queue & ~rq_proc_v);
+        rq_wk_v_q   <= !rst && rq_wk_cand[QP_LW];
+        rq_wk_qp_q  <= rq_wk_cand[QP_LW-1:0];
+    end
+    wire        rq_wk_ok = rq_wk_v_q && rq_wk_req_q[rq_wk_qp_q] && qp_is_rts[rq_wk_qp_q] &&
+                           !rq_in_queue[rq_wk_qp_q] && !rq_proc_v[rq_wk_qp_q];
+
+    // 排队写口仲裁（各来源互斥——同拍都"成立"时只能有一个真正执行）。
+    //   优先级：停放 > 入队（PW > P0 > P1 > P2）> 并回。停放排第一是因为它让出主队列头，直接决定后面 QP 能不能入队；
+    //   并回是电平条件，输了下一拍再并。
+    //   主队列与停放队现在是两块存储（见 rq_mfifo / rq_pfifo 的说明），互斥仲裁原样保留。
+    wire        rq_enq_raw    = !rq_full && (rq_wk_ok || rq_db_ok || rq_wb_ok || rq_go_ok);
+    wire [QP_LW-1:0]  rq_enq_qp = rq_wk_ok ? rq_wk_qp_q : (rq_db_ok ? rq_qp_db : (rq_wb_ok ? rq_qp_wb : rq_qp_go));
     wire        rq_unpark_raw = !pk_empty && qp_is_rts[pk_head_qp] && !tx_pfc_blocked_q[pk_head_qp] && !rq_full;
 
     // 停放判据：队头**只差** PFC / 环回这一道闸。其余资格（WQE 未发完 / RTS / 不在 RNR 等待或出错 /
@@ -1109,11 +1138,14 @@ module roce_req
     //   qp_tx_index 各 16 位 → 16 位比较 → 与 → rq_park → 排队存储写使能，8 级）。rq_sw_ok_v 的 16 位比较与
     //   tx_eligible_q 的 D 端是同一个式子（tx_eligible_q 直接用它），不新增比较器。
     //   逐拍等价：rq_sw_ok_v[q] 是原「rq_head_sw_ok 以 rq_head_qp 为下标的各项」逐 QP 的展开，同为当拍组合值。
+    //   「有已取回、未发的 WQE」（qp_fetch_done != qp_tx_index）单独成一个位向量 rq_has_disp_v：发送资格与
+    //   唤醒补入队（rq_wk_req_q）两处共用这一组 16 位比较器，不另加比较。
     wire [LANE_QPS-1:0] rq_sw_ok_v;
     genvar rq_g;
     generate
         for (rq_g = 0; rq_g < LANE_QPS; rq_g = rq_g + 1) begin : gen_rq_sw_ok
-            assign rq_sw_ok_v[rq_g] = (qp_fetch_done[rq_g] != qp_tx_index[rq_g]) && !local_err_v[rq_g] &&
+            assign rq_has_disp_v[rq_g] = (qp_fetch_done[rq_g] != qp_tx_index[rq_g]);
+            assign rq_sw_ok_v[rq_g] = rq_has_disp_v[rq_g] && !local_err_v[rq_g] &&
                                       !rnr_wait_v[rq_g] && txwin_ok_q[rq_g] && tx_rate_ready_l[rq_g];
         end
     endgenerate
