@@ -1080,7 +1080,7 @@ module roce_req
     //   每次 qsc 都让主队列永久多一项，qsc 频繁时主队列塞满、入队停掉，派发全部退回轮询；
     //   而且清位写在 if / else 的优先分支里，同拍别的 QP 的入队置位 / 出队清位整拍被丢
     //   （在队位 1 而队里没有它 = 这个 QP 再也入不了队）。
-    //   QP 改状态后队里那一项照旧有效：回到 RTS 有活就照常派发；不在 RTS 就在主队列队头丢弃
+    //   QP 改状态后队里那一项照旧有效：回到 RTS 有活就照常派发；不在 RTS、或在 RTS 但没有活，就在主队列队头丢弃
     //   （rq_mdrop，见下）或停放队队头丢弃（rq_drop），丢弃时清在队位，之后有活再入队（PW 兜底）。
     // 三个入队来源不再各扫一遍 32 项。
     //   原来 rq_hit_db / rq_hit_go 是 32 路循环「命中就记下标、后写覆盖」，而 sqd_hit_db / sqd_go
@@ -1138,8 +1138,8 @@ module roce_req
     //   qp_tx_index 各 16 位 → 16 位比较 → 与 → rq_park → 排队存储写使能，8 级）。rq_sw_ok_v 的 16 位比较与
     //   tx_eligible_q 的 D 端是同一个式子（tx_eligible_q 直接用它），不新增比较器。
     //   逐拍等价：rq_sw_ok_v[q] 是原「rq_head_sw_ok 以 rq_head_qp 为下标的各项」逐 QP 的展开，同为当拍组合值。
-    //   「有已取回、未发的 WQE」（qp_fetch_done != qp_tx_index）单独成一个位向量 rq_has_disp_v：发送资格与
-    //   唤醒补入队（rq_wk_req_q）两处共用这一组 16 位比较器，不另加比较。
+    //   「有已取回、未发的 WQE」（qp_fetch_done != qp_tx_index）单独成一个位向量 rq_has_disp_v：发送资格、
+    //   空队头丢弃（rq_noact_q）、唤醒补入队（rq_wk_req_q）三处共用这一组 16 位比较器，不另加比较。
     wire [LANE_QPS-1:0] rq_sw_ok_v;
     genvar rq_g;
     generate
@@ -1163,19 +1163,35 @@ module roce_req
     //   停放期间 QP 被改状态 / 销毁：直接丢弃那一项并清在队位，否则在队位泄漏、QP 重建后永不入队。
     wire        pk_head_rts = qp_is_rts[pk_head_qp];
     wire        rq_drop    = !pk_empty && !pk_head_rts;
-    // 主队列队头不在 RTS 就丢弃（rq_mdrop）：QP 被置错 / 复位 / 销毁时它在主队列里的项走到队头，
-    //   原来没有资格又不出队，一直堵在队头（只能靠轮询派发），QP 不回来就一直堵。
+    // 主队列队头不在 RTS、或在 RTS 但没有活，就丢弃（rq_mdrop）。
+    //   不在 RTS：QP 被置错 / 复位 / 销毁时它在主队列里的项走到队头。
+    //   没有活（空队头）：在 RTS，但已 post 的 WQE 全发完了。这一项入队时是有活的，之后活被别的路径发完——
+    //     队头没资格时轮询会派发队里任何有资格的 QP，它的项却还留在队里；QP 改过状态（复位后又回到 RTS）时
+    //     上一代留下的项也是这样。
+    //   两种队头原来都没有资格又不出队，一直堵在队头，派发全部退回轮询，直到这个 QP 回来 / 来新活，可以是任意长。
+    //   丢掉之后它再有活：门铃 P0 照常入队；漏掉的由唤醒补入队 PW 补上（rq_wk，见入队来源）。
+    //   「没有活」= 没有已取回未发的 WQE（qp_fetch_done == qp_tx_index）且没有未取的（qp_fetch_issued == qp_sq_producer），
+    //     每 QP 寄存成 rq_noact_q（两个比较都与已有逻辑共用：发送资格的 rq_has_disp_v、取指资格的 issued != producer）。
+    //     只有未取回 WQE 的队头（门铃入队、取指还在路上）不丢：取指完成就有资格，它在队头等的是取指往返。
     //   判据分两级寄存，动作那一拍只剩「寄存的决定 + 主状态机不在 IDLE + 本 lane 没有状态变化」：
     //     拍 t−1  rq_mh_* 寄存队头号 / 头指针 / 非空；
     //     拍 t    头指针没动（rq_rp == rq_mh_rp_q，同一项：项只写在 rq_wp，非空时 rq_wp ≠ rq_rp，队头那格不会被改写）、
-    //             队头 QP 不在 RTS（本拍 qp_is_rts）、主状态机不在 IDLE（本拍不会出队 / 停放）、本拍没在丢 → 寄存成 rq_mdrop_q；
+    //             队头 QP 不在 RTS（本拍 qp_is_rts）或没有活（rq_noact_q，拍 t−1 的现状）、主状态机不在 IDLE
+    //             （本拍不会出队 / 停放）、本拍没在丢 → 寄存成 rq_mdrop_q；
     //     拍 t+1  rq_mdrop_q 且主状态机仍不在 IDLE → 丢（头指针 +1、清 rq_mh_qp_q 的在队位）。
     //   t 拍不在 IDLE 保证 t→t+1 头指针不动，所以 t+1 的队头仍是 rq_mh_qp_q 那一项。
     //   出队（rq_deq）与停放（rq_park）只在 IDLE 发生，动作拍要求不在 IDLE，三者互斥，头指针每拍至多前进一格。
     //   本 lane 本拍或上一拍有状态变化（qsc）就推迟：QP 回到 RTS 只能经 qsc，不会把刚回 RTS 的 QP 丢掉。
-    //   IDLE 期间不丢没关系：队头没资格时 IDLE 要么在轮询派发（下一拍就离开 IDLE），要么本 lane 没有能发的 QP。
+    //   判定（拍 t−1 的现状）到动作（拍 t+1）之间这个 QP 来了活（取指完成）也不会丢唤醒：丢掉后它有活、不在队，PW 几拍内补入队。
+    //   IDLE 期间不丢：队头没资格时 IDLE 要么在轮询派发（下一拍就离开 IDLE，派发的处理期间队头被丢掉），
+    //     要么本 lane 没有能发的 QP（这时堵着也没有损失）。所以一个没活的队头至多让一次派发走轮询。
     //   时序：动作拍 rq_mdrop 是两个寄存器与两个短比较的与（2 级），进头指针使能 / 在队位清位时比 rq_deq / rq_park 早到；
-    //   不经过 MLAB 读口与 rq_sw_ok_v / rq_park_ok_v。
+    //   不经过 MLAB 读口与 rq_sw_ok_v / rq_park_ok_v。新加的「没有活」在拍 t 的 D 端：队头号（寄存器）选 1 位寄存的
+    //   rq_noact_q，与已有的 qp_is_rts 选位并行，再多一级或；16 位比较在 rq_noact_q 之前，不进这条路径。
+    reg  [LANE_QPS-1:0] rq_noact_q;
+    always @(posedge clk)
+        for (int lq = 0; lq < LANE_QPS; lq++)
+            rq_noact_q[lq] <= !rq_has_disp_v[lq] && (qp_fetch_issued[lq] == qp_sq_producer[lq]);
     reg  [RQ_PTR_W-1:0] rq_mh_rp_q;
     reg  [QP_LW-1:0]    rq_mh_qp_q;
     reg                 rq_mh_v_q;
@@ -1188,7 +1204,8 @@ module roce_req
         rq_mh_qp_q <= rq_head_qp;
         rq_mh_v_q  <= !rst && !rq_empty;
         rq_qsc_d   <= !rst && rq_qsc_v;
-        rq_mdrop_q <= !rst && rq_mh_v_q && (rq_mh_rp_q == rq_rp) && !qp_is_rts[rq_mh_qp_q] &&
+        rq_mdrop_q <= !rst && rq_mh_v_q && (rq_mh_rp_q == rq_rp) &&
+                      (!qp_is_rts[rq_mh_qp_q] || rq_noact_q[rq_mh_qp_q]) &&
                       (state != REQ_IDLE) && !rq_mdrop;
     end
 
@@ -1217,7 +1234,7 @@ module roce_req
             // 停放队头指针：并回 / 因状态离开 RTS 丢弃
             if (rq_unpark || rq_drop)
                 pk_rp <= pk_rp + 1'b1;
-            // 主队列头指针：真出队（派发）、在 PFC 期间让出队头、或队头不在 RTS 丢弃（三者互斥，见 rq_mdrop）
+            // 主队列头指针：真出队（派发）、在 PFC 期间让出队头、或队头不在 RTS / 没有活时丢弃（三者互斥，见 rq_mdrop）
             if (rq_deq || rq_park || rq_mdrop)
                 rq_rp <= rq_rp + 1'b1;
             // 在队位：入队置 1；出队派发 / 停放队丢弃 / 主队列队头丢弃清 0（停放期间保持 1，所以不会被重复入队）。
@@ -1367,9 +1384,10 @@ module roce_req
     // reason 0=门铃/ACK退休/sqd事件  1=停放队（XOFF 期间被挡下的项）
     // rq_in_queue：在队位图（防重复入队）
     // 出队前检查 tx_candidates[rq_head_qp]：rq 只是优先顺序，不放宽资格检查。
-    // 若队头 QP 还没资格（fetch_done==tx_index / PFC 挡住 / 窗口 / 速率），队头留在队里，
+    // 若队头 QP 还没资格（取指未完成 / PFC 挡住 / 窗口 / 速率），队头留在队里，
     //   这一拍 fallback 用 rr_pick；只差 PFC / 环回这一道闸的搬进停放队；
-    //   QP 不在 RTS（被置错 / 复位 / 销毁）的在队头丢弃（rq_mdrop），在队位随之清掉。
+    //   QP 不在 RTS（被置错 / 复位 / 销毁）、或在 RTS 但没有活（WQE 全发完）的在队头丢弃（rq_mdrop），
+    //   在队位随之清掉；之后它再有活由入队来源（含唤醒补入队 PW）重新入队。
     //
     // PFC / 环回准入停放：rq_mfifo 是主就绪队列，rq_pfifo 是停放 FIFO。
     //   指针 rq_wp / rq_rp / pk_wp / pk_rp 都是 RQ_PTR_W 位（2 的幂取模）。
@@ -2344,6 +2362,7 @@ module roce_req
                     //   rq 只改变选取顺序、不放宽资格（取指未完成 / PFC / RNR 等待时队头挂起，
                     //   其它 QP 仍由 tx_any 兜底，不会头阻塞发送）。rq 空或队头未就绪时退化用原
                     //   rr_pick 路径（行为等价）。出队只在真从队头派发的那拍推进。
+                    //   没有活的队头不会一直挂着：本次派发离开 IDLE 后由 rq_mdrop 在队头丢掉。
                     if (rq_head_eligible) begin
                         qp_lidx                 <= rq_head_qp;
                         // rq_rp / rq_in_queue 由入队 always 块统一驱动（rq_deq wire），见下。
