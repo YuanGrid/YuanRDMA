@@ -154,8 +154,12 @@ module roce_tx
     wire      fifo_job_valid;
     wire      fifo_job_ready;
     tx_job_t  fifo_job;
+    // 写侧 ready 寄存（S_READY_REG，同 u_r_fifo）：原来 s_axis_tready 由 rd_ptr_gray_sync2 组合算出 full，
+    //   再与 issue_take 相与成写使能，经 M20K 写口进 RAM 写使能寄存器。寄存后 full 判定只到
+    //   s_ready_reg，写使能只吃寄存器。
     axis_async_fifo #(
-        .DEPTH(INFLIGHT_DEPTH), .DATA_WIDTH($bits(tx_job_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0)
+        .DEPTH(INFLIGHT_DEPTH), .DATA_WIDTH($bits(tx_job_t)), .KEEP_ENABLE(0), .LAST_ENABLE(0), .USER_ENABLE(0),
+        .S_READY_REG(1)
     ) u_inflight (
         // 复位用 rst_inflight（= rst 的同拍副本）：rst_tx → u_inflight rd_ptr_gray_sync2（同步复位）余量很小，
         //   且随布局波动。rst_tx 扇出整个 roce_tx，寄存器离 u_inflight 远；副本只扇出到本 FIFO。两侧时钟相同，复位也同一根。

@@ -235,7 +235,7 @@ module roce_csr
             dbg_drop_type_cfg <= 3'd0;
             dbg_drop_rate_cfg <= 16'd0;
             local_mac   <= 48'd0;
-            local_ip    <= 32'd0;
+            local_ip_cfg <= 32'd0;
             dma_test_length      <= 13'd64;
             dma_test_repeat   <= 32'd1;
         end else if (register_write) begin
@@ -250,7 +250,7 @@ module roce_csr
                 REG_DBG_RX_DROP: begin dbg_drop_type_cfg <= register_write_value[2:0]; dbg_drop_rate_cfg <= register_write_value[31:16]; end
                 REG_MAC_LO:    local_mac[31:0]  <= register_write_value;
                 REG_MAC_HI:    local_mac[47:32] <= register_write_value[15:0];
-                REG_IPV4:      local_ip         <= register_write_value;
+                REG_IPV4:      local_ip_cfg     <= register_write_value;
                 REG_CMD:       if (!command_busy) begin
                                    table_request <= 1'b1;
                                    table_write_enable  <= register_write_value[31];
@@ -373,6 +373,9 @@ module roce_csr
     //   使用方都按准静态配置用（rx_front / loopback / rx_pkt_rcv 两级同步过 mac 域，CNP_PCP 在 core 域组 CNP 头），多一拍不可见。
     //   读回仍读存储位，写后读与改前逐拍相同
     //   （test/sim/csr_gid_pipe）。
+    // local_ip 同样拆成存储位 + 对外无条件寄存副本（同 gid_ip）：写口只写 local_ip_cfg（扇出只有副本那一项），
+    //   对外端口每拍无条件寄存；读回读 local_ip_cfg，写后读与改前逐拍相同。
+    reg  [31:0]     local_ip_cfg;
     reg             vlan_rx_en_cfg, vlan_vid_strict_cfg, vlan_trust_pcp_cfg;
     reg  [2:0]      vlan_cnp_pcp_cfg;
     reg  [GID_NUM*32-1:0] gid_ip_cfg;
@@ -407,6 +410,7 @@ module roce_csr
         end
     end
     always @(posedge clk) begin
+        local_ip        <= local_ip_cfg;
         vlan_rx_en      <= vlan_rx_en_cfg;
         vlan_vid_strict <= vlan_vid_strict_cfg;
         vlan_trust_pcp  <= vlan_trust_pcp_cfg;
@@ -455,7 +459,7 @@ module roce_csr
                 REG_DBG_RX_DROP: register_read_value <= {dbg_drop_rate_cfg, 13'd0, dbg_drop_type_cfg};
                 REG_MAC_LO:     register_read_value <= local_mac[31:0];
                 REG_MAC_HI:     register_read_value <= {16'd0, local_mac[47:32]};
-                REG_IPV4:       register_read_value <= local_ip;
+                REG_IPV4:       register_read_value <= local_ip_cfg;
                 REG_CMD_STATUS: register_read_value <= {30'd0, command_error, command_busy};
                 REG_DT_SRC_LO:  register_read_value <= dma_test_source[31:0];
                 REG_DT_SRC_HI:  register_read_value <= dma_test_source[63:32];
