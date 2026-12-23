@@ -19,7 +19,7 @@
 // 中途重发的重复 READ：重复 READ 的 PSN 落在原 READ 中间（请求方从缺口 PSN 起部分重发）时，回包首包是 MIDDLE
 //   （只剩一包时 LAST），起点重发照旧 FIRST / ONLY。CX7 与 Linux rxe 作应答方都这样回；请求方在期望 PSN 上等的是
 //   MIDDLE / LAST，收到 FIRST 按意外 opcode 报 Bad response、QP 进 Error。AETH MSN 用 QP 当前 MSN（与 CX7 相同，
-//   不回原 READ 的 MSN——那会比已经发出过的 MSN 小）。是不是中途靠每 QP 最近 16 条 READ 的历史判，见「READ 历史」一段与 MAIN_DUP_RD。
+//   不回原 READ 的 MSN——那会比已经发出过的 MSN 小）。是不是中途靠每 QP 最近 8 条 READ 的历史判，见「READ 历史」一段与 MAIN_DUP_RD。
 `default_nettype none
 `timescale 1ns/1ps
 module roce_resp
@@ -224,8 +224,8 @@ module roce_resp
     // 留在寄存器里的：rq_producer / rq_consumer（预取器每拍按当前 QP 变址读）、message_active
     // （qsc 只在状态 ≤ INIT 时清，条件写不适合整字重写）、rd_gen（输出状态机按条目变址读）、
     // 预取环自己的 idx / gen / hold。合计约 42 位/QP，1024 QP 时约 4.3 万触发器（4 lane）。
-    localparam int RDH_N  = 16;
-    localparam int RDH_AW = 4;                   // $clog2(RDH_N)
+    localparam int RDH_N  = 8;
+    localparam int RDH_AW = 3;                   // $clog2(RDH_N)
     localparam int RDH_W  = 48;                  // {psn[23:0], npk[23:0]}
     localparam int RD_GEN_W = 8;
     typedef struct packed {
@@ -333,10 +333,11 @@ module roce_resp
     reg  [QP_LW-1:0] out_rd_qp_q;
     reg  [23:0]      out_rd_psn_q;
     // ---- READ 历史（判重复 READ 是不是中途重发）
-    // 每 QP 记最近 RDH_N（16）条受理的新 READ：{起始 PSN, 包数}，环形写（qp_rdh_wp），qp_rdh_cnt = 有效条数（饱和 16）。
-    // 16 够用：本端 max_dest_rd_atomic ≤ 16（驱动 clamp），请求方在途 READ 不超过它；会被重发的 READ 都还在途，
-    //   而在途的就是应答方最近受理的那几条（READ 完成按序）。查不到（历史被冲掉 / 请求不合法）就按起点重发回 FIRST（改前行为）。
-    // 存在 M20K（lane 内 32 QP × 16 = 512 项 × 48 位，2 块）：每个新 READ 写一项（MAIN_FINISH），重复 READ 在 MAIN_DUP_RD 里逐项扫。
+    // 每 QP 记最近 RDH_N（8）条受理的新 READ：{起始 PSN, 包数}，环形写（qp_rdh_wp），qp_rdh_cnt = 有效条数（饱和 8）。
+    // 8 够用：本端 max_dest_rd_atomic ≤ 8（驱动 clamp，与 RDH_N 同源，改一处必须改另一处），请求方在途 READ 不超过它；
+    //   会被重发的 READ 都还在途，而在途的就是应答方最近受理的那几条（READ 完成按序）。查不到（历史被冲掉 / 请求不合法）
+    //   就按起点重发回 FIRST（改前行为）。
+    // 存在 M20K（lane 内 32 QP × 8 = 256 项 × 48 位，1 块）：每个新 READ 写一项（MAIN_FINISH），重复 READ 在 MAIN_DUP_RD 里逐项扫。
     // qp_rdh_wp / qp_rdh_cnt 本身在 ACK 组 RAM 里（随包尾整字写回；qsc 时整体清 0，历史作废）。
     // DUP_RD_MID = 0 时不写不读，综合掉。
     // 置错事件（有效 + 全局下标）。原来是 QP_NUM 位 one-hot，每拍清零、只在一处按 qp_index 置一位，
@@ -1337,7 +1338,7 @@ module roce_resp
     //   给地址（rdh_k） → [0] rdh_rd_q → [1] rdh_rd_q2 = 该项 → [2] rdh_dp = 重复请求 PSN − 起始 PSN（24 位减，模 2^24）
     //   → [3] rdh_cov = rdh_dp < 包数（24 位比较）、rdh_mid_c = rdh_dp ≠ 0 → 命中则记 rdh_mid、去 MAIN_ACK。
     //   每级至多一条进位链，起点都是寄存器；main_state 只多吃 rdh_v / rdh_cov / (rdh_k == rdh_cnt) 几个寄存器输入。
-    //   最多 16 项 + 5 拍；没命中（历史里没有覆盖这个 PSN 的 READ）首包回 FIRST（与改前相同）。
+    //   最多 8 项 + 5 拍；没命中（历史里没有覆盖这个 PSN 的 READ）首包回 FIRST（与改前相同）。
     (* ramstyle = "no_rw_check,m20k" *) reg [RDH_W-1:0] rdh_ram [LANE_QPS*RDH_N];
     reg                     rdh_we_q;
     reg  [QP_LW+RDH_AW-1:0] rdh_waddr_q;

@@ -265,8 +265,8 @@ struct ynrdma_qpc {
 			     * [23:16]tos(DSCP<<2|ECN) [31:24]ttl */
 	__u32 sq_base_lo, sq_base_hi; /* SQ 环 DMA 地址，物理连续 */
 	__u32 rq_base_lo, rq_base_hi; /* RQ 环 DMA 地址，物理连续 */
-	__u32 dw12;         /* [3:0]log2 sq_depth [7:4]log2 rq_depth [11:8]max_rd_atomic(对端)
-			     * [15:12]max_dest_rd_atomic(本端) [31:16]pd */
+	__u32 dw12;         /* [3:0]log2 sq_depth [7:4]log2 rq_depth [11:8]max_rd_atomic(请求方，1..16)
+			     * [15:12]max_dest_rd_atomic(应答方，1..8 = roce_resp RDH_N) [31:16]pd */
 	__u32 dw13;         /* [0]sq_dbr_en（YNRDMA_QPC_SQ_DBR_EN，SQ doorbell record，见下方）[31:1]保留写 0 */
 	__u32 dw14;         /* VLAN / 源 GID（YNRDMA_CAPS2_VLAN）：[3:0]sgid_index [6:4]eth_prio [7]vlan_en [19:8]vid
 			     * [31:20]保留写 0。0 = 不带 tag（旧驱动行为，发方向优先级取 TOS[7:5]）。见下方 YNRDMA_QPC_DW14_* */

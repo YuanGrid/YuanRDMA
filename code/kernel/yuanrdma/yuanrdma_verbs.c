@@ -157,9 +157,9 @@ static int yuanrdma_query_device(struct ib_device *ibdev, struct ib_device_attr 
 	attributes->max_cqe = YUANRDMA_MAX_CQ_DEPTH - 1;
 	attributes->max_mr = YNRDMA_MAX_MR;
 	attributes->max_pd = 65535;
-	attributes->max_qp_rd_atom = 16;	/* 请求方最多 16 个在途 READ（QPC max_rd 4 bit） */
-	attributes->max_qp_init_rd_atom = 16;
-	attributes->max_res_rd_atom = 16 * dev->max_qp;
+	attributes->max_qp_rd_atom = 8;		/* 应答方最多 8 个在途 READ（roce_resp RDH_N = 8） */
+	attributes->max_qp_init_rd_atom = 16;	/* 请求方最多 16 个在途 READ（QPC max_rd 4 bit） */
+	attributes->max_res_rd_atom = 8 * dev->max_qp;
 	attributes->atomic_cap = IB_ATOMIC_NONE;
 	attributes->local_ca_ack_delay = 16;
 	attributes->max_pkeys = 1;
@@ -1127,9 +1127,11 @@ static int yuanrdma_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int m
 	if (mask & IB_QP_MAX_QP_RD_ATOMIC)
 		context->dw12 = (context->dw12 & ~(0xfu << 8)) |
 				((clamp_t(u32, attr->max_rd_atomic, 1, 16) - 1) << 8);
+	/* 应答方 RDH 历史只有 8 条（roce_resp RDH_N = 8），max_dest 上限必须与它同源；
+	 * 请求方在途数（max_rd_atomic）不受此限，仍是 16。 */
 	if (mask & IB_QP_MAX_DEST_RD_ATOMIC)
 		context->dw12 = (context->dw12 & ~(0xfu << 12)) |
-				((clamp_t(u32, attr->max_dest_rd_atomic, 1, 16) - 1) << 12);
+				((clamp_t(u32, attr->max_dest_rd_atomic, 1, 8) - 1) << 12);
 	context->dw0 = (context->dw0 & ~7u) | yuanrdma_state_code(new_state);
 
 	if (yuanrdma_write_table(dev, YNRDMA_CMD_TBL_QPC, qp->qp_index, context, sizeof(*context)))
@@ -1150,7 +1152,7 @@ static int yuanrdma_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int m
 	if (mask & IB_QP_MAX_QP_RD_ATOMIC)
 		qp->attributes.max_rd_atomic = attr->max_rd_atomic;
 	if (mask & IB_QP_MAX_DEST_RD_ATOMIC)
-		qp->attributes.max_dest_rd_atomic = attr->max_dest_rd_atomic;
+		qp->attributes.max_dest_rd_atomic = clamp_t(u32, attr->max_dest_rd_atomic, 1, 8);
 	/* 进 ERR：IB 规定未完成的 WQE 要以 FLUSH_ERR 完成。硬件不写冲刷 CQE，由 provider 在
 	 * poll_cq 里补（qp->error，provider 在下发本命令前已置位）；这里负责「叫醒」——
 	 * 已 arm 的 send/recv CQ 立即投递一次事件，否则阻塞在 ibv_get_cq_event 的线程
