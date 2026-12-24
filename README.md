@@ -25,7 +25,7 @@ English | [简体中文](README.zh.md)
 
 YuanRDMA is the FPGA-based 400G RoCEv2 RDMA SmartNIC from [YuanGrid](http://www.yuangrid.com), shipped as the **YuanNIC** product line. The RDMA transport engine is native to the FPGA, and the card presents itself to the host as a standard Ethernet NIC plus a standard RDMA device: ordinary Ethernet on the wire, standard `libibverbs` / `rdma-core` provider on the RDMA side, unmodified upstream perftest, and bidirectional interoperability with NVIDIA ConnectX-7 NICs on the same network.
 
-**In one line:** one QP transmits at 353 Gb/s (88.3% of 400GbE line rate) and RDMA write latency is 2.65–2.72 µs, measured against a ConnectX-7 on a direct 400GbE link. Firmware `R26.12.04-B0145`, upstream perftest, MTU 1024 — the conditions and the full table are in [section 6](#6-performance). Nothing here needs a patch to perftest, rdma-core or NCCL.
+**In one line:** one QP transmits at 353 Gb/s (88.3% of 400GbE line rate) and RDMA write latency is 2.67–2.70 µs, measured against a ConnectX-7 on a direct 400GbE link. Firmware `R26.12.06-B0171`, upstream perftest, MTU 1024 — the conditions and the full table are in [section 6](#6-performance). Nothing here needs a patch to perftest, rdma-core or NCCL.
 
 The software stack follows the standard kernel path: `yuannic.ko` registers the ports as Ethernet devices and `yuanrdma.ko` plugs into `ib_core`, so applications reach verbs through rdma-core. Ethernet traffic and RDMA share one card, and the RoCE data plane runs on the card without passing through the host protocol stack.
 
@@ -185,7 +185,7 @@ Queues, tables and memory translation are consolidated below; the figures follow
 
 ## 6 Performance
 
-Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.04-B0145-20261205-1X400G`.
+Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), both hosts Intel Xeon servers, 400GbE direct link, IB MTU 1024, upstream perftest. Bandwidth cases use 1 MiB messages, 30 s each; latency cases use 2 B messages, 5000 iterations each, and the tables list perftest's typical (median) values. Figures from image `R26.12.06-B0171-20261223-1X400G`.
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
@@ -193,9 +193,9 @@ Setup: YuanNIC-NH400-C (PCIe Gen5 x16), peer NVIDIA ConnectX-7 (PCIe Gen5 x16), 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
 <tr><td style="width:26%"><code>ib_write_bw</code> (1 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%">264.3 Gb/s (66.1%)</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">206.7 Gb/s (51.7%)</td><td style="width:37%">85.9 Gb/s (21.5%)</td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code> (1 QP)</td><td style="width:37%">206.8 Gb/s (51.7%)</td><td style="width:37%">85.9 Gb/s (21.5%)</td></tr>
 <tr><td style="width:26%"><code>ib_send_bw</code> (1 QP)</td><td style="width:37%"><strong>353.0 Gb/s (88.3%)</strong></td><td style="width:37%">264.0 Gb/s (66.0%)</td></tr>
-<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td></tr>
+<tr><td style="width:26%"><code>ib_write_bw</code> (4 QP)</td><td style="width:37%"><strong>353.1 Gb/s (88.3%)</strong></td><td style="width:37%"><strong>370.1 Gb/s (92.5%)</strong></td></tr>
 <tr><td style="width:26%"><code>ib_read_bw</code> (4 QP)</td><td style="width:37%"><strong>370.3 Gb/s (92.6%)</strong></td><td style="width:37%"><strong>327.7 Gb/s (81.9%)</strong></td></tr>
 </table>
 
@@ -211,15 +211,15 @@ Latency (2 B messages, one-way, typical / p99):
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">Case</th><th style="width:37%">YuanNIC as client</th><th style="width:37%">YuanNIC as server</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.79 µs</strong></td><td style="width:37%"><strong>2.65 / 2.78 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.14 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 2.99 µs</td><td style="width:37%">2.86 / 2.95 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.67 / 2.88 µs</strong></td><td style="width:37%"><strong>2.70 / 2.89 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.51 / 4.75 µs</td><td style="width:37%">3.07 / 3.28 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 3.09 µs</td><td style="width:37%">2.91 / 3.06 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-Write latency is 2.65–2.72 µs on both ends and send latency 2.86–2.90 µs; read latency is 4.41 µs as client and 3.01 µs as server. p99 runs about 0.1 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
+Write latency is 2.67–2.70 µs on both ends and send latency 2.90–2.91 µs; read latency is 4.51 µs as client and 3.07 µs as server. p99 runs about 0.2 µs above typical. Latency is sensitive to the host CPU's power state: the tables were measured on idle hosts, and when other cores on the host are busy and the CPU stays out of deep power-saving states, typical drops by about 0.3–0.7 µs. Each figure is the median of 4 runs; compare regressions across versions by the typical of repeated runs under the same host conditions.
 
 ## 7 Supported Hardware
 
@@ -311,7 +311,7 @@ The board resource and pinout manuals (Chinese) are [YuanNIC-400G-A](docs/manual
 - **Performance**
   - [x] One QP transmits at 353 Gb/s (88% of line rate), on par with 4 QPs; the transmit direction is capped by port bandwidth
   - [x] Receive with 4 QPs reaches the port ceiling: 370 Gb/s `ib_write_bw` with YuanNIC as server, 370 Gb/s `ib_read_bw` with YuanNIC as client
-  - [x] Latency (typical): write 2.65–2.72 µs, send 2.86–2.90 µs
+  - [x] Latency (typical): write 2.67–2.70 µs, send 2.90–2.91 µs
   - [x] RoCE engine at 250 MHz with timing fully closed
   - [ ] Faster single-QP RDMA Read (about 207 Gb/s as client, about 86 Gb/s as server) and single-QP receive (about 264 Gb/s)
 - **perftest**
@@ -363,7 +363,7 @@ Published rather than buried — these are the things we know are not right yet.
 
 | Issue | Current behaviour | Where it stands |
 | --- | --- | --- |
-| Single-QP RDMA Read | 206.7 Gb/s as client, 85.9 Gb/s as server (51.7% / 21.5% of line rate). At 4 QPs, read reaches 370.3 (client) / 327.7 (server). | The weakest single-QP path. Read is request-gated at the responder; the batching and pipelining work is on the roadmap. Multi-QP workloads are unaffected. |
+| Single-QP RDMA Read | 206.8 Gb/s as client, 85.9 Gb/s as server (51.7% / 21.5% of line rate). At 4 QPs, read reaches 370.3 (client) / 327.7 (server). | The weakest single-QP path. Read is request-gated at the responder; the batching and pipelining work is on the roadmap. Multi-QP workloads are unaffected. |
 | Single-QP receive | About 264 Gb/s (66% of line rate) with one QP, versus 370.3 Gb/s at 4 QPs. | Receive scaling is per-QP, so it is a batching limit rather than a port limit. |
 | On-card loopback RDMA Read with concurrent wire traffic | Loopback READ on its own is lossless, but when it runs alongside wire traffic the loopback FIFO can overflow and frames are dropped, recovered by retransmission. | Known limit; the credit scheme currently applies per chunk at the responder only. |
 | Multi-node NCCL | Validated on two nodes only. Six collective types pass data checks. | Not yet validated at cluster scale. We are actively looking for multi-node test partners — this is the main reason we loan evaluation cards. |

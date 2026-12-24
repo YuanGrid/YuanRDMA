@@ -31,7 +31,7 @@ YuanRDMA 是[垣易科技](http://www.yuangrid.com)（[YuanGrid](http://www.yuan
 
 主机侧同时支持 **X86_64** 与 **ARM_64** 两种架构，从 RTL、固件构建、内核驱动、用户态 provider 到上板测试工具链，构成一套完整的软硬件栈。
 
-**一句话看数据：**单 QP 发送 353 Gb/s（400GbE 线速的 88.3%），写时延 2.65–2.72 µs，测试对象为直连 400GbE 的 ConnectX-7，固件 `R26.12.04-B0145`，原版 perftest，MTU 1024——测试条件与完整表格见[第 6 节](#6-性能)。perftest、rdma-core、NCCL 均不需任何补丁。
+**一句话看数据：**单 QP 发送 353 Gb/s（400GbE 线速的 88.3%），写时延 2.67–2.70 µs，测试对象为直连 400GbE 的 ConnectX-7，固件 `R26.12.06-B0171`，原版 perftest，MTU 1024——测试条件与完整表格见[第 6 节](#6-性能)。perftest、rdma-core、NCCL 均不需任何补丁。
 
 > 本仓库是 YuanNIC 的开源工程，以 Apache-2.0 协议开放 RTL、驱动与工具源码。
 
@@ -185,7 +185,7 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 
 ## 6 性能
 
-测试条件：YuanNIC-NH400-C（PCIe Gen5 x16），对端 NVIDIA ConnectX-7（PCIe Gen5 x16），两端主机均为 Intel Xeon 服务器，400GbE 直连，IB MTU 1024，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.04-B0145-20261205-1X400G`。
+测试条件：YuanNIC-NH400-C（PCIe Gen5 x16），对端 NVIDIA ConnectX-7（PCIe Gen5 x16），两端主机均为 Intel Xeon 服务器，400GbE 直连，IB MTU 1024，原版 perftest。带宽用例消息 1 MiB、每项 30 s；延迟用例消息 2 B、每项 5000 次，表中取 perftest 的典型值（typical，中位）。数据取自镜像 `R26.12.06-B0171-20261223-1X400G`。
 
 <table width="100%" style="width:100%;border:0;border-collapse:collapse">
 <tr><td style="border:0;padding:0">
@@ -193,7 +193,7 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
 <tr><td style="width:26%"><code>ib_write_bw</code>（1 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%">264.3 Gb/s（66.1%）</td></tr>
-<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">206.7 Gb/s（51.7%）</td><td style="width:37%">85.9 Gb/s（21.5%）</td></tr>
+<tr><td style="width:26%"><code>ib_read_bw</code>（1 QP）</td><td style="width:37%">206.8 Gb/s（51.7%）</td><td style="width:37%">85.9 Gb/s（21.5%）</td></tr>
 <tr><td style="width:26%"><code>ib_send_bw</code>（1 QP）</td><td style="width:37%"><strong>353.0 Gb/s（88.3%）</strong></td><td style="width:37%">264.0 Gb/s（66.0%）</td></tr>
 <tr><td style="width:26%"><code>ib_write_bw</code>（4 QP）</td><td style="width:37%"><strong>353.1 Gb/s（88.3%）</strong></td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td></tr>
 <tr><td style="width:26%"><code>ib_read_bw</code>（4 QP）</td><td style="width:37%"><strong>370.3 Gb/s（92.6%）</strong></td><td style="width:37%"><strong>327.7 Gb/s（81.9%）</strong></td></tr>
@@ -211,15 +211,15 @@ YuanRDMA 以开源方式推进，也希望以共建方式生长。科研院所�
 
 <table width="100%" style="width:100%">
 <tr><th style="width:26%">用例</th><th style="width:37%">YuanNIC 作客户端</th><th style="width:37%">YuanNIC 作服务端</th></tr>
-<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.72 / 2.79 µs</strong></td><td style="width:37%"><strong>2.65 / 2.78 µs</strong></td></tr>
-<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.41 / 4.51 µs</td><td style="width:37%">3.01 / 3.14 µs</td></tr>
-<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 2.99 µs</td><td style="width:37%">2.86 / 2.95 µs</td></tr>
+<tr><td style="width:26%"><code>ib_write_lat</code></td><td style="width:37%"><strong>2.67 / 2.88 µs</strong></td><td style="width:37%"><strong>2.70 / 2.89 µs</strong></td></tr>
+<tr><td style="width:26%"><code>ib_read_lat</code></td><td style="width:37%">4.51 / 4.75 µs</td><td style="width:37%">3.07 / 3.28 µs</td></tr>
+<tr><td style="width:26%"><code>ib_send_lat</code></td><td style="width:37%">2.90 / 3.09 µs</td><td style="width:37%">2.91 / 3.06 µs</td></tr>
 </table>
 
 </td></tr>
 </table>
 
-写时延两端约 2.65–2.72 µs，发送时延约 2.86–2.90 µs；读时延客户端 4.41 µs、服务端 3.01 µs。p99 比 typical 高约 0.1 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
+写时延两端约 2.67–2.70 µs，发送时延约 2.90–2.91 µs；读时延客户端 4.51 µs、服务端 3.07 µs。p99 比 typical 高约 0.2 µs。时延对主机 CPU 的电源状态敏感：表中数据在空闲主机上测得，主机其它核有负载、CPU 不进入深度节能状态时，typical 会低约 0.3–0.7 µs。表中每项取 4 次测量的中位数，评估跨版本回归时应在相同主机状态下比较多次测量的 typical。
 
 ## 7 支持的硬件
 
@@ -310,7 +310,7 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
 - **性能**
   - [x] 单 QP 发送 353 Gb/s（线速 88%），与 4 QP 持平，发送方向由端口带宽封顶
   - [x] 4 QP 接收到端口上限：YuanNIC 作服务端 `ib_write_bw` 370 Gb/s、作客户端 `ib_read_bw` 370 Gb/s
-  - [x] 时延（typical）：写 2.65–2.72 µs，发送 2.86–2.90 µs
+  - [x] 时延（typical）：写 2.67–2.70 µs，发送 2.90–2.91 µs
   - [x] RoCE 引擎 250 MHz，时序全部收敛
   - [ ] 单 QP RDMA Read（作客户端约 207 Gb/s、作服务端约 86 Gb/s）与单 QP 接收（约 264 Gb/s）提速
 - **perftest 测试**
@@ -362,7 +362,7 @@ JTAG 烧写、在线升级、MAC 与 SN 写入，以及 perftest 基线测试（
 
 | 问题 | 现状 | 进展 |
 | --- | --- | --- |
-| 单 QP 的 RDMA Read | 作客户端 206.7 Gb/s、作服务端 85.9 Gb/s（线速的 51.7% / 21.5%）；4 QP 时读达 370.3（客户端）/ 327.7（服务端）Gb/s | 单 QP 路径的短板。读在应答方按请求门控，批量与流水化在路线图上；多 QP 场景不受影响 |
+| 单 QP 的 RDMA Read | 作客户端 206.8 Gb/s、作服务端 85.9 Gb/s（线速的 51.7% / 21.5%）；4 QP 时读达 370.3（客户端）/ 327.7（服务端）Gb/s | 单 QP 路径的短板。读在应答方按请求门控，批量与流水化在路线图上；多 QP 场景不受影响 |
 | 单 QP 接收 | 单 QP 约 264 Gb/s（线速 66%），4 QP 达 370.3 Gb/s | 接收能力随 QP 数扩展，属批量限制而非端口限制 |
 | 同卡环回 Read 与线路流量并发 | 环回 READ 单独运行时无损，与线路流量并发时环回 FIFO 可能溢出丢帧，靠重传恢复 | 已知限制，信用机制目前只在应答方按 chunk 生效 |
 | 多机 NCCL | 仅完成双机验证，六类集合通信数据校验通过 | 尚未在集群规模验证。正在找多机测试伙伴，这也是出借评估卡的主要对象 |
